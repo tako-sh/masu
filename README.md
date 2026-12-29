@@ -1,4 +1,4 @@
-# Masu
+![Masu — Fast, lightweight containers](assets/readme-banner.webp)
 
 A fast, rootless container engine written in Rust. Build OCI images from Dockerfiles and run them on Linux without Docker or Podman.
 
