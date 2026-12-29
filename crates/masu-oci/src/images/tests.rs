@@ -381,3 +381,20 @@ async fn masu_run_lifecycle() {
     rustix::mount::unmount(&network.namespace, rustix::mount::UnmountFlags::empty()).unwrap();
     assert!(!bundle.join("states").join(id).exists());
 }
+
+#[test]
+fn updating_a_cli_tag_keeps_the_running_image_and_pins_the_latest_build() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let first = seed(root, "first")?;
+    let second = seed(root, "second")?;
+    let tag = crate::client::local_tag("docker.io/library/app:latest");
+    store(root).alias(&first, &tag)?;
+    let task = store(root).acquire(&tag)?;
+    store(root).alias(&second, &tag)?;
+    File::open(store(root).alias_path(&tag))?.set_modified(SystemTime::UNIX_EPOCH)?;
+    store(root).collect(&[], None)?;
+    assert_eq!(task.id, first);
+    assert_eq!(store(root).acquire(&tag)?.id, second);
+    Ok(())
+}

@@ -117,6 +117,13 @@ pub async fn inspect_image(reference: &str) -> Result<Value, String> {
 pub async fn pull(reference: &str, platform: Option<&str>) -> Result<String, String> {
     call(Request::Pull(reference.into(), platform.map(Into::into))).await
 }
+pub(crate) const TAG_PREFIX: &str = "tag:";
+
+/// Namespace mutable user tags separately from immutable deployment references.
+pub fn local_tag(reference: &str) -> String {
+    format!("{TAG_PREFIX}{reference}")
+}
+
 pub async fn image_tag(source: &str, alias: &str) -> Result<(), String> {
     call(Request::Tag(source.into(), alias.into())).await
 }
@@ -175,7 +182,7 @@ pub async fn copy_assets(image: &str, source: &str) -> Result<std::fs::File, Str
 
 pub(crate) mod logs;
 
-pub async fn log_stream(id: &str, stderr: bool, follow: bool) -> Result<DuplexStream, String> {
+fn log_path(id: &str, stderr: bool) -> Result<std::path::PathBuf, String> {
     if id.len() != 64
         || !id
             .bytes()
@@ -188,5 +195,23 @@ pub async fn log_stream(id: &str, stderr: bool, follow: bool) -> Result<DuplexSt
     } else {
         "stdout.log"
     });
-    logs::stream(&path, follow).await.map_err(error)
+    Ok(path)
+}
+
+pub async fn log_stream(id: &str, stderr: bool, follow: bool) -> Result<DuplexStream, String> {
+    logs::stream(&log_path(id, stderr)?, follow)
+        .await
+        .map_err(error)
+}
+
+/// Copy retained output, including the last writes flushed before wait completed.
+pub async fn copy_log(
+    id: &str,
+    stderr: bool,
+    output: impl tokio::io::AsyncWrite + Unpin,
+    done: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    logs::copy_until(&log_path(id, stderr)?, output, done)
+        .await
+        .map_err(error)
 }

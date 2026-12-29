@@ -94,7 +94,9 @@ impl Store {
                 "corrupt image alias",
             )?;
             let id = parse_id(&alias.id)?.to_owned();
-            if evict.is_none() && recent(&entry.path())? {
+            if evict.is_none()
+                && (alias.name.starts_with(crate::client::TAG_PREFIX) || recent(&entry.path())?)
+            {
                 keep.insert(id.clone());
             }
             aliases.entry(id).or_default().push(entry.path());

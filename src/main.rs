@@ -1,19 +1,14 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::time::Instant;
+mod build;
+mod container;
 
 use clap::{Parser, Subcommand};
-use masu_builder::{
-    BuildOptions, NetworkMode, Platform, Result, build, export_bundle, export_docker_archive,
-    export_oci_layout,
-};
+use masu_oci::client;
+use std::process::ExitCode;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Parser)]
-#[command(
-    name = "masu",
-    version,
-    about = "Build container images from Dockerfiles"
-)]
+#[command(version, about = "Build and run rootless Linux containers")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -21,167 +16,94 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Build a Linux image from a Dockerfile
-    Build(BuildArgs),
+    /// Build an image from a Dockerfile
+    Build(build::BuildArgs),
+    /// Download an image into the local runtime
+    Pull { image: String },
+    /// Create and start a container
+    Run(container::RunArgs),
+    /// List running containers
+    Ps {
+        /// Include stopped containers
+        #[arg(short, long)]
+        all: bool,
+    },
+    /// Show the state of a container
+    Inspect { container: String },
+    /// Print the container's retained output
+    Logs { container: String },
+    /// Run a non-interactive command inside a running container
+    Exec {
+        container: String,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Start a stopped container
+    Start { container: String },
+    /// Stop a container gracefully
+    Stop {
+        container: String,
+        /// Seconds before forcing termination
+        #[arg(short, long, default_value_t = 10)]
+        time: u64,
+    },
+    /// Remove a stopped container
+    Rm { container: String },
 }
 
-#[derive(Parser)]
-struct BuildArgs {
-    /// Build context directory
-    #[arg(default_value = ".")]
-    context: PathBuf,
-
-    /// Dockerfile path (default: <context>/Dockerfile)
-    #[arg(short = 'f', long = "file")]
-    file: Option<PathBuf>,
-
-    /// Target platform: linux/amd64 or linux/arm64
-    #[arg(long)]
-    platform: Option<String>,
-
-    /// Target build stage
-    #[arg(long)]
-    target: Option<String>,
-
-    /// Build argument KEY=VALUE (repeatable)
-    #[arg(long = "build-arg")]
-    build_arg: Vec<String>,
-
-    /// Skip reading and saving cached step results, keeping base images available
-    #[arg(long)]
-    no_cache: bool,
-
-    /// Re-resolve mutable base image tags
-    #[arg(long)]
-    pull: bool,
-
-    /// Network mode for RUN: default or none
-    #[arg(long, default_value = "default")]
-    network: String,
-
-    /// Image tag used in OCI layout or Docker archive annotations
-    #[arg(short = 't', long)]
-    tag: Option<String>,
-
-    /// Export an OCI image layout into this directory
-    #[arg(long)]
-    oci: Option<PathBuf>,
-
-    /// Export a Docker-save compatible archive to this file
-    #[arg(long)]
-    docker_tar: Option<PathBuf>,
-
-    /// Export a release image bundle into this staging directory
-    #[arg(long)]
-    bundle: Option<PathBuf>,
-
-    /// Override builder cache/store root
-    #[arg(long)]
-    store: Option<PathBuf>,
-
-    /// Capture RUN output and report its tail on failure instead of streaming
-    #[arg(long)]
-    capture_output: bool,
-
-    /// Per-RUN timeout in seconds (default 1800; 0 disables)
-    #[arg(long = "run-timeout")]
-    run_timeout_secs: Option<u64>,
-
-    /// Push the built image to a tagged registry repository
-    #[arg(long, value_name = "REGISTRY/NAME:TAG")]
-    push: Option<String>,
-}
-
-fn main() {
+fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__masu-builder-helper"))
     {
         masu_builder::helper_main();
     }
-    if let Err(error) = run() {
-        eprintln!("error: {error}");
-        std::process::exit(1);
+    let cli = Cli::parse();
+    match tokio::runtime::Runtime::new()
+        .map_err(Into::into)
+        .and_then(|rt| rt.block_on(run(cli.command)))
+    {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("masu: {error}");
+            ExitCode::FAILURE
+        }
     }
 }
 
-fn run() -> Result<()> {
-    let cli = Cli::parse();
-    let Command::Build(args) = cli.command;
-    let mut build_args = BTreeMap::new();
-    for entry in &args.build_arg {
-        let (key, value) = entry
-            .split_once('=')
-            .ok_or_else(|| masu_builder::BuildError::new("--build-arg expects KEY=VALUE"))?;
-        if key.is_empty() {
-            return Err(masu_builder::BuildError::new(
-                "--build-arg has an empty name",
+async fn run(command: Command) -> Result<ExitCode> {
+    use container::id;
+    match command {
+        Command::Build(args) => build::run(args).await?,
+        Command::Pull { image } => println!("{}", container::pull(&image).await?),
+        Command::Run(args) => return container::run(args).await,
+        Command::Ps { all } => container::list(all).await?,
+        Command::Inspect { container } => {
+            let info = client::inspect(&id(&container).await?).await?;
+            println!("{}", serde_json::to_string_pretty(&info)?);
+        }
+        Command::Logs { container } => {
+            container::logs(&id(&container).await?, tokio::sync::watch::channel(true).1).await?
+        }
+        Command::Exec { container, command } => {
+            let output = client::exec(&id(&container).await?, &command, vec![]).await?;
+            print!("{}", output["stdout"].as_str().unwrap_or_default());
+            eprint!("{}", output["stderr"].as_str().unwrap_or_default());
+            return Ok(ExitCode::from(
+                output["exit_code"]
+                    .as_u64()
+                    .and_then(|v| v.try_into().ok())
+                    .unwrap_or(1),
             ));
         }
-        build_args.insert(key.to_string(), value.to_string());
-    }
-    let platform = match &args.platform {
-        Some(raw) => Platform::parse(raw)?,
-        None => Platform::host(),
-    };
-    let network = match args.network.as_str() {
-        "default" => NetworkMode::Default,
-        "none" => NetworkMode::None,
-        other => {
-            return Err(masu_builder::BuildError::new(format!(
-                "unsupported --network value '{other}'"
-            )));
+        Command::Start { container } => client::start(&id(&container).await?).await?,
+        Command::Stop { container, time } => client::stop(&id(&container).await?, time).await?,
+        Command::Rm { container } => {
+            let id = id(&container).await?;
+            let info = client::inspect(&id).await?;
+            if !matches!(info["state"].as_str(), Some("exited" | "created")) {
+                return Err("stop the container before removing it".into());
+            }
+            client::remove(&id).await?;
         }
-    };
-    let mut opts = BuildOptions::new(&args.context);
-    opts.dockerfile = args.file.clone();
-    opts.platform = platform;
-    opts.target = args.target.clone();
-    opts.build_args = build_args;
-    opts.no_cache = args.no_cache;
-    opts.pull = args.pull;
-    opts.network = network;
-    opts.store = args.store.clone();
-    opts.capture_output = args.capture_output;
-    if let Some(seconds) = args.run_timeout_secs {
-        opts.run_timeout_secs = seconds;
     }
-    let runtime = tokio::runtime::Runtime::new()
-        .map_err(|e| masu_builder::BuildError::new(format!("start runtime: {e}")))?;
-    let started = Instant::now();
-    let image = runtime.block_on(build(opts))?;
-    let elapsed = started.elapsed();
-    if let Some(dir) = &args.oci {
-        let tag = args.tag.clone().unwrap_or_else(|| "masu:local".into());
-        export_oci_layout(&image, dir, &tag)?;
-    }
-    if let Some(path) = &args.docker_tar {
-        let tags: Vec<String> = args.tag.clone().into_iter().collect();
-        export_docker_archive(&image, path, &tags)?;
-    }
-    if let Some(dir) = &args.bundle {
-        export_bundle(&image, dir)?;
-    }
-    let mut output_id = image.config_id.clone();
-    if let Some(repository) = &args.push {
-        let reference = masu_builder::ImageRef::parse(repository)?;
-        output_id = runtime.block_on(masu_builder::push_images(
-            std::slice::from_ref(&image),
-            &reference,
-        ))?;
-        eprintln!(
-            "pushed {}@{}",
-            repository
-                .rsplit_once(':')
-                .map_or(repository.as_str(), |(name, _)| name),
-            output_id
-        );
-    }
-    eprintln!(
-        "built {} ({} layers, {} bytes) in {:.2}s",
-        image.config_id,
-        image.layers.len(),
-        image.layers.iter().map(|l| l.size).sum::<u64>(),
-        elapsed.as_secs_f64()
-    );
-    println!("{output_id}");
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

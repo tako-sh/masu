@@ -30,15 +30,17 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+masu-oci = { path = "crates/masu-oci" }
 masu-builder = { path = "crates/masu-builder" }
 clap = { version = "4.6", features = ["derive"] }
+hex.workspace = true
 tokio.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 zstd.workspace = true
-serde_json.workspace = true
 tar.workspace = true
-tempfile.workspace = true
 
 [profile.release]
 lto = "thin"

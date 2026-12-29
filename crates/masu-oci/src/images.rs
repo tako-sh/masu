@@ -271,7 +271,10 @@ impl Store {
         self.lock.lock()?;
         let image = self.load(source)?;
         let target = self.alias_path(name);
-        if target.try_exists()? {
+        // Named CLI tags can follow a rebuild. Pinned deployment aliases
+        // remain immutable, and existing tasks hold the original image ID.
+        let mutable = name.starts_with(crate::client::TAG_PREFIX);
+        if !mutable && target.try_exists()? {
             let previous = self.load(name)?;
             // Equivalent rebuilds can share a Compose fingerprint despite
             // different creation dates and therefore different config IDs.
@@ -291,7 +294,11 @@ impl Store {
             },
         )?;
         temp.as_file().sync_all()?;
-        temp.persist_noclobber(target).map_err(|e| e.error)?;
+        if mutable {
+            temp.persist(target).map_err(|e| e.error)?;
+        } else {
+            temp.persist_noclobber(target).map_err(|e| e.error)?;
+        }
         directory(&self.aliases)?.sync_all()
     }
 
