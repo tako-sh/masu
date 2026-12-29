@@ -1,0 +1,12 @@
+[Unit]
+Description=Masu rootless user, mount and network namespaces
+
+[Service]
+Type=exec
+# Task leaves survive runtime and network restarts. The supervisor also
+# moves a pre-upgrade anchor into driver during its first preflight.
+Delegate=cpu memory pids cpuset
+DelegateSubgroup=driver
+# newuidmap and newgidmap require their packaged set-ID privileges.
+NoNewPrivileges=no
+ExecStart=/usr/bin/unshare --map-auto --map-root-user --mount --propagation private --net /usr/bin/sleep infinity

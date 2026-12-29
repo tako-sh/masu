@@ -1,0 +1,20 @@
+[Unit]
+Description=Masu OCI runtime
+Requires=masu-runtime-network.service
+After=masu-runtime-network.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+# Keep future task launches and completion recorders on the stable installed
+# path, even when an upgrade replaces the running daemon's executable.
+Environment=MASU_RUNTIME_BINARY=/usr/local/bin/masu-runtime
+ExecStart=/usr/local/bin/masu-runtime runtime-enter
+WatchdogSec=30s
+Restart=always
+RestartSec=1
+TimeoutStartSec=60s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=default.target

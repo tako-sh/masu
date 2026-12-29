@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/masu-builder"]
+members = ["crates/masu-builder", "crates/masu-oci", "crates/masu-run"]
 
 [workspace.package]
 version = "0.1.0"
