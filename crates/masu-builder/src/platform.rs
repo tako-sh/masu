@@ -64,11 +64,10 @@ impl Platform {
         if os != self.os || arch != self.arch {
             return false;
         }
-        match (self.arch.as_str(), variant) {
-            ("arm64", None | Some("v8")) => true,
-            ("amd64", None | Some("v1")) => true,
-            _ => false,
-        }
+        matches!(
+            (self.arch.as_str(), variant),
+            ("arm64", None | Some("v8")) | ("amd64", None | Some("v1"))
+        )
     }
 }
 

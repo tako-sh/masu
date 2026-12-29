@@ -93,11 +93,12 @@ pub fn prepare_root_fs(root: &Path, mounts: &[MountSpec], offline: bool) -> Resu
         created.push(hosts);
     }
     let resolv = root.join("etc/resolv.conf");
-    if !offline && !exists_no_follow(&resolv)? {
-        if let Ok(bytes) = std::fs::read("/etc/resolv.conf") {
-            std::fs::write(&resolv, bytes)?;
-            created.push(resolv);
-        }
+    if !offline
+        && !exists_no_follow(&resolv)?
+        && let Ok(bytes) = std::fs::read("/etc/resolv.conf")
+    {
+        std::fs::write(&resolv, bytes)?;
+        created.push(resolv);
     }
     let mut prepared_mounts = Vec::with_capacity(mounts.len());
     for mount in mounts {
@@ -277,10 +278,9 @@ mod imp {
     use std::ffi::{CStr, CString};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use super::{MountSpec, PreparedRoot, prepare_root_fs};
+    use super::{PreparedRoot, prepare_root_fs};
     use crate::{BuildError, Result};
 
     pub(super) struct RunCgroup {
@@ -402,24 +402,22 @@ mod imp {
         recursive: bool,
     }
 
-    pub(crate) fn run_isolated_as(
-        root: &Path,
-        cwd: &str,
-        argv: &[String],
-        env: &[String],
-        offline: bool,
-        mounts: &[MountSpec],
-        user: Option<super::RunUser>,
-        capture_path: Option<&Path>,
-        timeout: Option<Duration>,
-    ) -> Result<()> {
+    pub(crate) fn run_isolated_as(step: super::RunStep<'_>) -> Result<()> {
+        let super::RunStep {
+            root,
+            argv,
+            env,
+            mounts,
+            offline,
+            capture_path,
+            ..
+        } = step;
         if argv.is_empty() || argv[0].is_empty() {
             return Err(BuildError::new("RUN has no command"));
         }
         if argv.iter().any(|a| a.contains('\0')) || env.iter().any(|e| e.contains('\0')) {
             return Err(BuildError::new("RUN argument contains a NUL byte"));
         }
-        let prepared = prepare_root_fs(root, mounts, offline)?;
         let capture = match capture_path {
             Some(path) => Some(
                 std::fs::OpenOptions::new()
@@ -431,24 +429,23 @@ mod imp {
             None => None,
         };
         let capture_fd = capture.as_ref().map(|file| file.as_raw_fd()).unwrap_or(-1);
-        let result = run_inner(
-            root, cwd, argv, env, offline, user, capture_fd, timeout, &prepared,
-        );
+        let prepared = prepare_root_fs(root, mounts, offline)?;
+        let result = run_inner(step, capture_fd, &prepared);
         super::cleanup_prepared_root(prepared);
         result
     }
 
-    fn run_inner(
-        root: &Path,
-        cwd: &str,
-        argv: &[String],
-        env: &[String],
-        offline: bool,
-        user: Option<super::RunUser>,
-        capture_fd: i32,
-        timeout: Option<Duration>,
-        prepared: &PreparedRoot,
-    ) -> Result<()> {
+    fn run_inner(step: super::RunStep<'_>, capture_fd: i32, prepared: &PreparedRoot) -> Result<()> {
+        let super::RunStep {
+            root,
+            cwd,
+            argv,
+            env,
+            offline,
+            user,
+            timeout,
+            ..
+        } = step;
         let started = Instant::now();
         let root = std::fs::canonicalize(root)?;
         let root_c = CString::new(root.as_os_str().as_bytes())
@@ -1064,7 +1061,7 @@ mod imp {
         devices_len: usize,
         offline: bool,
     ) -> std::result::Result<(), ChildError> {
-        let empty = b"\0".as_ptr().cast::<libc::c_char>();
+        let empty = c"".as_ptr();
         let null_data = std::ptr::null::<libc::c_void>();
         if libc::mount(
             empty,
@@ -1190,17 +1187,16 @@ mod imp {
                 {
                     return Err(ChildError(4, errno()));
                 }
-                if mount.read_only {
-                    if libc::mount(
+                if mount.read_only
+                    && libc::mount(
                         empty,
                         mount.target.as_ptr(),
                         empty,
                         libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
                         null_data,
                     ) != 0
-                    {
-                        return Err(ChildError(4, errno()));
-                    }
+                {
+                    return Err(ChildError(4, errno()));
                 }
             }
         }
@@ -1300,48 +1296,20 @@ mod imp {
 #[cfg(target_os = "linux")]
 pub(crate) use imp::run_isolated_as;
 
-#[allow(dead_code)]
-pub fn run_isolated(
-    root: &Path,
-    cwd: &str,
-    argv: &[String],
-    env: &[String],
-    offline: bool,
-    mounts: &[MountSpec],
-    user: Option<(u32, u32)>,
-    capture_path: Option<&Path>,
-    timeout: Option<Duration>,
-) -> Result<()> {
-    run_isolated_as(
-        root,
-        cwd,
-        argv,
-        env,
-        offline,
-        mounts,
-        user.map(|(uid, gid)| RunUser {
-            uid,
-            gid,
-            supplementary_gids: Vec::new(),
-            home: None,
-        }),
-        capture_path,
-        timeout,
-    )
+pub(crate) struct RunStep<'a> {
+    pub root: &'a Path,
+    pub cwd: &'a str,
+    pub argv: &'a [String],
+    pub env: &'a [String],
+    pub offline: bool,
+    pub mounts: &'a [MountSpec],
+    pub user: Option<RunUser>,
+    pub capture_path: Option<&'a Path>,
+    pub timeout: Option<Duration>,
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn run_isolated_as(
-    _root: &Path,
-    _cwd: &str,
-    _argv: &[String],
-    _env: &[String],
-    _offline: bool,
-    _mounts: &[MountSpec],
-    _user: Option<RunUser>,
-    _capture_path: Option<&Path>,
-    _timeout: Option<Duration>,
-) -> Result<()> {
+pub(crate) fn run_isolated_as(_step: RunStep<'_>) -> Result<()> {
     Err(BuildError::new(
         "RUN steps require a Linux host with user namespaces; this platform cannot execute Linux binaries natively",
     ))

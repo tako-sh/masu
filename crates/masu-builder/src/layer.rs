@@ -146,16 +146,9 @@ impl TarBuilder {
     }
 }
 
+#[derive(Default)]
 pub struct LinkTracker {
     links: HashMap<(u64, u64, u64, u64), String>,
-}
-
-impl Default for LinkTracker {
-    fn default() -> Self {
-        Self {
-            links: HashMap::new(),
-        }
-    }
 }
 
 impl LinkTracker {
@@ -241,7 +234,7 @@ pub fn append_fs_entry<W: Write>(
             path: dest.to_string(),
             kind: EntryKind::Symlink,
             link: target,
-            mode: mode,
+            mode,
             uid: owner.0,
             gid: owner.1,
             mtime,

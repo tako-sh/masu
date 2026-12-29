@@ -87,13 +87,13 @@ impl ImageRef {
         if registry == "docker.io" && start == parts.len() - 1 {
             repo_parts.push("library".to_string());
         }
-        for i in start..parts.len() - 1 {
-            if !valid_repository_component(parts[i]) {
+        for &part in &parts[start..parts.len() - 1] {
+            if !valid_repository_component(part) {
                 return Err(BuildError::new(format!(
                     "invalid image repository in '{raw}'"
                 )));
             }
-            repo_parts.push(parts[i].to_string());
+            repo_parts.push(part.to_string());
         }
         repo_parts.push(leaf.to_string());
         let repository = repo_parts.join("/");

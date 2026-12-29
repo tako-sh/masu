@@ -451,7 +451,7 @@ impl Store {
             total
         };
         for entry in entries {
-            if !expired(&entry) && total <= target {
+            if !expired(entry) && total <= target {
                 break;
             }
             if !entry.remove(&self.root.join("tmp")) {

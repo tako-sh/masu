@@ -502,7 +502,7 @@ impl RegistryClient {
         }
         // Largest blobs first, matching bpack's cold-pull strategy. The
         // stream driver bounds concurrency without spawning detached tasks.
-        missing.sort_by(|a, b| b.size.cmp(&a.size));
+        missing.sort_by_key(|desc| std::cmp::Reverse(desc.size));
         stream::iter(
             missing
                 .into_iter()
@@ -1283,10 +1283,8 @@ mod tests {
         assert!(validate_digest("sha256:abc").is_err());
         assert!(validate_digest(&format!("sha256:{}", "a".repeat(64))).is_ok());
     }
-    fn spawn_mock_registry() -> (
-        u16,
-        std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
-    ) {
+    type RegistryData = std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>;
+    fn spawn_mock_registry() -> (u16, RegistryData) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::{Arc, Mutex};
@@ -1425,17 +1423,18 @@ mod tests {
             manifest["layers"][0]["mediaType"],
             "application/vnd.oci.image.layer.v1.tar+zstd"
         );
-        let locked = stored.lock().unwrap();
-        let compressed = fs::read(store.blob_path(&layer.digest)).unwrap();
-        assert_eq!(
-            locked.get(&format!("blob:{}", layer.digest)).unwrap(),
-            &compressed
-        );
-        assert_eq!(
-            locked.get(&format!("blob:{}", image.config_id)).unwrap(),
-            &image.config_bytes
-        );
-        drop(locked);
+        {
+            let locked = stored.lock().unwrap();
+            let compressed = fs::read(store.blob_path(&layer.digest)).unwrap();
+            assert_eq!(
+                locked.get(&format!("blob:{}", layer.digest)).unwrap(),
+                &compressed
+            );
+            assert_eq!(
+                locked.get(&format!("blob:{}", image.config_id)).unwrap(),
+                &image.config_bytes
+            );
+        }
 
         let second = make_image("amd64");
         let index_digest = push_images(&[image, second], &reference).await.unwrap();
