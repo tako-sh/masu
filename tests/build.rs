@@ -16,13 +16,10 @@ fn options(context: &Path, store: &Path) -> BuildOptions {
     opts
 }
 
-fn read_bundle(
-    path: &Path,
-) -> (
-    Value,
-    BTreeMap<String, Vec<u8>>,
-    Vec<(String, u32, u64, u64, String, Option<String>)>,
-) {
+type LayerEntry = (String, u32, u64, u64, String, Option<String>);
+type Bundle = (Value, BTreeMap<String, Vec<u8>>, Vec<LayerEntry>);
+
+fn read_bundle(path: &Path) -> Bundle {
     let mut archive = tar::Archive::new(File::open(path).unwrap());
     let mut files = BTreeMap::new();
     let mut contents = BTreeMap::new();

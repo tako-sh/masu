@@ -943,7 +943,9 @@ name = "masu"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "hex",
  "masu-builder",
+ "masu-oci",
  "serde_json",
  "tar",
  "tempfile",

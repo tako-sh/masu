@@ -59,27 +59,26 @@ impl Plan {
                         &opts.named_contexts,
                         &opts.named_context_bases,
                     )?;
-                    if let Some(name) = &name {
-                        if stages.iter().any(|s| {
+                    if let Some(name) = &name
+                        && stages.iter().any(|s| {
                             s.name
                                 .as_deref()
                                 .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                        }) {
-                            return Err(BuildError::new(format!(
-                                "Dockerfile line {}: duplicate stage name '{}'",
-                                instruction.line, name
-                            )));
-                        }
+                        })
+                    {
+                        return Err(BuildError::new(format!(
+                            "Dockerfile line {}: duplicate stage name '{}'",
+                            instruction.line, name
+                        )));
                     }
                     current = Some((name, base, Vec::new()));
                 }
                 "arg" if !saw_from => {
                     if let Some((name, value)) =
                         parse_arg(&instruction.args, &global, opts, Some(&global))?
+                        && let Some(value) = value
                     {
-                        if let Some(value) = value {
-                            global.insert(name, value);
-                        }
+                        global.insert(name, value);
                     }
                 }
                 "arg" => {

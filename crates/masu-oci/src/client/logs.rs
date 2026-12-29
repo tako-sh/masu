@@ -188,3 +188,50 @@ pub(crate) async fn stream(path: &Path, follow: bool) -> Result<DuplexStream> {
     });
     Ok(reader)
 }
+
+pub(super) async fn copy_until(
+    path: &Path,
+    mut output: impl tokio::io::AsyncWrite + Unpin,
+    mut done: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let file = Arc::new(open(path, false)?);
+    let events = watch(path).ok();
+    let mut cursor = 0;
+    loop {
+        // Read the completion flag first so an exit racing the read always
+        // gets a final pass. The runtime flushes both rings before reporting exit.
+        let finished = *done.borrow_and_update();
+        let source = file.clone();
+        let (data, end, linked) =
+            tokio::task::spawn_blocking(move || read(&source, Some(cursor))).await??;
+        output.write_all(&data).await?;
+        cursor = end;
+        if data.len() == BATCH as usize {
+            continue;
+        }
+        output.flush().await?;
+        if finished || !linked {
+            return Ok(());
+        }
+        tokio::select! {
+            event = change(events.as_ref()) => event?,
+            changed = done.changed() => if changed.is_err() {return Ok(());},
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn finished_copy_reads_more_than_one_batch_and_preserves_ring_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let file = create(&path, BATCH + 10).unwrap();
+    append(&file, &[1; 20]).unwrap();
+    append(&file, &vec![2; BATCH as usize]).unwrap();
+    let mut output = Vec::new();
+    let (_, done) = tokio::sync::watch::channel(true);
+    copy_until(&path, &mut output, done).await.unwrap();
+    assert_eq!(output.len(), BATCH as usize + 10);
+    assert_eq!(output[..10], [1; 10]);
+    assert!(output[10..].iter().all(|byte| *byte == 2));
+}

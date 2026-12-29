@@ -1,0 +1,140 @@
+//! Exercise the real CLI across a temporary Unix socket, without a running
+//! user manager. The runtime crate tests the other side of the protocol.
+#![cfg(target_os = "linux")]
+
+use serde_json::{Value, json};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixListener,
+    process::Command,
+    time::{Duration, timeout},
+};
+
+fn cli(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_masu"));
+    cmd.env("XDG_RUNTIME_DIR", home)
+        .env("HOME", home)
+        .kill_on_drop(true);
+    cmd
+}
+
+async fn respond(socket: &UnixListener, handler: impl FnOnce(Value) -> Value) {
+    timeout(Duration::from_secs(10), async {
+        let (mut stream, _) = socket.accept().await.unwrap();
+        let len = stream.read_u32().await.unwrap();
+        assert!(len < 1024 * 1024);
+        let mut buf = vec![0; len as usize];
+        stream.read_exact(&mut buf).await.unwrap();
+        let response = handler(serde_json::from_slice(&buf).unwrap());
+        let bytes = serde_json::to_vec(&json!({"Ok":response})).unwrap();
+        stream.write_u32(bytes.len() as u32).await.unwrap();
+        stream.write_all(&bytes).await.unwrap();
+    })
+    .await
+    .expect("CLI request timed out");
+}
+
+#[tokio::test]
+async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let runtime = home.join("masu-oci");
+    let context = home.join("app");
+    fs::create_dir(&runtime).unwrap();
+    fs::create_dir(&context).unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY hello /hello\nCMD [\"/hello\"]\n",
+    )
+    .unwrap();
+    fs::write(context.join("hello"), "hello").unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    let mut build = cli(home);
+    build.args(["build", "-t", "demo"]).arg(&context);
+    let mut image = String::new();
+    let tag = "tag:docker.io/library/demo:latest";
+    let load = async {
+        respond(&socket, |msg| {
+            let archive = msg["Import"][0].as_str().unwrap();
+            assert!(Path::new(archive).is_file());
+            image = msg["Import"][1].as_str().unwrap().to_owned();
+            assert!(image.starts_with("sha256:"));
+            json!(image)
+        })
+        .await;
+        respond(&socket, |msg| {
+            assert_eq!(msg, json!({"Tag":[image,tag]}));
+            Value::Null
+        })
+        .await;
+    };
+    let (status, ()) = tokio::join!(build.output(), load);
+    let output = status.unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let id = "a".repeat(64);
+    let dir = home.join(".local/share/masu-runtime/logs").join(&id);
+    fs::create_dir_all(&dir).unwrap();
+    for (file, bytes) in [("stdout.log", "hello\n"), ("stderr.log", "warning\n")] {
+        let path = dir.join(file);
+        let mut data = Vec::new();
+        for word in [1024u64, 0, bytes.len() as u64] {
+            data.extend(word.to_le_bytes());
+        }
+        data.extend(bytes.as_bytes());
+        fs::write(&path, data).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut run = cli(home);
+    run.args([
+        "run",
+        "--rm",
+        "--name",
+        "demo",
+        "-p",
+        "8080:80",
+        "demo:latest",
+        "echo",
+        "--rm",
+        "a b",
+    ]);
+    let serve = async {
+        respond(&socket, |msg| {
+            assert_eq!(msg, json!({"Image":tag}));
+            json!({"Id":&image[7..]})
+        })
+        .await;
+        respond(&socket, |msg| {
+            let request = &msg["Create"];
+            assert_eq!(request["image"], image);
+            assert_eq!(
+                request["program"]["command"],
+                json!(["echo", "--rm", "a b"])
+            );
+            assert_eq!(request["ports"], json!([{"host":8080,"target":80}]));
+            json!(id)
+        })
+        .await;
+        for (request, reply) in [
+            ("Start", Value::Null),
+            ("Wait", json!(17)),
+            ("Remove", Value::Null),
+        ] {
+            respond(&socket, |msg| {
+                assert_eq!(msg, json!({request:id}));
+                reply
+            })
+            .await;
+        }
+    };
+    let (status, ()) = tokio::join!(run.output(), serve);
+    let output = status.unwrap();
+    assert_eq!(output.status.code(), Some(17), "{output:?}");
+    assert_eq!(output.stdout, b"hello\n");
+    assert_eq!(output.stderr, b"warning\n");
+}

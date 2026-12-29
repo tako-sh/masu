@@ -263,10 +263,11 @@ impl Store {
     pub fn install_blob_file(&self, temp: NamedTempFile, digest: &str, size: u64) -> Result<()> {
         let hex = validate_digest(digest)?.to_string();
         let target = self.blobs_dir().join(&hex);
-        if let Ok(meta) = fs::metadata(&target) {
-            if meta.is_file() && meta.len() == size {
-                return Ok(());
-            }
+        if let Ok(meta) = fs::metadata(&target)
+            && meta.is_file()
+            && meta.len() == size
+        {
+            return Ok(());
         }
         match temp.persist_noclobber(&target) {
             Ok(_) => Ok(()),

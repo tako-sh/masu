@@ -3,8 +3,9 @@ use std::io::{self, Write};
 
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum EntryKind {
+    #[default]
     Regular,
     Directory,
     Symlink,
@@ -22,12 +23,6 @@ pub struct Entry {
     pub mtime: i64,
     pub size: u64,
     pub xattrs: Vec<(String, Vec<u8>)>,
-}
-
-impl Default for EntryKind {
-    fn default() -> Self {
-        Self::Regular
-    }
 }
 
 pub struct HashingWriter<W: Write> {

@@ -23,16 +23,11 @@ use crate::store::{CacheKind, Layer, Store};
 use crate::unpack::{self, IdMap2};
 use crate::{BuildError, Result};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum NetworkMode {
+    #[default]
     Default,
     None,
-}
-
-impl Default for NetworkMode {
-    fn default() -> Self {
-        Self::Default
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -115,10 +110,9 @@ pub struct BuiltImage {
 
 impl BuiltImage {
     pub fn config_hex(&self) -> Result<&str> {
-        Ok(self
-            .config_id
+        self.config_id
             .strip_prefix("sha256:")
-            .ok_or_else(|| BuildError::new("invalid config id"))?)
+            .ok_or_else(|| BuildError::new("invalid config id"))
     }
 
     pub fn blob_path(&self, digest: &str) -> PathBuf {
@@ -340,17 +334,13 @@ fn isolate_mount_namespace() -> bool {
             let root = c"/";
             let null_c = std::ptr::null::<libc::c_char>();
             let null_v = std::ptr::null::<libc::c_void>();
-            if libc::mount(
+            libc::mount(
                 null_c,
                 root.as_ptr(),
                 null_c,
                 libc::MS_REC | libc::MS_PRIVATE,
                 null_v,
-            ) != 0
-            {
-                return false;
-            }
-            true
+            ) == 0
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -1971,13 +1961,13 @@ impl<'a> Engine<'a> {
         tree_reflects: bool,
         raw_apply: Option<&Path>,
     ) -> Result<()> {
-        if let Some(tree) = &stage.tree {
-            if !tree_reflects {
-                if let Some(raw) = raw_apply {
-                    unpack::unpack_raw_tar(raw, &tree.root, self.ids)?;
-                } else {
-                    unpack::unpack_blob(&self.store, &layer, &tree.root, self.ids, false)?;
-                }
+        if let Some(tree) = &stage.tree
+            && !tree_reflects
+        {
+            if let Some(raw) = raw_apply {
+                unpack::unpack_raw_tar(raw, &tree.root, self.ids)?;
+            } else {
+                unpack::unpack_blob(&self.store, &layer, &tree.root, self.ids, false)?;
             }
         }
         stage.layers.push(layer);
@@ -2163,17 +2153,17 @@ impl<'a> Engine<'a> {
         let run_started = std::time::Instant::now();
         let timeout = (self.opts.run_timeout_secs != 0)
             .then(|| std::time::Duration::from_secs(self.opts.run_timeout_secs));
-        let result = exec::run_isolated_as(
-            &tree_root,
-            &cwd,
-            &argv,
-            &env,
+        let result = exec::run_isolated_as(exec::RunStep {
+            root: &tree_root,
+            cwd: &cwd,
+            argv: &argv,
+            env: &env,
             offline,
-            &mount_specs,
-            run_user,
-            capture.as_ref().map(|file| file.path()),
+            mounts: &mount_specs,
+            user: run_user,
+            capture_path: capture.as_ref().map(|file| file.path()),
             timeout,
-        );
+        });
         trace(format!("run command {:?}", run_started.elapsed()));
         drop(keeps);
         if let Err(error) = result {

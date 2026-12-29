@@ -67,12 +67,12 @@ pub fn unpack_blob(
         decoder
             .window_log_max(27)
             .map_err(|e| BuildError::new(format!("layer zstd window: {e}")))?;
-        extract_tar(&mut decoder, root, ids.into(), expected)
+        extract_tar(&mut decoder, root, ids, expected)
     } else if read >= 2 && prefix[0] == 0x1f && prefix[1] == 0x8b {
         let decoder = flate2::bufread::MultiGzDecoder::new(reader);
-        extract_tar(decoder, root, ids.into(), expected)
+        extract_tar(decoder, root, ids, expected)
     } else {
-        extract_tar(reader, root, ids.into(), expected)
+        extract_tar(reader, root, ids, expected)
     }
 }
 
@@ -319,9 +319,7 @@ fn extract_tar<R: Read>(
         let normalized = normalize_member(&name)?;
         if normalized.is_empty() {
             // Metadata for the root directory itself.
-            if header_size != 0 && !matches!(typeflag, b'5' | b'0' | 0) {
-                skip_data(&mut source, header_size, &mut hash, &mut processed)?;
-            } else if header_size != 0 {
+            if header_size != 0 {
                 skip_data(&mut source, header_size, &mut hash, &mut processed)?;
             }
             continue;
@@ -780,10 +778,10 @@ fn parse_pax(data: &[u8]) -> Result<PaxOverrides> {
                 );
             }
             "mtime" => {
-                if let Ok(text) = std::str::from_utf8(value) {
-                    if let Ok(v) = text.parse::<f64>() {
-                        overrides.mtime = Some(v.floor() as i64);
-                    }
+                if let Ok(text) = std::str::from_utf8(value)
+                    && let Ok(v) = text.parse::<f64>()
+                {
+                    overrides.mtime = Some(v.floor() as i64);
                 }
             }
             _ => {
