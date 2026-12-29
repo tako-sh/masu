@@ -95,9 +95,41 @@ jobs:
           retention-days: 7
           overwrite: true
 
+  sign:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [checks, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: dist
+      - name: Check both release archives
+        working-directory: dist
+        run: sha256sum -c masu-"$GITHUB_REF_NAME"-linux-{amd64,arm64}.tar.gz.sha256
+      - uses: jdx/packslip@a7e9e3f5f813570fac1f36705974c97199b21c0e # v1.13.0
+        with:
+          artifacts: dist/*.tar.gz
+          bin: masu masu-runtime masu-run
+          out: dist
+          upload: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-release
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
   crates:
-    if: github.event_name == 'push'
-    needs: [source, checks, build]
+    needs: sign
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
@@ -112,7 +144,6 @@ jobs:
         run: bash .github/scripts/publish-crates.sh
 
   github:
-    if: github.event_name == 'push'
     needs: crates
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -121,8 +152,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: linux-*
-          merge-multiple: true
+          name: signed-release
           path: dist
       - name: Publish GitHub release
         working-directory: dist
@@ -130,6 +160,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c masu-"$GITHUB_REF_NAME"-linux-{amd64,arm64}.tar.gz.sha256
+          test -s packslip.sigstore.json
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes --title "Masu $GITHUB_REF_NAME" \
-            masu-"$GITHUB_REF_NAME"-linux-{amd64,arm64}.tar.gz{,.sha256}
+            packslip.sigstore.json masu-"$GITHUB_REF_NAME"-linux-{amd64,arm64}.tar.gz{,.sha256}

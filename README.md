@@ -6,9 +6,13 @@ Masu currently runs on Linux (amd64 and arm64). It's experimental and supports a
 
 ## Install
 
-Build from source or download the Linux archive and its `.sha256` file from [GitHub Releases](https://github.com/tako-sh/masu/releases). Run `sha256sum -c masu-v*.tar.gz.sha256` before extracting. The archive includes the CLI, runtime, launcher and systemd user services.
+Install the signed release with [Packslip](https://packslip.dev/docs/install/). It verifies the release and links all three executables into `/usr/local/bin`.
 
-Follow the [runtime setup](systemd/README.md) to install the binaries and start the services. Then try:
+```sh
+sudo packslip install github.com/tako-sh/masu
+```
+
+Follow the [runtime setup](systemd/README.md) to install dependencies and start the user services. It also covers [release archives](https://github.com/tako-sh/masu/releases) and source builds. Then try:
 
 ```sh
 masu run --rm alpine:latest echo hello

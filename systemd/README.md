@@ -12,20 +12,31 @@ Masu runs as a regular Linux user. The CLI connects to a private Unix socket. Ea
 
 ## Install
 
-From an extracted release archive, install all three binaries together.
+Choose one installation method. Only the system-wide binary installation needs elevated privileges.
+
+**Packslip** verifies the signed release and installs all three binaries. Enter the directory containing the bundled service files.
+
+```sh
+sudo packslip install github.com/tako-sh/masu
+cd "$(dirname "$(readlink -f /usr/local/bin/masu)")"
+```
+
+**Manual download** — get the Linux archive for your architecture and the matching `.sha256` file from [GitHub Releases](https://github.com/tako-sh/masu/releases). Run `sha256sum -c masu-v*.tar.gz.sha256` before extracting. From the extracted directory, install the binaries together.
 
 ```sh
 sudo install -m 755 masu masu-runtime masu-run /usr/local/bin/
 ```
 
-To build from source, run these commands from the repository root instead.
+**Source build** — run these commands from the repository root.
 
 ```sh
 cargo build --workspace --release --locked
 sudo install -m 755 target/release/masu target/release/masu-runtime target/release/masu-run /usr/local/bin/
 ```
 
-In either case, set up the services from that same directory in the intended user's login session.
+## Start the services
+
+From the same directory, set up the services in the intended user's login session.
 
 ```sh
 mkdir -p ~/.config/systemd/user
