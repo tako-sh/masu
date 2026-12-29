@@ -1,0 +1,33 @@
+[tools]
+rust = { version = "1.101.0", profile = "minimal", components = "rustfmt,clippy" }
+hk = "2.19.0"
+
+[hooks]
+postinstall = "hk install --mise"
+
+[tasks.fmt]
+description = "Format the Rust workspace"
+run = "cargo fmt --all"
+
+[tasks.lint]
+description = "Check formatting and run Clippy"
+run = [
+  "cargo fmt --all --check",
+  "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
+]
+
+[tasks.test]
+description = "Run workspace tests"
+run = "cargo test --workspace --all-features --locked"
+
+[tasks.build]
+description = "Build the CLI, runtime and launcher for this Linux host"
+run = "cargo build --workspace --release --locked"
+
+[tasks.ci]
+description = "Run the CI checks, including a crates.io dry run"
+run = [
+  { task = "lint" },
+  { task = "test" },
+  "cargo publish --workspace --locked --dry-run",
+]

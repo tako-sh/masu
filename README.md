@@ -20,11 +20,10 @@ masu run --rm alpine:latest echo hello
 
 ## Build images
 
-Use a recent stable Rust toolchain, a C/C++ build toolchain, CMake and pkg-config. For rootless builds, enable user namespaces and install util-linux, `newuidmap` and `newgidmap` with subordinate UID and GID ranges for your account.
+For rootless builds, enable user namespaces and install util-linux, `newuidmap` and `newgidmap` with subordinate UID and GID ranges for your account. Run this from a directory containing a Dockerfile.
 
 ```sh
-cargo build --locked --release -p masu
-./target/release/masu build . -t hello --oci ../hello-image
+masu build . -t hello --oci ../hello-image
 ```
 
 Exporting an image works without a running service. Choose `--oci DIR`, `--docker-tar FILE` or `--push REGISTRY/NAME:TAG`. Add `--load` to also load it locally. Without an output flag, Masu loads the image into the local runtime.
@@ -46,11 +45,14 @@ Run `masu --help` for all commands. Use `masu pull IMAGE` to refresh a local tag
 
 ## Development
 
+Install the [native build dependencies](systemd/README.md#prerequisites) and [mise](https://mise.jdx.dev/). From a trusted checkout, install the pinned Rust toolchain and hk hooks.
+
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --all-features --locked
+mise install
+mise run ci
 ```
+
+Use `mise run fmt` to format sources and `mise run build` for release binaries. The hooks check Conventional Commits, scan staged files for conflicts and private keys, and run lint and tests for Rust changes.
 
 The workspace contains the [builder](crates/masu-builder), [OCI service and client](crates/masu-oci), and [Linux launcher](crates/masu-run). Building the launcher requires the libseccomp development package.
 
