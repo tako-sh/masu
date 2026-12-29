@@ -8,15 +8,26 @@ Masu runs as a regular Linux user. The CLI connects to a private Unix socket. Ea
 - Subordinate ranges in `/etc/subuid` and `/etc/subgid`, the `newuidmap` and `newgidmap` helpers, and util-linux with `unshare --map-auto`.
 - Netavark, Aardvark DNS, slirp4netns, iproute2, nftables, coreutils, Bubblewrap and Skopeo.
 - [umoci 0.6.0](https://github.com/opencontainers/umoci/releases/tag/v0.6.0) at `/usr/bin/umoci` or `/usr/local/libexec/masu/umoci`. Masu checks this version before unpacking images.
-- A recent Rust toolchain, C/C++ build tools, pkg-config, CMake and libseccomp development files (Debian package `libseccomp-dev`).
+- For source builds only, a recent Rust toolchain, C/C++ build tools, pkg-config, CMake and libseccomp development files (Debian package `libseccomp-dev`).
 
 ## Install
 
-Run from the repository root in the intended user's login session. Only the system-wide binary installation needs elevated privileges.
+From an extracted release archive, install all three binaries together.
+
+```sh
+sudo install -m 755 masu masu-runtime masu-run /usr/local/bin/
+```
+
+To build from source, run these commands from the repository root instead.
 
 ```sh
 cargo build --workspace --release --locked
 sudo install -m 755 target/release/masu target/release/masu-runtime target/release/masu-run /usr/local/bin/
+```
+
+In either case, set up the services from that same directory in the intended user's login session.
+
+```sh
 mkdir -p ~/.config/systemd/user
 install -m 644 systemd/*.service ~/.config/systemd/user/
 systemctl --user daemon-reload

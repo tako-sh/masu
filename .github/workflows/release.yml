@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # Manual runs build and verify artifacts without publishing.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify commit and workspace version
+        id: verify
+        run: |
+          git merge-base --is-ancestor HEAD origin/master || {
+            echo "::error::Release commit must be on master"
+            exit 1
+          }
+          version=$(cargo metadata --no-deps --locked --format-version 1 |
+            jq -er '[.packages[].version] | unique | if length == 1 then .[0] else error("mixed versions") end')
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a stable version (MAJOR.MINOR.PATCH)"
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != "refs/tags/v$version" ]]; then
+            echo "::error::Expected tag v$version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  checks:
+    needs: source
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    name: Build Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build native binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libseccomp-dev
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --workspace --locked --release
+      - name: Package binaries and user services
+        run: |
+          test "$(dpkg --print-architecture)" = "$ARCH"
+          test "$(target/release/masu --version)" = "masu $VERSION"
+          name="masu-v$VERSION-linux-$ARCH"
+          mkdir -p "dist/$name/systemd"
+          install -m 755 target/release/{masu,masu-runtime,masu-run} "dist/$name/"
+          install -m 644 LICENSE README.md "dist/$name/"
+          install -Dm 644 assets/readme-banner.webp "dist/$name/assets/readme-banner.webp"
+          install -m 644 systemd/{*.service,README.md} "dist/$name/systemd/"
+          cd dist
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+  crates:
+    if: github.event_name == 'push'
+    needs: [source, checks, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Publish verified crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: bash .github/scripts/publish-crates.sh
+
+  github:
+    if: github.event_name == 'push'
+    needs: crates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: dist
+      - name: Publish GitHub release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c masu-"$GITHUB_REF_NAME"-linux-{amd64,arm64}.tar.gz.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "Masu $GITHUB_REF_NAME" \
+            masu-"$GITHUB_REF_NAME"-linux-{amd64,arm64}.tar.gz{,.sha256}

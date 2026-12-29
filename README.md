@@ -1,13 +1,18 @@
 ![Masu — Fast, lightweight containers](assets/readme-banner.webp)
 
-A fast, rootless container engine written in Rust. Build OCI images from Dockerfiles and run them on Linux without Docker or Podman.
+Masu is a rootless container engine written in Rust. Build OCI images from Dockerfiles and run them without Docker or Podman.
+
+Masu currently runs on Linux (amd64 and arm64). It's experimental and supports a subset of Dockerfile instructions.
+
+## Install
+
+Build from source or download the Linux archive and its `.sha256` file from [GitHub Releases](https://github.com/tako-sh/masu/releases). Run `sha256sum -c masu-v*.tar.gz.sha256` before extracting. The archive includes the CLI, runtime, launcher and systemd user services.
+
+Follow the [runtime setup](systemd/README.md) to install the binaries and start the services. Then try:
 
 ```sh
-masu build -t hello .
-masu run --rm hello
+masu run --rm alpine:latest echo hello
 ```
-
-Masu is experimental. It supports a subset of Dockerfile instructions and runs native Linux images on amd64 and arm64.
 
 ## Build images
 
@@ -22,7 +27,7 @@ Exporting an image works without a running service. Choose `--oci DIR`, `--docke
 
 ## Run containers
 
-[Set up the rootless runtime](systemd/README.md) once for your Linux user. Masu pulls missing images on first use. Published ports listen on loopback.
+Masu pulls missing images on first use. Published ports listen on loopback.
 
 ```sh
 masu run -d --name web -p 8080:80 nginx:alpine
@@ -44,5 +49,11 @@ cargo test --workspace --all-features --locked
 ```
 
 The workspace contains the [builder](crates/masu-builder), [OCI service and client](crates/masu-oci), and [Linux launcher](crates/masu-run). Building the launcher requires the libseccomp development package.
+
+## Releases
+
+All four crates share one version. Update `workspace.package.version` and the two exact Masu dependency versions in `Cargo.toml`, regenerate `Cargo.lock` with `cargo check --workspace`, and commit to `master`. Run the [Release workflow](https://github.com/tako-sh/masu/actions/workflows/release.yml) manually to test both Linux archives without publishing.
+
+Push a matching stable tag such as `v0.1.0` on that commit to publish the crates and create a GitHub release. The `release` environment needs a `CARGO_REGISTRY_TOKEN` with permission to publish all four crates. If a publish is interrupted, rerun the failed jobs on the same tag.
 
 [MIT license](LICENSE)
