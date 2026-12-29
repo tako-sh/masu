@@ -1,6 +1,8 @@
-![Masu — Fast, lightweight containers](assets/readme-banner.webp)
+![Masu](assets/readme-banner.webp)
 
-Masu is a rootless container engine written in Rust. Build OCI images from Dockerfiles and run them without Docker or Podman.
+[![cargo: masu](https://img.shields.io/crates/v/masu?label=cargo%3A%20masu&color=9BC4B6)](https://crates.io/crates/masu)
+
+Masu is a fast, lightweight container engine written in Rust. Build OCI images from Dockerfiles and run rootless containers without Docker or Podman.
 
 Masu currently runs on Linux (amd64 and arm64). It's experimental and supports a subset of Dockerfile instructions.
 
