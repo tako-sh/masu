@@ -1,10 +1,10 @@
 [package]
 name = "masu-oci"
+description = "Rootless OCI runtime and client for Masu"
 version.workspace = true
 license.workspace = true
 repository.workspace = true
 edition.workspace = true
-publish = false
 
 [dependencies]
 serde.workspace = true

@@ -17,7 +17,8 @@ mod seccomp;
 #[cfg(test)]
 mod tests;
 
-pub(crate) fn seccomp_profile() -> Value {
+/// The launcher compiles this policy at build time and the runtime verifies it at startup.
+pub fn seccomp_profile() -> Value {
     seccomp::profile()
 }
 

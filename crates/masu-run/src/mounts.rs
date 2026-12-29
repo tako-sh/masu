@@ -16,9 +16,6 @@ use std::{
     os::fd::{AsRawFd, OwnedFd},
 };
 
-#[path = "../../masu-oci/src/spec/procfs.rs"]
-mod procfs;
-
 const LOCKED: M = M::NOSUID.union(M::NODEV).union(M::NOEXEC);
 
 // No recursive host binds. Lock detached trees before they become
@@ -69,7 +66,13 @@ fn attach(tree: OwnedFd, path: &CStr) -> Result<()> {
 // A blanket read-only procfs would also block writes to the process's
 // own comm and oom_score_adj.
 fn protect_proc() -> Result<()> {
-    for &path in procfs::READ_ONLY {
+    for path in [
+        "/proc/bus",
+        "/proc/fs",
+        "/proc/irq",
+        "/proc/sys",
+        "/proc/sysrq-trigger",
+    ] {
         let path = std::ffi::CString::new(path).map_err(|_| Errno::INVAL)?;
         let tree = match pin(&path) {
             Ok(tree) => tree,

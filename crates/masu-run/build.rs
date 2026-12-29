@@ -2,20 +2,17 @@
 // build input, never a filter or syscall list supplied by the workload.
 #[path = "build/filter.rs"]
 mod filter;
-#[path = "../masu-oci/src/spec/seccomp.rs"]
-mod seccomp;
 
 use libseccomp::{ScmpAction, ScmpArgCompare, ScmpCompareOp, ScmpFilterContext, ScmpSyscall};
 use std::{env, fs, path::PathBuf};
 
 fn main() {
     assert_eq!(env::var("HOST"), env::var("TARGET"), "native builds only");
-    println!("cargo:rerun-if-changed=../masu-oci/src/spec/seccomp.rs");
     println!("cargo:rerun-if-changed=build/filter.rs");
     let mut plain = std::collections::BTreeSet::new();
     let mut restricted = std::collections::BTreeSet::new();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let profile = seccomp::profile();
+    let profile = masu_oci::spec::seccomp_profile();
     fs::write(out.join("seccomp.json"), profile.to_string()).unwrap();
     assert_eq!(profile["defaultAction"], "SCMP_ACT_ERRNO");
     assert_eq!(profile["defaultErrnoRet"], libc::EPERM);
