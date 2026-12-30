@@ -9,6 +9,7 @@ use std::{io, path::Path, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::UnixStream,
+    time::Instant,
 };
 
 fn error(e: std::io::Error) -> String {
@@ -16,10 +17,114 @@ fn error(e: std::io::Error) -> String {
 }
 
 async fn connect(request: &Request) -> io::Result<UnixStream> {
-    let mut socket = UnixStream::connect(run_dir().join("control.sock")).await?;
+    connect_at(&run_dir().join("control.sock"), request).await
+}
+
+async fn connect_at(path: &Path, request: &Request) -> io::Result<UnixStream> {
+    let mut socket = UnixStream::connect(path).await?;
     protocol::check_peer(&socket)?;
     protocol::send(&mut socket, request).await?;
     Ok(socket)
+}
+
+// A Wait may outlive several supervisor restarts. A connection that has
+// stayed up for a full backoff interval marks a new outage if it later drops.
+// Rapid accept/disconnect loops still share one deadline.
+#[derive(Default)]
+struct Recovery {
+    first_failure: Option<Instant>,
+    backoff: Duration,
+}
+
+impl Recovery {
+    fn delay(
+        &mut self,
+        request: &Request,
+        failure: io::ErrorKind,
+        connected: Duration,
+    ) -> Option<Duration> {
+        use io::ErrorKind;
+        const MAX_BACKOFF: Duration = Duration::from_secs(1);
+        if !matches!(
+            failure,
+            ErrorKind::NotFound
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::Interrupted
+        ) {
+            return None;
+        }
+        let budget = match request {
+            Request::Wait(_) => {
+                if connected >= MAX_BACKOFF {
+                    *self = Self::default();
+                }
+                Duration::from_secs(60)
+            }
+            // The service manager restarts the supervisor after one second.
+            // Fail fast on a missing installation. Allow the socket to vanish
+            // during a reconnect while the new supervisor binds its listener.
+            Request::RuntimeInfo
+            | Request::CheckRuntimeWithTcp
+            | Request::MachineState
+            | Request::Ps { .. }
+            | Request::List(_)
+            | Request::Inspect(_)
+            | Request::Image(_) => {
+                if failure == ErrorKind::NotFound && self.first_failure.is_none() {
+                    return None;
+                }
+                Duration::from_secs(3)
+            }
+            // Never replay mutations, probes, or name lookups that may
+            // select a different target for a subsequent mutation.
+            _ => return None,
+        };
+        let elapsed = self
+            .first_failure
+            .get_or_insert_with(Instant::now)
+            .elapsed();
+        if elapsed >= budget {
+            return None;
+        }
+        self.backoff = (self.backoff * 2).clamp(Duration::from_millis(25), MAX_BACKOFF);
+        Some(self.backoff.min(budget - elapsed))
+    }
+}
+
+async fn exchange<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    request: &Request,
+) -> Result<T, String> {
+    let mut recovery = Recovery::default();
+    loop {
+        let (failure, connected) = match connect_at(path, request).await {
+            Ok(mut socket) => {
+                let started = Instant::now();
+                match protocol::receive::<Reply>(&mut socket).await {
+                    // A daemon reply, including an error, is always final.
+                    Ok(reply) => {
+                        return serde_json::from_value(reply?)
+                            .map_err(|_| "Unexpected runtime reply".into());
+                    }
+                    Err(e) if matches!(request, Request::Launch { .. }) => {
+                        return Err(format!(
+                            "Roka runtime: launch reply lost ({e}). Outcome unknown. Check roka ps -a and the runtime version before retrying"
+                        ));
+                    }
+                    Err(e) => (e, started.elapsed()),
+                }
+            }
+            Err(e) => (e, Duration::ZERO),
+        };
+        let Some(delay) = recovery.delay(request, failure.kind(), connected) else {
+            return Err(error(failure));
+        };
+        tokio::time::sleep(delay).await;
+    }
 }
 
 async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, String> {
@@ -34,17 +139,8 @@ async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Str
         Request::CheckRuntimeWithTcp | Request::RuntimeInfo | Request::ProbeTcp { .. } => 5,
         _ => 60,
     };
-    let operation = async {
-        let mut socket = connect(&request).await.map_err(error)?;
-        let response = protocol::receive::<Reply>(&mut socket).await.map_err(|e| {
-            if matches!(request, Request::Launch { .. }) {
-                format!("Roka runtime: launch reply lost ({e}). Outcome unknown. Check roka ps -a and the runtime version before retrying")
-            } else {
-                error(e)
-            }
-        })??;
-        serde_json::from_value(response).map_err(|_| "Unexpected runtime reply".into())
-    };
+    let path = run_dir().join("control.sock");
+    let operation = exchange(&path, &request);
     tokio::time::timeout(Duration::from_secs(timeout), operation)
         .await
         .map_err(|_| {
@@ -101,41 +197,10 @@ pub async fn launch(
 pub async fn start(id: &str) -> Result<(), String> {
     call(Request::Start(id.into())).await
 }
+/// Wait without a task deadline. After each supervisor disconnect, allow up
+/// to one minute for the runtime to recover the task and accept observers.
 pub async fn wait(id: &str) -> Result<i32, String> {
-    use io::ErrorKind;
-    // A runtime restart drops outstanding sockets. Reconnect only the
-    // read-only observer. A daemon reply, including an error, is final.
-    let request = Request::Wait(id.into());
-    let mut backoff = Duration::from_millis(25);
-    let mut first_failure = None;
-    loop {
-        let attempt = async {
-            let mut socket = connect(&request).await?;
-            protocol::receive::<Result<i32, String>>(&mut socket).await
-        };
-        let failure = match attempt.await {
-            Ok(reply) => return reply,
-            Err(failure) => failure,
-        };
-        if !matches!(
-            failure.kind(),
-            ErrorKind::NotFound
-                | ErrorKind::ConnectionRefused
-                | ErrorKind::ConnectionReset
-                | ErrorKind::ConnectionAborted
-                | ErrorKind::BrokenPipe
-                | ErrorKind::UnexpectedEof
-                | ErrorKind::Interrupted
-        ) || first_failure
-            .get_or_insert_with(tokio::time::Instant::now)
-            .elapsed()
-            >= Duration::from_secs(60)
-        {
-            return Err(error(failure));
-        }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(1));
-    }
+    exchange(&run_dir().join("control.sock"), &Request::Wait(id.into())).await
 }
 pub async fn terminate(id: &str) -> Result<(), String> {
     call(Request::Terminate(id.into())).await
@@ -325,4 +390,113 @@ pub async fn copy_log(
     logs::copy_until(&log_path(id, stderr)?, output, done)
         .await
         .map_err(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use io::ErrorKind::{ConnectionRefused, NotFound, Other, PermissionDenied, UnexpectedEof};
+    use tokio::net::UnixListener;
+
+    #[test]
+    fn wait_recovers_again_after_a_long_running_observer_disconnects() {
+        let wait = Request::Wait("task".into());
+        let mut recovery = Recovery::default();
+        let initial = Some(Duration::from_millis(25));
+        assert_eq!(
+            recovery.delay(&wait, UnexpectedEof, Duration::ZERO),
+            initial
+        );
+        assert_eq!(
+            recovery.delay(&wait, NotFound, Duration::ZERO),
+            Some(Duration::from_millis(50))
+        );
+        recovery.first_failure = Some(Instant::now() - Duration::from_secs(61));
+        assert_eq!(
+            recovery.delay(&wait, ConnectionRefused, Duration::ZERO),
+            None
+        );
+        // A rapid EOF must not extend the outage indefinitely.
+        assert_eq!(
+            recovery.delay(&wait, UnexpectedEof, Duration::from_millis(10)),
+            None
+        );
+        assert_eq!(
+            recovery.delay(&wait, UnexpectedEof, Duration::from_secs(60)),
+            initial
+        );
+    }
+
+    #[test]
+    fn only_transient_observer_failures_are_retryable() {
+        let mut recovery = Recovery::default();
+        for request in [
+            Request::ExecContainer("web".into(), vec!["touch".into()]),
+            Request::ResolveTask("web".into()),
+            Request::RemoveStopped("task".into()),
+            Request::Stop("task".into(), 0),
+            Request::Start("task".into()),
+            Request::PruneImages {
+                keep: Vec::new(),
+                apply: true,
+            },
+        ] {
+            assert_eq!(
+                recovery.delay(&request, UnexpectedEof, Duration::ZERO),
+                None
+            );
+        }
+        let inspect = Request::Inspect("task".into());
+        for failure in [NotFound, Other, PermissionDenied] {
+            assert_eq!(recovery.delay(&inspect, failure, Duration::ZERO), None);
+        }
+        assert!(
+            recovery
+                .delay(&inspect, ConnectionRefused, Duration::ZERO)
+                .is_some()
+        );
+        assert!(recovery.delay(&inspect, NotFound, Duration::ZERO).is_some());
+        recovery.first_failure = Some(Instant::now() - Duration::from_secs(4));
+        assert_eq!(
+            recovery.delay(&inspect, UnexpectedEof, Duration::from_secs(4)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn status_recovers_from_a_truncated_reply_across_listener_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let old = UnixListener::bind(&path).unwrap();
+        let serve = async {
+            let (mut client, _) = old.accept().await.unwrap();
+            assert!(matches!(
+                protocol::receive(&mut client).await.unwrap(),
+                Request::Ps { all: true }
+            ));
+            client.write_u32(10).await.unwrap();
+            client.write_all(b"{").await.unwrap();
+            drop(old);
+            std::fs::remove_file(&path).unwrap();
+            drop(client);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let new = UnixListener::bind(&path).unwrap();
+            let (mut client, _) = new.accept().await.unwrap();
+            assert!(matches!(
+                protocol::receive(&mut client).await.unwrap(),
+                Request::Ps { all: true }
+            ));
+            protocol::send(&mut client, &Reply::Ok(serde_json::json!([])))
+                .await
+                .unwrap();
+        };
+        let request = Request::Ps { all: true };
+        let status = exchange::<Vec<TaskSummary>>(&path, &request);
+        let ((), rows) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, status)
+        })
+        .await
+        .unwrap();
+        assert!(rows.unwrap().is_empty());
+    }
 }
