@@ -20,7 +20,12 @@ pub async fn pull(image: &str) -> Result<String> {
     Ok(id)
 }
 
-async fn launch(mut service: Service, image: &str, auto_remove: bool) -> Result<String> {
+async fn launch(
+    mut service: Service,
+    image: &str,
+    auto_remove: bool,
+    interrupt: impl Future<Output = std::io::Result<()>>,
+) -> Result<Option<String>> {
     use client::LaunchResult;
     let raw = image.strip_prefix("sha256:").unwrap_or(image);
     if is_id(raw) {
@@ -30,12 +35,23 @@ async fn launch(mut service: Service, image: &str, auto_remove: bool) -> Result<
         // Only an absent alias before reservation permits a second request.
         service.image = client::local_tag(&reference);
         match client::launch(service.clone(), auto_remove).await? {
-            LaunchResult::Started(id) => return Ok(id),
-            LaunchResult::MissingTag => service.image = pull(&reference).await?,
+            LaunchResult::Started(id) => return Ok(Some(id)),
+            // At this point no task has been reserved. We can abandon a pull
+            // on Ctrl+C, but must always await an in-flight Launch reply.
+            LaunchResult::MissingTag => {
+                service.image = tokio::select! {
+                    biased;
+                    signal = interrupt => {
+                        signal?;
+                        return Ok(None);
+                    }
+                    digest = pull(&reference) => digest?,
+                }
+            }
         }
     }
     match client::launch(service, auto_remove).await? {
-        LaunchResult::Started(id) => Ok(id),
+        LaunchResult::Started(id) => Ok(Some(id)),
         LaunchResult::MissingTag => Err("unexpected tag miss for a pinned image".into()),
     }
 }
@@ -83,7 +99,10 @@ pub async fn run(
     service
         .labels
         .push(("sh.roka.image".into(), args.image.clone()));
-    let id = launch(service, &args.image, args.rm).await?;
+    tokio::pin!(interrupt);
+    let Some(id) = launch(service, &args.image, args.rm, &mut interrupt).await? else {
+        return Ok(130);
+    };
     if args.detach {
         stdout.write_all(format!("{id}\n").as_bytes()).await?;
         stdout.flush().await?;
@@ -92,12 +111,13 @@ pub async fn run(
     let (done, finished) = watch::channel(false);
     let wait = async {
         let exit = tokio::select! {
-            status=client::wait(&id)=>status,
+            biased;
             signal=interrupt=>async {
                 signal.map_err(|e|e.to_string())?;
                 client::stop(&id,10).await?;
                 client::wait(&id).await
-            }.await
+            }.await,
+            status=client::wait(&id)=>status,
         };
         done.send_replace(true);
         exit

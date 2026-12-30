@@ -52,8 +52,23 @@ fn finish(result: Result<ExitCode>) -> ExitCode {
 
 #[cfg(target_os = "linux")]
 async fn run(command: Command) -> Result<ExitCode> {
-    use tokio::io;
-    let status = dispatch(command, io::stdout(), io::stderr(), tokio::signal::ctrl_c()).await?;
+    use tokio::{
+        io,
+        signal::unix::{SignalKind, signal},
+    };
+    // Register before sending Launch. A signal received while the daemon
+    // starts the task must stay queued until we know which ID to stop.
+    let interrupt = matches!(&command, Command::Run(args) if !args.detach)
+        .then(|| signal(SignalKind::interrupt()))
+        .transpose()?;
+    let status = dispatch(command, io::stdout(), io::stderr(), async move {
+        let Some(mut signal) = interrupt else {
+            return std::future::pending().await;
+        };
+        signal.recv().await;
+        Ok(())
+    })
+    .await?;
     Ok(status.into())
 }
 

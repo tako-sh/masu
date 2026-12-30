@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixListener,
+    net::{UnixListener, UnixStream},
     process::Command,
     time::{Duration, timeout},
 };
@@ -23,20 +23,28 @@ async fn respond(socket: &UnixListener, handler: impl FnOnce(Value) -> Value) {
     respond_raw(socket, |msg| json!({"Ok":handler(msg)})).await
 }
 
-async fn respond_raw(socket: &UnixListener, handler: impl FnOnce(Value) -> Value) {
+async fn request(socket: &UnixListener) -> (UnixStream, Value) {
     timeout(Duration::from_secs(10), async {
         let (mut stream, _) = socket.accept().await.unwrap();
         let len = stream.read_u32().await.unwrap();
         assert!(len < 1024 * 1024);
         let mut buf = vec![0; len as usize];
         stream.read_exact(&mut buf).await.unwrap();
-        let response = handler(serde_json::from_slice(&buf).unwrap());
-        let bytes = serde_json::to_vec(&response).unwrap();
-        stream.write_u32(bytes.len() as u32).await.unwrap();
-        stream.write_all(&bytes).await.unwrap();
+        (stream, serde_json::from_slice(&buf).unwrap())
     })
     .await
-    .expect("CLI request timed out");
+    .expect("CLI request timed out")
+}
+
+async fn reply(stream: &mut UnixStream, response: Value) {
+    let bytes = serde_json::to_vec(&response).unwrap();
+    stream.write_u32(bytes.len() as u32).await.unwrap();
+    stream.write_all(&bytes).await.unwrap();
+}
+
+async fn respond_raw(socket: &UnixListener, handler: impl FnOnce(Value) -> Value) {
+    let (mut stream, message) = request(socket).await;
+    reply(&mut stream, handler(message)).await;
 }
 
 #[tokio::test]
@@ -184,15 +192,8 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     assert_eq!(output.stderr, b"warning\n");
 }
 
-#[tokio::test]
-async fn auto_remove_distinguishes_unknown_exit_from_a_program_failure() {
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path();
-    let runtime = home.join("roka-oci");
-    fs::create_dir(&runtime).unwrap();
-    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
-    let id = "c".repeat(64);
-    let logs = home.join(".local/share/roka-runtime/logs").join(&id);
+fn empty_logs(home: &Path, id: &str) {
+    let logs = home.join(".local/share/roka-runtime/logs").join(id);
     fs::create_dir_all(&logs).unwrap();
     for name in ["stdout.log", "stderr.log"] {
         let path = logs.join(name);
@@ -201,6 +202,94 @@ async fn auto_remove_distinguishes_unknown_exit_from_a_program_failure() {
         fs::write(&path, bytes).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
+}
+
+#[tokio::test]
+async fn foreground_interrupt_cancels_a_pull_but_finishes_an_inflight_launch() {
+    for phase in ["initial", "pull", "pinned"] {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = temp.path().join("roka-oci");
+        fs::create_dir(&runtime).unwrap();
+        let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+        let id = "a".repeat(64);
+        empty_logs(temp.path(), &id);
+        let mut child = cli(temp.path())
+            .args(["run", "--rm", "demo"])
+            .spawn()
+            .unwrap();
+        if phase != "initial" {
+            respond(&socket, |msg| {
+                assert!(msg.get("Launch").is_some());
+                json!("MissingTag")
+            })
+            .await;
+        }
+        if phase == "pinned" {
+            respond(&socket, |msg| {
+                assert!(msg.get("Pull").is_some());
+                json!(format!("sha256:{}", "b".repeat(64)))
+            })
+            .await;
+            respond(&socket, |msg| {
+                assert!(msg.get("Tag").is_some());
+                Value::Null
+            })
+            .await;
+        }
+        let (mut stream, msg) = request(&socket).await;
+        let pid = child.id().unwrap() as libc::pid_t;
+        // SAFETY: the process is our own live child, waiting for this reply.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        if phase == "pull" {
+            assert!(msg.get("Pull").is_some());
+            let status = timeout(Duration::from_secs(5), child.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.code(), Some(130));
+            assert!(
+                timeout(Duration::from_millis(20), socket.accept())
+                    .await
+                    .is_err()
+            );
+            continue;
+        }
+        assert_eq!(msg["Launch"]["auto_remove"], true);
+        // The CLI must keep the original Launch socket open while interrupted.
+        assert!(
+            timeout(Duration::from_millis(50), stream.read_u8())
+                .await
+                .is_err()
+        );
+        reply(&mut stream, json!({"Ok":{"Started":id}})).await;
+        for (expected, response) in [
+            (json!({"Stop":[id,10]}), Value::Null),
+            (json!({"Wait":id}), json!(143)),
+            (json!({"RemoveStopped":id}), Value::Null),
+        ] {
+            respond(&socket, |msg| {
+                assert_eq!(msg, expected);
+                response
+            })
+            .await;
+        }
+        let status = timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.code(), Some(143));
+    }
+}
+
+#[tokio::test]
+async fn auto_remove_distinguishes_unknown_exit_from_a_program_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let runtime = home.join("roka-oci");
+    fs::create_dir(&runtime).unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    let id = "c".repeat(64);
+    empty_logs(home, &id);
     for (reply, message) in [
         (json!({"Ok": -1}), "outcome is unknown"),
         (json!({"Ok": 1}), ""),
