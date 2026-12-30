@@ -19,7 +19,6 @@ download() {
     echo "$4  $3" | sha256sum -c
 }
 
-sudo install -m755 "$GITHUB_WORKSPACE"/engine/{roka,roka-runtime,roka-run} /usr/local/bin/
 case $(dpkg --print-architecture) in
     amd64) digest=b51c267ec394499e42c6fde47f240b7b7dba57ea49df0b5acd304378b82a3b71 ;;
     arm64) digest=5cfd17f2e7a4bcf9ed67ea1b955ca893d200349b9ce6a3d3707dba415f458a1f ;;
@@ -30,6 +29,7 @@ download opencontainers/umoci v0.6.0 "$umoci" "$digest"
 sudo install -Dm755 "$umoci" /usr/local/libexec/roka/umoci
 
 if ! $runtime_only; then
+    sudo install -m755 "$GITHUB_WORKSPACE"/engine/{roka,roka-runtime,roka-run} /usr/local/bin/
     download containerd/nerdctl v2.4.5 nerdctl-2.4.5-linux-amd64.tar.gz 95ca9df6e7f87f0ead6408a4394078bc15df10ac3c7dee694ff09fd36a8ea343
     tar xzf nerdctl-2.4.5-linux-amd64.tar.gz nerdctl
     sudo install -m755 nerdctl /usr/local/bin/
@@ -48,10 +48,8 @@ sudo systemctl daemon-reload
 sudo loginctl enable-linger "$USER"
 sudo systemctl start "user@$(id -u).service"
 units="$HOME/.config/systemd/user"
-mkdir -p "$units"
-if $runtime_only; then
-    install -m644 "$GITHUB_WORKSPACE"/engine/systemd/*.service "$units/"
-else
+if ! $runtime_only; then
+    mkdir -p "$units"
     install -m644 "$GITHUB_WORKSPACE"/systemd/*.service "$units/"
 fi
 
@@ -64,9 +62,17 @@ if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) 
         printf 'abi <abi/4.0>,\nprofile roka-%s %s/%s flags=(unconfined) { userns, }\n' \
             "$binary" "$helpers" "$binary" | sudo apparmor_parser -r
     done
-    sed -i "s|/usr/bin/unshare|$helpers/unshare|" "$units/roka-runtime-anchor.service"
+    if ! $runtime_only; then
+        sed -i "s|/usr/bin/unshare|$helpers/unshare|" "$units/roka-runtime-anchor.service"
+    fi
     export PATH="$helpers:$PATH"
     echo "$helpers" >> "$GITHUB_PATH"
+fi
+
+if $runtime_only; then
+    echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+    "$GITHUB_WORKSPACE/engine/roka" system install
+    exit 0
 fi
 
 systemctl --user daemon-reload
@@ -76,7 +82,6 @@ if [[ -z ${MEMORY_ENGINE:-} || $MEMORY_ENGINE = roka ]]; then
     echo "$(( $(date +%s%N) - started ))" > "$GITHUB_WORKSPACE/results/service-start-ns"
     roka-runtime runtime-ctl check
 fi
-if $runtime_only; then exit 0; fi
 cd "$GITHUB_WORKSPACE"
 {
     uname -srmo

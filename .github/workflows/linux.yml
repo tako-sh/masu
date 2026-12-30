@@ -12,6 +12,7 @@ on:
       - benchmarks/network.sh
       - tests/runtime.sh
       - systemd/*.service
+      - systemd/test-install.sh
       - crates/**
       - src/**
       - Cargo.toml
@@ -36,7 +37,7 @@ jobs:
             runner: ubuntu-24.04-arm
     name: Build Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.stress && 90 || 30 }}
     env:
       ARCH: ${{ matrix.arch }}
     steps:
@@ -72,6 +73,8 @@ jobs:
           bash benchmarks/setup.sh --runtime-only
       - name: Exercise lifecycle, output and supervisor recovery
         run: bash tests/runtime.sh
+      - name: Verify user installation, upgrade and rollback with a live task
+        run: bash systemd/test-install.sh
       - name: Show runtime diagnostics
         if: failure()
         run: |

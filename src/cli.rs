@@ -15,6 +15,10 @@ pub(crate) enum Command {
     /// Check Linux prerequisites and the running supervisor without starting a container
     #[cfg(target_os = "linux")]
     Doctor,
+    /// Manage the local runtime
+    #[cfg(target_os = "linux")]
+    #[command(subcommand)]
+    System(SystemCommand),
     /// Control the shared Linux VM
     #[cfg(target_os = "macos")]
     Machine {
@@ -60,6 +64,13 @@ pub(crate) enum Command {
     },
     /// Remove a stopped container
     Rm { container: String },
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Subcommand, serde::Serialize, serde::Deserialize)]
+pub(crate) enum SystemCommand {
+    /// Install or upgrade the adjacent binaries and embedded systemd user units
+    Install,
 }
 
 #[derive(Subcommand, serde::Serialize, serde::Deserialize)]

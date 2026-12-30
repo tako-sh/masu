@@ -6,6 +6,8 @@ mod build;
 mod container;
 #[cfg(target_os = "linux")]
 mod doctor;
+#[cfg(target_os = "linux")]
+mod install;
 #[cfg(any(target_os = "macos", feature = "guest", test))]
 mod machine;
 
@@ -28,6 +30,11 @@ fn main() -> ExitCode {
 }
 
 fn execute(command: Command) -> Result<ExitCode> {
+    #[cfg(target_os = "linux")]
+    if matches!(command, Command::System(cli::SystemCommand::Install)) {
+        install::install()?;
+        return Ok(ExitCode::SUCCESS);
+    }
     #[cfg(target_os = "macos")]
     use machine::host::run;
     tokio::runtime::Builder::new_current_thread()
@@ -84,6 +91,9 @@ async fn dispatch(
     use container::id;
     use tokio::io::AsyncWriteExt;
     match command {
+        Command::System(cli::SystemCommand::Install) => {
+            return Err("installation requires a local Linux invocation".into());
+        }
         Command::Doctor => {
             let (report, ready) = doctor::check().await;
             stdout.write_all(report.as_bytes()).await?;
