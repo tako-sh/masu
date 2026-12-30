@@ -72,11 +72,16 @@ if plistlib.loads(sys.stdin.buffer.read()).get("com.apple.security.virtualizatio
 (cd "$work/host" && zip -q -X "$work/host.zip" roka roka-vm)
 printf '%s' "$APPLE_NOTARY_KEY_P8_BASE64" | base64 -D > "$work/AuthKey.p8"
 unset APPLE_NOTARY_KEY_P8_BASE64
-xcrun notarytool submit "$work/host.zip" --key "$work/AuthKey.p8" \
-  --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" \
-  --wait --output-format json > "$work/submission.json"
-jq -r '"Notarization \(.id) finished with status \(.status)"' "$work/submission.json"
-jq -e '.status == "Accepted"' "$work/submission.json" >/dev/null
+# Print the submission ID immediately so a slow review can be tracked even
+# if the job times out. JSON output from submit --wait is buffered until exit.
+notary=(--key "$work/AuthKey.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID")
+submission=$(xcrun notarytool submit "$work/host.zip" "${notary[@]}" --output-format json |
+  jq -ser 'select(length == 1) | .[0].id | select(type == "string" and length > 0)')
+echo "Apple notarization submission $submission"
+status=$(xcrun notarytool wait "$submission" "${notary[@]}" --timeout 30m --output-format json |
+  jq -ser 'select(length == 1) | .[0].status')
+echo "Notarization finished with status $status"
+[[ "$status" == Accepted ]]
 
 COPYFILE_DISABLE=1 tar -C "$work/host" -czf "$work/signed-host.tgz" roka roka-vm
 mv "$work/signed-host.tgz" signed-host.tgz
