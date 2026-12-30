@@ -435,12 +435,18 @@ async fn doctor_checks_the_running_protocol_even_if_host_checks_fail() {
     let runtime = temp.path().join("roka-oci");
     fs::create_dir(&runtime).unwrap();
     let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
-    for protocol in [1, 999] {
+    std::os::unix::fs::symlink("/bin/sh", temp.path().join("skopeo")).unwrap();
+    let damaged = "d".repeat(64);
+    for (protocol, degraded) in [(1, false), (999, false), (1, true)] {
         let mut cmd = cli(temp.path());
-        cmd.arg("doctor");
+        cmd.arg("doctor").env("PATH", temp.path());
         let serve = respond(&socket, |msg| {
             assert_eq!(msg, "RuntimeInfo");
-            json!({"backend": "roka-run", "version": "0.1.0", "protocol": protocol})
+            let mut info = json!({"backend": "roka-run", "version": "0.1.0", "protocol": protocol});
+            if degraded {
+                info["quarantined"] = json!([damaged]);
+            }
+            info
         });
         let (output, ()) = tokio::join!(cmd.output(), serve);
         let output = output.unwrap();
@@ -448,8 +454,18 @@ async fn doctor_checks_the_running_protocol_even_if_host_checks_fail() {
         // This disposable runtime has no anchor.
         assert!(!output.status.success());
         assert!(report.contains("Anchor"));
-        if protocol == 1 {
+        assert_eq!(
+            report.contains("/usr/bin/skopeo"),
+            roka_oci::images::checked_skopeo().is_err()
+        );
+        if degraded {
+            assert!(report.contains("FAIL  Supervisor"));
+            assert!(report.contains("1 quarantined task"));
+            assert!(report.contains(&damaged));
+            assert!(report.contains("journalctl --user -u roka-runtime.service"));
+        } else if protocol == 1 {
             assert!(report.contains("roka-run, protocol 1"));
+            assert!(report.contains("ok    Supervisor"));
         } else {
             assert!(report.contains("Incompatible runtime"));
         }

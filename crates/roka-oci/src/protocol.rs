@@ -15,6 +15,9 @@ pub struct RuntimeInfo {
     pub backend: String,
     pub version: String,
     pub protocol: u32,
+    /// Tasks whose ownership could not be reconciled during recovery or cleanup.
+    #[serde(default)]
+    pub quarantined: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

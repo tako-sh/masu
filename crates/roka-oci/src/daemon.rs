@@ -695,10 +695,20 @@ impl Runtime {
                 return Ok(Value::String("roka-run".into()));
             }
             Request::RuntimeInfo => {
+                let mut quarantined: Vec<_> = self
+                    .inventory
+                    .lock()
+                    .unwrap()
+                    .quarantine
+                    .iter()
+                    .cloned()
+                    .collect();
+                quarantined.sort_unstable();
                 return Ok(json!(protocol::RuntimeInfo {
                     backend: "roka-run".into(),
                     version: env!("CARGO_PKG_VERSION").into(),
                     protocol: protocol::VERSION,
+                    quarantined,
                 }));
             }
             Request::Launch {

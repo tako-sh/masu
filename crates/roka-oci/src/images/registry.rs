@@ -42,6 +42,12 @@ fn pinned(name: &str, pin: &str) -> String {
 
 const SKOPEO: &str = "/usr/bin/skopeo";
 
+/// Registry units execute a fixed binary independently of the caller's PATH.
+pub fn checked_skopeo() -> Result<&'static str, String> {
+    require_skopeo(Path::new(SKOPEO))?;
+    Ok(SKOPEO)
+}
+
 fn require_skopeo(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     if !path
@@ -326,7 +332,7 @@ pub(super) async fn resolve(
         return Err(format!("image platform must be linux/{arch}"));
     }
     let (name, requested) = reference(source)?;
-    require_skopeo(Path::new(SKOPEO))?;
+    checked_skopeo()?;
     let pin = match requested {
         Some(pin) => pin.to_owned(),
         None => {

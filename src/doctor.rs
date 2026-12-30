@@ -19,7 +19,6 @@ fn tools() -> Result<String, String> {
         "slirp4netns",
         "ip",
         "nft",
-        "skopeo",
     ];
     let mut missing: Vec<_> = required
         .into_iter()
@@ -30,6 +29,9 @@ fn tools() -> Result<String, String> {
         .any(|path| executable(Path::new(path)))
     {
         missing.push("bwrap");
+    }
+    if roka_oci::images::checked_skopeo().is_err() {
+        missing.push("/usr/bin/skopeo");
     }
     if missing.is_empty() {
         Ok("ID mapping, network and image helpers found".into())
@@ -145,11 +147,19 @@ pub async fn check() -> (String, bool) {
     }
     report(
         "Supervisor",
-        roka_oci::client::runtime_info().await.map(|info| {
-            format!(
+        roka_oci::client::runtime_info().await.and_then(|info| {
+            let version = format!(
                 "roka-runtime {} with {}, protocol {}",
                 info.version, info.backend, info.protocol
-            )
+            );
+            if info.quarantined.is_empty() {
+                Ok(version)
+            } else {
+                Err(format!(
+                    "{version}, {} quarantined task(s) ({}). Image and installation cleanup suspended. Check journalctl --user -u roka-runtime.service",
+                    info.quarantined.len(), info.quarantined.join(", ")
+                ))
+            }
         }),
     );
     (text, ready)
