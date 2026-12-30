@@ -20,6 +20,32 @@ const RETIRED: &str = "retired-";
 const DEFAULT_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
 const RESCAN_INTERVAL: Duration = Duration::from_secs(60);
 
+pub(super) enum Publication<'a> {
+    Blob(&'a str),
+    Step(Option<&'a Layer>),
+}
+
+// A short-lived estimate only controls when to scan. Eviction always
+// recomputes ownership and allocated space under the store lock.
+#[derive(Serialize, Deserialize)]
+struct Sweep {
+    at: SystemTime,
+    budget: u64,
+    remaining: u64,
+    // Until a matching receipt owns this publication, a sweep is mandatory.
+    // Overlapping publications fall back to a scan instead of keeping a log.
+    pending: Option<String>,
+}
+
+impl Sweep {
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        fs::write(
+            path,
+            serde_json::to_vec(self).map_err(std::io::Error::other)?,
+        )
+    }
+}
+
 fn budget() -> u64 {
     std::env::var("ROKA_BUILDER_CACHE_MAX_BYTES")
         .ok()
@@ -346,8 +372,40 @@ impl Store {
     }
 
     fn write_record(&self, key: &str, record: StepRecord) -> Result<()> {
-        let _guard = self.guard_gc()?;
-        write_json_atomic(&self.step_path(key), &record)
+        let path = self.step_path(key);
+        let guard = self.guard_gc()?;
+        write_json_atomic(&path, &record)?;
+        drop(guard);
+        let bytes = path.metadata().map(|m| allocated(&m)).unwrap_or(u64::MAX);
+        self.account_publication(bytes, Publication::Step(record.layer.as_ref()))?;
+        Ok(())
+    }
+
+    // The marker is only a scheduling hint. Count the entire allocation of
+    // each replacement without subtracting guessed savings. If a layer is
+    // uncached, failed, or still being published, collect it normally.
+    pub(super) fn account_publication(&self, bytes: u64, item: Publication<'_>) -> Result<File> {
+        let lock = Self::lock_file(&self.root.join(".lock"))?;
+        lock.lock()?;
+        let marker = self.root.join(".maintenance");
+        if let Some(mut sweep) = read::<Sweep>(&marker)
+            && sweep.remaining > 0
+        {
+            match item {
+                Publication::Blob(digest) => {
+                    if sweep.pending.replace(digest.to_owned()).is_some() {
+                        sweep.remaining = 0;
+                    }
+                }
+                Publication::Step(Some(layer)) if sweep.pending.as_ref() == Some(&layer.digest) => {
+                    sweep.pending = None;
+                }
+                Publication::Step(_) => {}
+            }
+            sweep.remaining = sweep.remaining.saturating_sub(bytes);
+            sweep.save(&marker)?;
+        }
+        Ok(lock)
     }
 
     // Called with the per-base lock held. Keep oversized trees private so
@@ -403,25 +461,28 @@ impl Store {
         self.collect(max_bytes, false)
     }
 
-    // Only defer work. Never use timestamps to authorize deletion or reuse.
-    // Publications replace a directory entry, including usage markers for
-    // writable mounts. Equal timestamps are ambiguous on coarse filesystems.
+    // New step receipts debit the available headroom without extending
+    // the deadline. Other publications still trigger a complete sweep.
     fn recently_collected(&self, max_bytes: u64) -> bool {
         let marker = self.root.join(".maintenance");
-        let Ok(swept) = marker.metadata().and_then(|m| m.modified()) else {
+        let Some(sweep) = read::<Sweep>(&marker) else {
             return false;
         };
-        swept.elapsed().is_ok_and(|age| age < RESCAN_INTERVAL)
-            && fs::read_to_string(marker).is_ok_and(|value| value == max_bytes.to_string())
-            && ["steps", "refs", "lower", "cache-mounts", "blobs/sha256"]
-                .iter()
-                .all(|dir| {
-                    self.root
-                        .join(dir)
-                        .metadata()
-                        .and_then(|m| m.modified())
-                        .is_ok_and(|changed| changed < swept)
-                })
+        let Ok(updated) = marker.metadata().and_then(|m| m.modified()) else {
+            return false;
+        };
+        sweep.budget == max_bytes
+            && sweep.pending.is_none()
+            && sweep.remaining > 0
+            && sweep.at.elapsed().is_ok_and(|age| age < RESCAN_INTERVAL)
+            && updated.elapsed().is_ok_and(|age| age < RESCAN_INTERVAL)
+            && ["refs", "lower", "cache-mounts"].iter().all(|dir| {
+                self.root
+                    .join(dir)
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|changed| changed < sweep.at)
+            })
             && free_disk_bytes(&self.root).is_some_and(|n| n >= 2 * min_free_bytes())
     }
 
@@ -432,8 +493,8 @@ impl Store {
         let idle = active.is_none();
         let pins = active.unwrap_or_default();
         self.clean_scratch(idle, &pins)?;
-        // An active peer can only add pins. A recent clean sweep is still
-        // valid until a publication, pressure or the rescan deadline.
+        // Other leases alone do not require a sweep. Always collect pins
+        // and scratch above, even while deferring the ownership scan.
         if allow_defer && self.recently_collected(max_bytes) {
             return Ok(());
         }
@@ -472,12 +533,18 @@ impl Store {
         // Never defer the next sweep if the current one retained pinned
         // blobs or was under pressure. Empty markers from old versions
         // also force a full sweep.
-        let marker = if idle && !pressure {
-            max_bytes.to_string()
+        let marker = self.root.join(".maintenance");
+        if idle && !pressure {
+            Sweep {
+                at: SystemTime::now(),
+                budget: max_bytes,
+                remaining: (max_bytes.saturating_mul(4) / 5).saturating_sub(total),
+                pending: None,
+            }
+            .save(&marker)?;
         } else {
-            String::new()
-        };
-        fs::write(self.root.join(".maintenance"), marker)?;
+            fs::write(marker, [])?;
+        }
         Ok(())
     }
 
@@ -728,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_collection_defers_only_unchanged_stores_and_always_cleans_scratch() {
+    fn deferred_collection_still_cleans_scratch_and_checks_budget() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path().into()).unwrap();
         let marker = root.path().join(".maintenance");
@@ -750,7 +817,7 @@ mod tests {
         assert!(store.step_path("old").exists());
         assert!(store.read_step("old").is_none());
 
-        // A publication must force collection even within the interval.
+        // An unclaimed blob requires collection even within the interval.
         let orphan = layer(&store, 3);
         assert!(!store.recently_collected(DEFAULT_LIMIT));
         store.collect(DEFAULT_LIMIT, true).unwrap();
@@ -758,6 +825,68 @@ mod tests {
         assert!(!store.step_path("old").exists());
         age(&marker, 1);
         assert!(!store.recently_collected(DEFAULT_LIMIT));
+    }
+
+    #[test]
+    fn small_edits_share_a_sweep_until_the_original_deadline_or_high_water_mark() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().into()).unwrap();
+        let marker = store.root.join(".maintenance");
+        store
+            .write_step("old", None, CacheKind::Application)
+            .unwrap();
+        store.maintenance(DEFAULT_LIMIT).unwrap();
+        let before = read::<Sweep>(&marker).unwrap();
+        age(&store.step_path("old"), 2);
+        let writer = store.clone().begin_build().unwrap();
+        let blob = layer(&writer, 7);
+        writer
+            .write_step("new", Some(&blob), CacheKind::Application)
+            .unwrap();
+        drop(writer);
+        let mut after = read::<Sweep>(&marker).unwrap();
+        assert_eq!(before.at, after.at);
+        assert!(store.step_path("old").exists());
+        let bytes = allocated(&store.step_path("new").metadata().unwrap())
+            + allocated(&store.blob_path(&blob.digest).metadata().unwrap());
+        assert_eq!(before.remaining - after.remaining, bytes);
+        // Replacing an existing receipt must also consume headroom.
+        after.remaining = allocated(&store.step_path("new").metadata().unwrap());
+        after.save(&marker).unwrap();
+        let writer = store.clone().begin_build().unwrap();
+        writer
+            .write_step("new", Some(&blob), CacheKind::Application)
+            .unwrap();
+        assert!(!store.recently_collected(DEFAULT_LIMIT));
+        drop(writer);
+        assert!(!store.step_path("old").exists());
+        assert!(store.blob_exists(&blob));
+        after.remaining = DEFAULT_LIMIT;
+        after.at = SystemTime::now() - RESCAN_INTERVAL;
+        after.save(&marker).unwrap();
+        assert!(!store.recently_collected(DEFAULT_LIMIT));
+        for invalid in ["", "1234", "{"] {
+            fs::write(&marker, invalid).unwrap();
+            assert!(!store.recently_collected(DEFAULT_LIMIT));
+        }
+    }
+
+    #[test]
+    fn an_owned_step_cannot_hide_an_unclaimed_blob() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().into()).unwrap();
+        for _ in 0..3 {
+            let writer = store.clone().begin_build().unwrap();
+            let orphan = layer(&writer, 1);
+            let owned = layer(&writer, 2);
+            writer
+                .write_step("cached", Some(&owned), CacheKind::Application)
+                .unwrap();
+            assert!(!store.recently_collected(DEFAULT_LIMIT));
+            drop(writer);
+            assert!(!store.blob_exists(&orphan));
+            assert!(store.blob_exists(&owned));
+        }
     }
 
     #[test]

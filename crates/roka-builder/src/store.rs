@@ -262,11 +262,14 @@ impl Store {
     /// Move a verified temporary file into the content-addressed store.
     pub fn install_blob_file(&self, temp: NamedTempFile, digest: &str, size: u64) -> Result<()> {
         let hex = validate_digest(digest)?;
-        if temp.as_file().metadata()?.len() != size {
+        let meta = temp.as_file().metadata()?;
+        if meta.len() != size {
             return Err(BuildError::new(format!("wrong size for blob {digest}")));
         }
         // A cache miss can be an existing damaged file. Publish verified
         // bytes atomically so readers holding the previous inode can finish.
+        let _guard =
+            self.account_publication(allocated(&meta), cache::Publication::Blob(digest))?;
         temp.persist(self.blobs_dir().join(hex))
             .map_err(|e| e.error)?;
         Ok(())
@@ -323,9 +326,7 @@ impl Store {
         temp.as_file().sync_all()?;
         let digest = format!("sha256:{}", hex::encode(digest));
         self.pin_blob(&digest)?;
-        // A miss can be an existing, corrupt blob of the same length. Swap
-        // in verified bytes atomically so concurrent readers keep a valid FD.
-        temp.persist(self.blob_path(&digest)).map_err(|e| e.error)?;
+        self.install_blob_file(temp, &digest, size)?;
         Ok(Layer {
             diff_id: diff_id.to_string(),
             digest,
