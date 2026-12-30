@@ -1520,7 +1520,7 @@ impl<'a> Engine<'a> {
         let mut as_dir = dest_raw.ends_with('/')
             || dest_raw == "."
             || dest_raw == "./"
-            || joined == cwd
+            || (!flags.link && joined == cwd)
             || joined == "/";
         // Only an earlier stage has immutable source layers. Always walk
         // local and named contexts using their current ignore rules.
@@ -1533,7 +1533,11 @@ impl<'a> Engine<'a> {
             Some(self.filesystem_key(
                 stage,
                 json!([
-                    "copy-stage-v0",
+                    if flags.link {
+                        "copy-stage-linked-v1"
+                    } else {
+                        "copy-stage-v0"
+                    },
                     source.ancestry(),
                     sources,
                     joined,
@@ -1550,7 +1554,8 @@ impl<'a> Engine<'a> {
         {
             return Ok(());
         }
-        let (base_rel, last_used) = self.copy_destination(stage, &joined, &mut as_dir)?;
+        let (base_rel, last_used) =
+            self.copy_destination(stage, &joined, &mut as_dir, flags.link)?;
         let (source_root, preserve_owner, context_mode, source_ignore): (
             PathBuf,
             bool,
@@ -1686,7 +1691,8 @@ impl<'a> Engine<'a> {
         // A single local tree has unique paths and cannot collide with a
         // parent in an empty image. Keep only its compressed bytes until
         // RUN, a later merge or COPY --from needs to materialize the chain.
-        let direct = single_local && stage.layers.is_empty() && stage.tree.is_none();
+        let direct =
+            flags.link || (single_local && stage.layers.is_empty() && stage.tree.is_none());
         let emit = |probe: bool| -> Result<_> {
             let scratch = if probe {
                 CopyScratch::Probe(Vec::new())
@@ -1699,12 +1705,17 @@ impl<'a> Engine<'a> {
             let overlapping = archive_sources.len() + file_sources.len() > 1;
             let mut links = LinkTracker::for_copy(overlapping);
             let mut emitted = 0usize;
-            let mut seen = overlapping.then(BTreeMap::new);
+            let sparse = flags.link
+                && source_ignore
+                    .as_ref()
+                    .is_some_and(IgnoreRules::has_includes);
+            let mut seen = (overlapping || sparse).then(BTreeMap::new);
             for (item_root, rel) in archive_sources.iter().rev() {
                 let extract_dir = tempfile::tempdir_in(&self.workspace_path)?;
                 fs::set_permissions(extract_dir.path(), fs::Permissions::from_mode(0o755))?;
                 unpack::extract_archive(&item_root.join(rel), extract_dir.path(), self.ids)?;
                 let mode = copy::CopyMode {
+                    linked: false,
                     owner,
                     mode: modes,
                     preserve_owner: true,
@@ -1757,6 +1768,7 @@ impl<'a> Engine<'a> {
                     return Err(BuildError::new("destination path is empty"));
                 }
                 let mode = copy::CopyMode {
+                    linked: flags.link,
                     owner,
                     mode: modes,
                     preserve_owner: preserve_owner && !is_heredoc,
@@ -1806,8 +1818,15 @@ impl<'a> Engine<'a> {
         // covers the normalized tar (including paths, ownership and modes)
         // and its exact parents. Avoid keeping blobs for tiny file edits.
         let reuse = !self.opts.no_cache && copy_key.is_none() && length >= layer::COPY_CACHE_MIN;
-        let compressed =
-            reuse.then(|| self.filesystem_key(stage, json!(["copy-content-v1", diff_id])));
+        let compressed = reuse.then(|| {
+            if flags.link {
+                // The normalized tar covers all inputs, including the resolved
+                // owner. It can be reused after changing the base image.
+                Store::json_cache_key(&json!(["copy-linked-v1", diff_id]))
+            } else {
+                self.filesystem_key(stage, json!(["copy-content-v1", diff_id]))
+            }
+        });
         if let Some(key) = &compressed
             && let Some(Some(layer)) = self.store.read_step(key)
             && layer.diff_id == diff_id
@@ -1818,9 +1837,12 @@ impl<'a> Engine<'a> {
             self.record_history(stage, if is_add { "add" } else { "copy" }, true);
             return Ok(());
         }
-        let validation =
-            (!self.opts.no_cache && stage.base_count > 0 && copy_key.is_none() && !reuse)
-                .then(|| self.filesystem_key(stage, json!(["copy-merge-v0", diff_id])));
+        let validation = (!flags.link
+            && !self.opts.no_cache
+            && stage.base_count > 0
+            && copy_key.is_none()
+            && !reuse)
+            .then(|| self.filesystem_key(stage, json!(["copy-merge-v0", diff_id])));
         let validated = validation
             .as_ref()
             .is_some_and(|key| self.store.read_step(key) == Some(None));
@@ -1831,9 +1853,7 @@ impl<'a> Engine<'a> {
         drop(heredoc_temp);
         match data {
             CopyData::Compressed(encoder) => {
-                stage
-                    .layers
-                    .push(self.store.finish_layer(*encoder, &diff_id)?);
+                self.append_cached(stage, self.store.finish_layer(*encoder, &diff_id)?)?;
             }
             CopyData::Tar(SpooledData::InMemory(bytes)) => {
                 self.append_tar(stage, &diff_id, bytes)?
@@ -1858,12 +1878,18 @@ impl<'a> Engine<'a> {
         stage: &mut StageState,
         joined: &str,
         as_dir: &mut bool,
+        linked: bool,
     ) -> Result<(String, Option<SystemTime>)> {
         // An empty receipt certifies that this exact parent tree needed no
         // symlink resolution or implicit directory adjustment. It says
         // nothing about the source, which is still read on every build.
-        let key = (!self.opts.no_cache)
-            .then(|| self.filesystem_key(stage, json!(["copy-dest-v0", joined, *as_dir])));
+        let key = (!self.opts.no_cache).then(|| {
+            if linked {
+                Store::json_cache_key(&json!(["copy-linked-dest-v1", joined, *as_dir]))
+            } else {
+                self.filesystem_key(stage, json!(["copy-dest-v0", joined, *as_dir]))
+            }
+        });
         let rel = joined.trim_start_matches('/');
         if let Some(key) = &key
             && let Some((None, used)) = self.store.read_step_with_usage(key)
@@ -1872,7 +1898,9 @@ impl<'a> Engine<'a> {
         }
         // join_image_path has already normalized the destination. In an
         // empty image only / is a directory and there are no links to follow.
-        if stage.layers.is_empty() && stage.tree.is_none() {
+        // A linked copy also has an empty destination, even when earlier
+        // instructions have already materialized the stage.
+        if linked || (stage.layers.is_empty() && stage.tree.is_none()) {
             if let Some(key) = &key {
                 self.store.write_step(key, None, CacheKind::Application)?;
             }
@@ -3163,6 +3191,7 @@ fn parse_run_prefix(args: &str, vars: &BTreeMap<String, String>) -> Result<Parse
 }
 
 struct CopyFlags {
+    link: bool,
     from: Option<String>,
     chown: Option<String>,
     chmod: Option<u32>,
@@ -3174,6 +3203,7 @@ fn parse_copy_flags(
     allow_from: bool,
 ) -> Result<(CopyFlags, String)> {
     let mut flags = CopyFlags {
+        link: false,
         from: None,
         chown: None,
         chmod: None,
@@ -3188,6 +3218,11 @@ fn parse_copy_flags(
         let body = token
             .strip_prefix("--")
             .ok_or_else(|| BuildError::new("invalid COPY flag"))?;
+        if body == "link" && allow_from {
+            flags.link = true;
+            rest = rest[end..].trim_start();
+            continue;
+        }
         if matches!(body, "link" | "parents" | "exclude" | "keep-git-dir") {
             return Err(BuildError::unsupported(format!(
                 "COPY flag --{body} is not supported"
@@ -3198,6 +3233,11 @@ fn parse_copy_flags(
             .ok_or_else(|| BuildError::new(format!("COPY flag '{token}' requires a value")))?;
         let value = dockerfile::expand_value(value, vars)?;
         match name {
+            "link" if allow_from => {
+                flags.link = value
+                    .parse()
+                    .map_err(|_| BuildError::new("COPY --link expects true or false"))?;
+            }
             "from" => {
                 if !allow_from {
                     return Err(BuildError::new("ADD does not support --from"));
@@ -3684,7 +3724,20 @@ mod tests {
             vec!["type=cache,target=/masu/cache,id=cache-arm64,sharing=locked"]
         );
         assert!(parse_run_prefix("--unknown=1 true", &vars).is_err());
-        assert!(parse_copy_flags("--link=true a b", &vars, true).is_err());
+        assert!(
+            parse_copy_flags("--link=true a b", &vars, true)
+                .unwrap()
+                .0
+                .link
+        );
+        assert!(
+            !parse_copy_flags("--link=false a b", &vars, true)
+                .unwrap()
+                .0
+                .link
+        );
+        assert!(parse_copy_flags("--link=typo a b", &vars, true).is_err());
+        assert!(parse_copy_flags("--link a b", &vars, false).is_err());
     }
 
     #[test]

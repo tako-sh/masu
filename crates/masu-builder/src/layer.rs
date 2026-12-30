@@ -391,7 +391,7 @@ pub fn append_fs_entry<W: Write>(
     Ok(())
 }
 
-fn validate_dest_path(dest: &str) -> Result<()> {
+pub(crate) fn validate_dest_path(dest: &str) -> Result<()> {
     // A scratch COPY can be exported without first creating the paths on
     // disk. Enforce Linux path limits even when extraction is deferred.
     if dest.len() >= 4096 || dest.as_bytes().contains(&0) {

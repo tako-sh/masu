@@ -89,7 +89,7 @@ fn helper_preserves_feature_errors_and_honors_trace_setting() {
     fs::write(&request, serde_json::to_vec(&(opts, "parent")).unwrap()).unwrap();
 
     for (instruction, trace, unsupported) in [
-        ("COPY --link marker /marker", "0", true),
+        ("COPY --parents marker /marker", "0", true),
         ("RUN --mount=type=ssh true", "0", true),
         ("ONBUILD FROM scratch", "1", false),
         ("RUN --network=typo true", "1", false),
@@ -594,6 +594,59 @@ async fn copy_resolves_source_and_destination_symlinks_within_roots() {
         .find(|entry| entry.0 == "usr/bin/app")
         .unwrap();
     assert_eq!(dest.5.as_deref(), Some("dest-via-symlink"));
+}
+
+#[tokio::test]
+async fn linked_copy_is_independent_and_replaces_destination_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(context.join("rootfs/usr/bin")).unwrap();
+    unix_fs::symlink("usr/bin", context.join("rootfs/bin")).unwrap();
+    fs::write(context.join("app"), b"standalone").unwrap();
+    let recipe = context.join("Dockerfile");
+    let copy = "COPY --link --chmod=0755 app /bin/tools/";
+    fs::write(&recipe, format!("FROM scratch\n{copy}\n")).unwrap();
+    let standalone = build(options(&context, &store)).await.unwrap();
+    for (i, workdir) in ["", "WORKDIR /existing"].iter().enumerate() {
+        fs::write(
+            &recipe,
+            format!(
+                "FROM scratch AS base\nCOPY rootfs/ /\nFROM base\n{workdir}\n{copy}\n\
+             FROM scratch\nCOPY --link --from=1 /bin/tools/app /app\n"
+            ),
+        )
+        .unwrap();
+        let mut opts = options(&context, &store);
+        opts.target = Some("1".into());
+        let image = build(opts).await.unwrap();
+        assert_eq!(
+            image.layers.last().unwrap().digest,
+            standalone.layers[0].digest
+        );
+        let root = dir.path().join(format!("root-{i}"));
+        image.materialize_rootfs(&root).unwrap();
+        assert!(!root.join("bin").is_symlink());
+        assert_eq!(fs::read(root.join("bin/tools/app")).unwrap(), b"standalone");
+        assert!(!root.join("usr/bin/tools/app").exists());
+        let final_image = build(options(&context, &store)).await.unwrap();
+        let out = dir.path().join(format!("out-{i}"));
+        final_image.materialize_rootfs(&out).unwrap();
+        assert_eq!(fs::read(out.join("app")).unwrap(), b"standalone");
+    }
+    fs::write(
+        &recipe,
+        "FROM scratch\nCOPY rootfs/ /\nCOPY --link=false app /bin/tools/\n",
+    )
+    .unwrap();
+    let image = build(options(&context, &store)).await.unwrap();
+    let root = dir.path().join("plain");
+    image.materialize_rootfs(&root).unwrap();
+    assert!(root.join("bin").is_symlink());
+    assert_eq!(
+        fs::read(root.join("usr/bin/tools/app")).unwrap(),
+        b"standalone"
+    );
 }
 
 #[tokio::test]

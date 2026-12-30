@@ -10,6 +10,8 @@ use crate::unpack::IdMap2;
 use crate::{BuildError, Result};
 
 pub struct CopyMode {
+    /// Create the destination independently of any parent filesystem.
+    pub linked: bool,
     /// Force an owner for every copied entry (--chown).
     pub owner: Option<(u64, u64)>,
     /// Force a file mode for every copied entry (--chmod).
@@ -384,6 +386,36 @@ fn collect_dirs_including_root(
     Ok(())
 }
 
+// A linked COPY must replace any lower-layer symlink along the destination
+// with a directory. Emit the parents before their children, once per layer.
+fn emit_link_parents(
+    writer: &mut TarWriter<impl std::io::Write>,
+    dest: &str,
+    owner: Option<(u64, u64)>,
+    seen: &mut Option<BTreeMap<String, bool>>,
+) -> Result<()> {
+    layer::validate_dest_path(dest)?;
+    let (uid, gid) = owner.unwrap_or_default();
+    for (end, _) in dest.match_indices('/') {
+        let parent = &dest[..end];
+        if let Some(paths) = seen {
+            if paths.contains_key(parent) {
+                continue;
+            }
+            paths.insert(parent.to_owned(), true);
+        }
+        writer.add_empty(&crate::tarwrite::Entry {
+            path: parent.to_owned(),
+            kind: crate::tarwrite::EntryKind::Directory,
+            mode: 0o755,
+            uid,
+            gid,
+            ..Default::default()
+        })?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn emit_source(
     writer: &mut TarWriter<impl std::io::Write>,
@@ -470,6 +502,12 @@ pub fn emit_source(
                 // keep merging files from this earlier directory below it.
             }
             None => {
+                // An include rule can bring back a child without its parent.
+                if mode.linked
+                    && (depth == 0 || mode.ignore.as_ref().is_some_and(DockerIgnore::has_includes))
+                {
+                    emit_link_parents(writer, dest, mode.owner, seen)?;
+                }
                 layer::append_fs_entry(writer, &source, &meta, dest, owner, mode.mode, links)?;
                 *emitted += 1;
                 if let Some(paths) = seen {
