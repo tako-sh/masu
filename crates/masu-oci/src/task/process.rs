@@ -180,6 +180,7 @@ mod tests {
 
     #[tokio::test]
     async fn reports_child_exit_once_and_never_guesses_after_reaping() {
+        let _fds = crate::TEST_FDS.read().await;
         let mut child = std::process::Command::new("sh")
             .args(["-c", "exit 42"])
             .spawn()

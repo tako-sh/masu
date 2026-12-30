@@ -51,3 +51,9 @@ pub fn volume_root() -> PathBuf {
 
 pub mod control;
 mod protocol;
+
+// fork inherits sockets and flock leases until exec closes CLOEXEC fds.
+// Tests that assert immediate last-close take the write guard. Tests that
+// spawn helpers take a shared guard and can still run concurrently.
+#[cfg(all(test, target_os = "linux"))]
+static TEST_FDS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());

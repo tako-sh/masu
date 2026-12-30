@@ -197,6 +197,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn cancelling_the_monitor_reaps_an_in_flight_exec_before_its_deadline() {
+        let _fds = crate::TEST_FDS.read().await;
         let dir = tempfile::tempdir().unwrap();
         let child = tokio::process::Command::new("sleep")
             .arg("30")
@@ -231,6 +232,7 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_reaps_an_in_flight_exec_process() {
+        let _fds = crate::TEST_FDS.read().await;
         let dir = tempfile::tempdir().unwrap();
         let child = tokio::process::Command::new("sleep")
             .arg("30")

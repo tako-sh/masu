@@ -196,6 +196,7 @@ mod tests {
 
     #[tokio::test]
     async fn short_job_final_writes_visible_before_receipt() {
+        let _fds = crate::TEST_FDS.read().await;
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("logs");
         let output = Output::open(&dir, temp.path(), None).unwrap();
@@ -214,6 +215,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_logs_still_have_readable_empty_streams() {
+        let _fds = crate::TEST_FDS.read().await;
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("logs");
         let output = Output::open(&dir, temp.path(), None).unwrap();

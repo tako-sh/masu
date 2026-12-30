@@ -195,6 +195,7 @@ fn anchor_ready(pid: &str) -> bool {
 
 #[tokio::test]
 async fn slirp_diagnostics_are_never_readiness_signals() {
+    let _fds = crate::TEST_FDS.read().await;
     let mut helper_with_warning = helper("sh");
     helper_with_warning.args([
         "-ec",

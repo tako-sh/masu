@@ -37,6 +37,7 @@ fn seed(root: &Path, command: &str) -> io::Result<String> {
 
 #[test]
 fn aliases_are_immutable_and_collection_honors_pins_and_open_leases() -> io::Result<()> {
+    let _fds = crate::TEST_FDS.blocking_write();
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let id = seed(root, "first")?;

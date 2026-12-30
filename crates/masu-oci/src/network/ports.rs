@@ -1,5 +1,6 @@
 //! Ordinary ports are confined to IPv4 loopback. Only the two private broker
 //! ports may bind a WireGuard ULA. The host helper never connects outbound.
+use rustix::io::retry_on_intr;
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
@@ -72,12 +73,14 @@ fn send(
     if !buffer.push(SendAncillaryMessage::ScmRights(&fds)) {
         return Err(io::Error::other("listener descriptor buffer"));
     }
-    sendmsg(
-        stream,
-        &[IoSlice::new(b"L")],
-        &mut buffer,
-        SendFlags::NOSIGNAL,
-    )?;
+    retry_on_intr(|| {
+        sendmsg(
+            stream,
+            &[IoSlice::new(b"L")],
+            &mut buffer,
+            SendFlags::NOSIGNAL,
+        )
+    })?;
     Ok(())
 }
 
@@ -178,12 +181,16 @@ pub(super) fn reserve_at(
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut buffer = RecvAncillaryBuffer::new(&mut space);
     let mut reply = [0];
-    recvmsg(
-        &stream,
-        &mut [IoSliceMut::new(&mut reply)],
-        &mut buffer,
-        RecvFlags::CMSG_CLOEXEC,
-    )?;
+    // A child can exit during the timed receive. Retry the interrupted
+    // syscall on the same socket without replaying the reservation.
+    retry_on_intr(|| {
+        recvmsg(
+            &stream,
+            &mut [IoSliceMut::new(&mut reply)],
+            &mut buffer,
+            RecvFlags::CMSG_CLOEXEC,
+        )
+    })?;
     let fd = buffer
         .drain()
         .find_map(|msg| match msg {
@@ -312,6 +319,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reservation_survives_runtime_exit_with_queued_connection() {
+        let _fds = crate::TEST_FDS.write().await;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let socket = tokio::net::UnixListener::bind(root.join(SOCKET)).unwrap();
