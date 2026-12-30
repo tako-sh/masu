@@ -18,6 +18,7 @@ on:
       - benchmarks/probe.c
       - benchmarks/network.sh
       - tests/runtime.sh
+      - tests/registry.sh
       - tests/reliability.sh
       - tests/compatibility.sh
       - tests/compatibility/**
@@ -57,7 +58,7 @@ jobs:
       - name: Build native binaries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libseccomp-dev
+          sudo apt-get install -y libseccomp-dev apache2-utils
           rustup toolchain install stable --profile minimal
           cargo +stable build --workspace --locked --release
       - name: Package binaries and user services
@@ -83,6 +84,8 @@ jobs:
           bash benchmarks/setup.sh --runtime-only
       - name: Exercise lifecycle, output and supervisor recovery
         run: bash tests/runtime.sh
+      - name: Push and pull a private image by digest
+        run: bash tests/registry.sh
       - name: Verify user installation, upgrade and rollback with a live task
         run: bash systemd/test-install.sh
       - name: Build and serve application Dockerfiles
