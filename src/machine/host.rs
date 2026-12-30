@@ -196,6 +196,9 @@ pub(crate) async fn run(mut cmd: Command) -> crate::Result<ExitCode> {
     let mut stream = connect(&dir).await?;
     stream.write_u8(SUBMIT).await?;
     send(&mut stream, &cmd).await?;
+    if let Some((interactive, tty)) = cmd.session() {
+        return Ok(crate::terminal::run(stream, interactive, tty).await?.into());
+    }
     let (mut reader, mut writer) = stream.into_split();
     let forward = tokio::spawn(async move {
         while tokio::signal::ctrl_c().await.is_ok() {
@@ -412,6 +415,10 @@ async fn submit(client: &mut UnixStream, ports: &Mutex<Ports>) -> io::Result<()>
         _ => None,
     };
     let mut guest = channel(share).await?;
+    if cmd.session().is_some() {
+        send(&mut guest.stream, &Request::Execute(Box::new(cmd))).await?;
+        return relay_session(client, &mut guest.stream).await;
+    }
     let published: Vec<_> = match &cmd {
         Command::Run(args) => args.publish.iter().map(|p| p.0).collect(),
         _ => vec![],

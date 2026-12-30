@@ -113,6 +113,7 @@ pub async fn run(
     service.read_only = args.read_only;
     service.limits.cpus = args.cpus;
     service.limits.memory = args.memory;
+    service.limits.swap = args.memory_swap;
     service.program.command = args.command;
     service.program.entrypoint = args
         .entrypoint

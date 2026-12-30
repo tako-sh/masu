@@ -39,6 +39,20 @@ struct GuestMemory {
     available_kib: u64,
 }
 
+// An EOF on either side ends a session. A logical stdin EOF travels in a
+// frame and keeps the reverse channel open for the final output and status.
+async fn relay_session(
+    client: &mut tokio::net::UnixStream,
+    runtime: &mut tokio::net::UnixStream,
+) -> io::Result<()> {
+    let (mut ci, mut co) = client.split();
+    let (mut ri, mut ro) = runtime.split();
+    tokio::select! {
+        result = tokio::io::copy(&mut ci, &mut ro) => result.map(|_| ()),
+        result = tokio::io::copy(&mut ri, &mut co) => result.map(|_| ()),
+    }
+}
+
 fn changes_ports(cmd: &Command) -> bool {
     matches!(cmd, Command::Run(args) if !args.publish.is_empty())
         || matches!(cmd, Command::Rm { .. })

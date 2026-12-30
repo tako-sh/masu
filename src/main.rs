@@ -15,6 +15,7 @@ mod install;
 mod machine;
 #[cfg(target_os = "linux")]
 mod storage;
+mod terminal;
 
 use clap::Parser;
 #[cfg(target_os = "linux")]
@@ -34,7 +35,20 @@ fn main() -> ExitCode {
     finish(execute(cli.command))
 }
 
-fn execute(command: Command) -> Result<ExitCode> {
+fn execute(mut command: Command) -> Result<ExitCode> {
+    if let Command::Exec {
+        tty: true,
+        size,
+        interactive,
+        ..
+    } = &mut command
+    {
+        use std::io::IsTerminal;
+        if *interactive && !std::io::stdin().is_terminal() {
+            return Err("exec -it requires a terminal on stdin. Use -i for pipes".into());
+        }
+        *size = Some(terminal::dimensions());
+    }
     #[cfg(target_os = "linux")]
     if matches!(command, Command::System(cli::SystemCommand::Install)) {
         install::install()?;
@@ -61,6 +75,17 @@ fn finish(result: Result<ExitCode>) -> ExitCode {
 
 #[cfg(target_os = "linux")]
 async fn run(mut command: Command) -> Result<ExitCode> {
+    if let Some((interactive, tty)) = command.session()
+        && let Command::Exec {
+            container,
+            command,
+            size,
+            ..
+        } = command
+    {
+        let socket = client::exec_stream(container, command, size).await?;
+        return Ok(terminal::run(socket, interactive, tty).await?.into());
+    }
     if let Command::Run(args) = &mut command {
         args.resolve_env()?;
     }
@@ -213,7 +238,9 @@ async fn dispatch(
                 client::copy_log_tail(&id, true, &mut stderr, finished, tail),
             )?;
         }
-        Command::Exec { container, command } => {
+        Command::Exec {
+            container, command, ..
+        } => {
             let output = client::exec_container(container, command).await?;
             stdout
                 .write_all(output["stdout"].as_str().unwrap_or_default().as_bytes())

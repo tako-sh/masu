@@ -85,8 +85,23 @@ pub(crate) enum Command {
         #[serde(default)]
         tail: Option<usize>,
     },
-    /// Run a non-interactive command (15 s timeout, 64 KiB per output stream)
+    /// Run a command in a live container. Use -it for an interactive shell
     Exec {
+        /// Stream binary stdin and output without the diagnostic limits
+        #[arg(short, long)]
+        #[serde(default)]
+        interactive: bool,
+        /// Allocate a controlling terminal
+        #[arg(short, long)]
+        #[serde(default)]
+        tty: bool,
+        /// Stream binary output without forwarding stdin
+        #[arg(long)]
+        #[serde(default)]
+        stream: bool,
+        #[arg(skip)]
+        #[serde(default)]
+        size: Option<(u16, u16)>,
         container: String,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -309,6 +324,10 @@ pub struct RunArgs {
     /// Limit memory, e.g. 512m
     #[arg(short, long)]
     pub(crate) memory: Option<String>,
+    /// Limit total memory plus swap. Set equal to --memory to disable swap
+    #[arg(long, requires = "memory")]
+    #[serde(default)]
+    pub(crate) memory_swap: Option<String>,
     /// Limit the number of CPUs, e.g. 0.5
     #[arg(long)]
     pub(crate) cpus: Option<String>,
@@ -320,6 +339,20 @@ pub struct RunArgs {
     /// Override the image command and its arguments
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub(crate) command: Vec<String>,
+}
+
+impl Command {
+    pub(crate) fn session(&self) -> Option<(bool, bool)> {
+        match self {
+            Self::Exec {
+                interactive,
+                tty,
+                stream,
+                ..
+            } if *interactive || *tty || *stream => Some((*interactive, *tty)),
+            _ => None,
+        }
+    }
 }
 
 impl RunArgs {

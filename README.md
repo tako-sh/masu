@@ -175,6 +175,7 @@ roka run -d --name web -p 8080:80 nginx:alpine
 roka ps
 roka logs --tail 20 web
 roka exec web nginx -v
+roka exec -it web sh
 roka stop web
 roka rm web
 ```
@@ -198,7 +199,10 @@ List named volumes with `roka volume ls`. Removing a container keeps its data. U
 
 For one-shot Linux jobs, use `roka run --job --name migrate IMAGE COMMAND`. A separate systemd user unit records the result even if the supervisor restarts. Use `roka inspect migrate` to check it and `roka rm migrate` to discard it. Jobs exclude automatic removal and restarts.
 
-Container records last for the current boot. After a reboot, Roka can reclaim a container's writable layer and logs. Store persistent data in a volume or a granted host directory. Local images and the builder cache live separately. For short diagnostics, `roka exec` accepts non-interactive commands with a 15-second timeout and a 64 KiB limit per output stream. It displays output as UTF-8 text.
+Container records last for the current boot. After a reboot, Roka can reclaim a container's writable layer and logs. Store persistent data in a volume or a granted host directory. Local images and the builder cache live separately.
+For short diagnostics, plain `roka exec` returns UTF-8 text with a 15-second timeout and a 64 KiB limit per stream. Use `roka exec --stream` for long-running commands and binary output, `-i` to pipe binary input, or `-it` for a shell with terminal resizing. Streaming commands return the process exit code. A terminal combines stdout and stderr. Closing the client ends its exec session.
+
+To limit a service, use `--cpus 0.5 --pids-limit 64 --memory 256m`. Add `--memory-swap 256m` to set the total memory plus swap limit to the same value and disable swap.
 
 If the supervisor restarts, a foreground wait can reconnect for up to a minute per outage. Interrupted status queries such as `roka ps` and `roka inspect` retry for up to three seconds. Roka never automatically repeats a command that changes container state after a lost reply.
 

@@ -19,6 +19,9 @@ on:
       - benchmarks/network.sh
       - examples/embedded.rs
       - tests/runtime.sh
+      - tests/exec.sh
+      - tests/limits.sh
+      - tests/limits.c
       - tests/registry.sh
       - tests/reliability.sh
       - tests/compatibility.sh

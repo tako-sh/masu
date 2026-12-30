@@ -81,6 +81,19 @@ async fn build(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
 // CLI code writes to bounded streams, never to the agent's own stdout.
 // Only builds need a separate process for their inherited stdio and helpers.
 async fn execute(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
+    if cmd.session().is_some()
+        && let Command::Exec {
+            container,
+            command,
+            size,
+            ..
+        } = cmd
+    {
+        return match roka_oci::client::exec_stream(container, command, size).await {
+            Ok(mut runtime) => relay_session(&mut stream, &mut runtime).await,
+            Err(e) => frame(&mut stream, 7, e.to_string().as_bytes()).await,
+        };
+    }
     if matches!(cmd, Command::Build(_)) {
         return build(stream, cmd).await;
     }

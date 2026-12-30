@@ -758,3 +758,60 @@ async fn image_commands_use_local_aliases_and_do_not_publish_partial_archives() 
         }
     }
 }
+
+#[tokio::test]
+async fn streaming_exec_sends_binary_data_and_logical_eof_before_receiving_status() {
+    use std::process::Stdio;
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("roka-oci");
+    fs::create_dir(&runtime).unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    let mut cmd = cli(temp.path());
+    cmd.args(["exec", "-i", "web", "cat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&[255, 0, 10])
+        .await
+        .unwrap();
+    let serve = async {
+        let (mut stream, msg) = request(&socket).await;
+        assert_eq!(
+            msg,
+            json!({"ExecStream":{"key":"web","args":["cat"],"tty":null}})
+        );
+        let mut data = vec![];
+        loop {
+            let kind = stream.read_u8().await.unwrap();
+            let len = stream.read_u32().await.unwrap();
+            if kind == 4 {
+                assert_eq!(len, 0);
+                break;
+            }
+            assert_eq!(kind, 0);
+            let mut input = vec![0; len as usize];
+            stream.read_exact(&mut input).await.unwrap();
+            data.extend(input);
+        }
+        assert_eq!(data, [255, 0, 10]);
+        for (channel, bytes) in [(1, data), (2, vec![0, 254]), (3, vec![29])] {
+            stream.write_u8(channel).await.unwrap();
+            stream.write_u32(bytes.len() as u32).await.unwrap();
+            stream.write_all(&bytes).await.unwrap();
+        }
+    };
+    let (out, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(child.wait_with_output(), serve)
+    })
+    .await
+    .unwrap();
+    let out = out.unwrap();
+    assert_eq!(out.status.code(), Some(29));
+    assert_eq!(out.stdout, [255, 0, 10]);
+    assert_eq!(out.stderr, [0, 254]);
+}
