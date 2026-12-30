@@ -2,6 +2,8 @@
 # For a fresh GitHub-hosted Ubuntu VM only.
 set -euo pipefail
 [[ $GITHUB_ACTIONS = true && $RUNNER_ENVIRONMENT = github-hosted ]]
+runtime_only=false
+if [[ ${1:-} == --runtime-only ]]; then runtime_only=true; fi
 mkdir results
 work=$(mktemp -d)
 cd "$work"
@@ -18,15 +20,23 @@ download() {
 }
 
 sudo install -m755 "$GITHUB_WORKSPACE"/engine/{masu,masu-runtime,masu-run} /usr/local/bin/
-download opencontainers/umoci v0.6.0 umoci.linux.amd64 b51c267ec394499e42c6fde47f240b7b7dba57ea49df0b5acd304378b82a3b71
-sudo install -Dm755 umoci.linux.amd64 /usr/local/libexec/masu/umoci
+case $(dpkg --print-architecture) in
+    amd64) digest=b51c267ec394499e42c6fde47f240b7b7dba57ea49df0b5acd304378b82a3b71 ;;
+    arm64) digest=5cfd17f2e7a4bcf9ed67ea1b955ca893d200349b9ce6a3d3707dba415f458a1f ;;
+    *) echo "Unsupported runner architecture" >&2; exit 1 ;;
+esac
+umoci="umoci.linux.$(dpkg --print-architecture)"
+download opencontainers/umoci v0.6.0 "$umoci" "$digest"
+sudo install -Dm755 "$umoci" /usr/local/libexec/masu/umoci
 
-download containerd/nerdctl v2.4.5 nerdctl-2.4.5-linux-amd64.tar.gz 95ca9df6e7f87f0ead6408a4394078bc15df10ac3c7dee694ff09fd36a8ea343
-tar xzf nerdctl-2.4.5-linux-amd64.tar.gz nerdctl
-sudo install -m755 nerdctl /usr/local/bin/
-download containernetworking/plugins v1.10.0 cni-plugins-linux-amd64-v1.10.0.tgz ce8603d6a1bd448efba5bd6dc44f38dce349f821aa57e1bb354b52628ebf1853
-sudo mkdir -p /opt/cni/bin
-sudo tar xzf cni-plugins-linux-amd64-v1.10.0.tgz -C /opt/cni/bin
+if ! $runtime_only; then
+    download containerd/nerdctl v2.4.5 nerdctl-2.4.5-linux-amd64.tar.gz 95ca9df6e7f87f0ead6408a4394078bc15df10ac3c7dee694ff09fd36a8ea343
+    tar xzf nerdctl-2.4.5-linux-amd64.tar.gz nerdctl
+    sudo install -m755 nerdctl /usr/local/bin/
+    download containernetworking/plugins v1.10.0 cni-plugins-linux-amd64-v1.10.0.tgz ce8603d6a1bd448efba5bd6dc44f38dce349f821aa57e1bb354b52628ebf1853
+    sudo mkdir -p /opt/cni/bin
+    sudo tar xzf cni-plugins-linux-amd64-v1.10.0.tgz -C /opt/cni/bin
+fi
 
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
@@ -39,7 +49,11 @@ sudo loginctl enable-linger "$USER"
 sudo systemctl start "user@$(id -u).service"
 units="$HOME/.config/systemd/user"
 mkdir -p "$units"
-install -m644 "$GITHUB_WORKSPACE"/systemd/*.service "$units/"
+if $runtime_only; then
+    install -m644 "$GITHUB_WORKSPACE"/engine/systemd/*.service "$units/"
+else
+    install -m644 "$GITHUB_WORKSPACE"/systemd/*.service "$units/"
+fi
 
 # Ubuntu gates unprivileged user namespaces by executable path.
 if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
@@ -62,6 +76,7 @@ if [[ -z ${MEMORY_ENGINE:-} || $MEMORY_ENGINE = masu ]]; then
     echo "$(( $(date +%s%N) - started ))" > "$GITHUB_WORKSPACE/results/service-start-ns"
     masu-runtime runtime-ctl check
 fi
+if $runtime_only; then exit 0; fi
 cd "$GITHUB_WORKSPACE"
 {
     uname -srmo

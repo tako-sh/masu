@@ -1,0 +1,97 @@
+name: Linux runtime
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Release version to verify and package
+        type: string
+        required: true
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+    paths:
+      - .github/workflows/linux.yml
+      - benchmarks/setup.sh
+      - benchmarks/probe.c
+      - benchmarks/network.sh
+      - tests/runtime.sh
+      - systemd/*.service
+      - crates/masu-oci/**
+      - crates/masu-run/**
+      - src/container.rs
+      - src/main.rs
+      - src/cli.rs
+      - Cargo.lock
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Same-repository branches already run on push. Always cover external PRs.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    name: Build Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ inputs.version }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build native binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libseccomp-dev
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --workspace --locked --release
+      - name: Package binaries and user services
+        run: |
+          if [[ -z "$VERSION" ]]; then
+            VERSION=$(cargo metadata --no-deps --locked --format-version 1 |
+              jq -er '[.packages[].version] | unique | select(length == 1) | .[0]')
+          fi
+          test "$(dpkg --print-architecture)" = "$ARCH"
+          test "$(target/release/masu --version)" = "masu $VERSION"
+          name="masu-v$VERSION-linux-$ARCH"
+          mkdir -p "dist/$name/systemd"
+          install -m 755 target/release/{masu,masu-runtime,masu-run} "dist/$name/"
+          install -m 644 LICENSE README.md "dist/$name/"
+          install -Dm 644 assets/readme-banner.webp "dist/$name/assets/readme-banner.webp"
+          install -m 644 systemd/{*.service,README.md} "dist/$name/systemd/"
+          cd dist
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Install the packaged rootless engine
+        run: |
+          (cd dist && sha256sum -c *.tar.gz.sha256)
+          mkdir engine
+          tar -xzf dist/*.tar.gz --strip-components=1 -C engine
+          bash benchmarks/setup.sh --runtime-only
+      - name: Exercise lifecycle, output and supervisor recovery
+        run: bash tests/runtime.sh
+      - name: Show runtime diagnostics
+        if: failure()
+        run: |
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          journalctl --user -u 'masu-runtime*' -n 80 --no-pager
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: inputs.version != ''
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
