@@ -2,7 +2,7 @@
 
 ## Report a problem privately
 
-Use the **Report a vulnerability** button on [Roka's security page](https://github.com/tako-sh/roka/security) when available. If the form is unavailable, email [the organization’s security contact](mailto:security@tako.sh). Please keep sensitive reports out of public issues and pull requests.
+Use [GitHub’s private vulnerability reporting form](https://github.com/tako-sh/roka/security/advisories/new) to contact the maintainers. If the form is unavailable, email [the organization’s security contact](mailto:security@tako.sh). Please keep sensitive reports out of public issues and pull requests.
 
 Include the affected version or commit, operating system, architecture, installation method, expected behavior and impact. Remove credentials, environment values, private image names and customer data from logs and examples. The maintainers can request additional details privately.
 
