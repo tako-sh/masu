@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::sync::Arc;
 
 mod cache;
@@ -38,7 +38,8 @@ impl LayerCompression {
     pub(crate) fn cache_key(self, input: &serde_json::Value) -> String {
         match self {
             Self::Zstd => Store::json_cache_key(input),
-            Self::Gzip => Store::json_cache_key(&serde_json::json!(["gzip", input])),
+            // Older gzip blobs could depend on the source read boundaries.
+            Self::Gzip => Store::json_cache_key(&serde_json::json!(["gzip-v2", input])),
         }
     }
 
@@ -49,14 +50,23 @@ impl LayerCompression {
 
 pub(crate) enum LayerEncoder {
     Zstd(zstd::stream::write::Encoder<'static, HashingWriter<NamedTempFile>>),
-    Gzip(flate2::write::GzEncoder<HashingWriter<NamedTempFile>>),
+    Gzip(BufWriter<flate2::write::GzEncoder<HashingWriter<NamedTempFile>>>),
 }
 
 impl Write for LayerEncoder {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         match self {
             Self::Zstd(writer) => writer.write(data),
-            Self::Gzip(writer) => writer.write(data),
+            Self::Gzip(writer) => {
+                // Deflate decisions can depend on input chunk boundaries.
+                // Feed the same full blocks for direct, staged and replayed
+                // tars. A full BufWriter drains on the next nonempty write.
+                let space = writer.capacity() - writer.buffer().len();
+                let block = if space == 0 { writer.capacity() } else { space };
+                let n = data.len().min(block);
+                writer.write_all(&data[..n])?;
+                Ok(n)
+            }
         }
     }
 
@@ -394,11 +404,12 @@ impl Store {
             LayerCompression::Zstd => {
                 LayerEncoder::Zstd(zstd::stream::write::Encoder::new(writer, 3)?)
             }
-            LayerCompression::Gzip => LayerEncoder::Gzip(
+            LayerCompression::Gzip => LayerEncoder::Gzip(BufWriter::with_capacity(
+                64 * 1024,
                 flate2::GzBuilder::new()
                     .mtime(0)
                     .write(writer, flate2::Compression::default()),
-            ),
+            )),
         })
     }
 
@@ -406,7 +417,13 @@ impl Store {
         validate_digest(diff_id)?;
         let (writer, compression) = match encoder {
             LayerEncoder::Zstd(inner) => (inner.finish()?, LayerCompression::Zstd),
-            LayerEncoder::Gzip(inner) => (inner.finish()?, LayerCompression::Gzip),
+            LayerEncoder::Gzip(inner) => (
+                inner
+                    .into_inner()
+                    .map_err(|err| err.into_error())?
+                    .finish()?,
+                LayerCompression::Gzip,
+            ),
         };
         let (mut temp, digest, size) = writer.finish();
         temp.flush()?;
@@ -542,6 +559,26 @@ mod tests {
         fs::write(store.blob_path(&layer.digest), b"bad").unwrap();
         assert!(!store.verify_blob(&layer));
         assert!(store.read_blob_limited(&layer.digest, 1024).is_err());
+    }
+
+    #[test]
+    fn compressed_digests_are_independent_of_source_read_sizes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().into())?;
+        let mut bytes = vec![42; 512 * 1024 + 17];
+        bytes[..512].fill(0);
+        let diff_id = format!("sha256:{}", sha256_hex(&bytes));
+        for compression in [LayerCompression::Zstd, LayerCompression::Gzip] {
+            let expected = store.store_layer_from_reader(&bytes[..], &diff_id, compression)?;
+            for chunk_size in [512, 8191, 65_536, 131_073] {
+                let mut encoder = store.layer_encoder(compression)?;
+                for chunk in bytes.chunks(chunk_size) {
+                    encoder.write_all(chunk)?;
+                }
+                assert_eq!(store.finish_layer(encoder, &diff_id)?, expected);
+            }
+        }
+        Ok(())
     }
 
     #[test]

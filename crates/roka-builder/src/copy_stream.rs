@@ -1,5 +1,5 @@
 //! Hash the normalized COPY tar while deciding how much of it to keep.
-//! A directory probe normally holds just one block. After an edit we can
+//! A prefix probe normally holds just one block. After an edit we can
 //! recover earlier blocks from the previous layer without walking the source
 //! again. The receipt is a hint only. Check the recovered bytes against the
 //! full SHA-256 of the prefix read from the current context before using them.
@@ -145,7 +145,7 @@ impl<'a> CopyWriter<'a> {
     pub(crate) fn new(
         target: CopyTarget<'a>,
         probe: bool,
-        directory: bool,
+        track_prefixes: bool,
         previous: &'a [CopyHint],
     ) -> Result<Self> {
         Ok(Self {
@@ -158,7 +158,7 @@ impl<'a> CopyWriter<'a> {
             },
             hash: Sha256::new(),
             length: 0,
-            checkpoints: directory.then(Vec::new),
+            checkpoints: track_prefixes.then(Vec::new),
             prefix: None,
         })
     }

@@ -1831,15 +1831,20 @@ impl<'a> Engine<'a> {
                 "COPY with multiple sources requires a directory destination ending with '/'",
             ));
         }
+        let local_copy = source_ignore.is_some() && !is_add;
+        let overlapping = copy_sources.len() > 1;
         let single_local = match copy_sources.as_slice() {
-            [CopySource::File(file)] if !is_add && flags.from.is_none() => Some(file),
+            [CopySource::File(file)] if local_copy => Some(file),
             _ => None,
         };
         // A single local tree has unique paths and cannot collide with a
         // parent in an empty image. Keep only its compressed bytes until
         // RUN, a later merge or COPY --from needs to materialize the chain.
         let direct = flags.link
-            || (single_local.is_some() && stage.layers.is_empty() && stage.tree.is_none());
+            || (single_local.is_some()
+                && flags.from.is_none()
+                && stage.layers.is_empty()
+                && stage.tree.is_none());
         let target = CopyTarget {
             store: &self.store,
             compression: self.opts.compression,
@@ -1848,15 +1853,18 @@ impl<'a> Engine<'a> {
         let source = single_local
             .filter(|_| destination.key.is_some())
             .and_then(|file| fs::symlink_metadata(source_root.join(&file.path)).ok());
-        let directory = source.as_ref().is_some_and(fs::Metadata::is_dir);
+        // Globs and multiple sources have no single timestamp to predict a
+        // hit. Checkpoint the final tar after applying ignore and merge rules.
+        let track_prefixes = destination.key.is_some()
+            && local_copy
+            && (overlapping || source.as_ref().is_some_and(fs::Metadata::is_dir));
         let emit = |probe: bool| -> Result<_> {
             let mut builder = TarWriter::new(CopyWriter::new(
                 target,
                 probe,
-                directory,
+                track_prefixes,
                 &destination.previous,
             )?);
-            let overlapping = copy_sources.len() > 1;
             let mut links = LinkTracker::for_copy(overlapping);
             let mut emitted = 0usize;
             let sparse = flags.link
@@ -1961,16 +1969,15 @@ impl<'a> Engine<'a> {
             }
             Ok(builder.finish()?)
         };
-        // A directory can now detect an edit mid-stream even when the root
-        // timestamp is unchanged. For files and legacy receipts the time
-        // remains a prediction only. Always hash the tar before reuse.
-        let probe = stage.tree.is_none()
-            && destination.last_used.is_some_and(|used| {
-                (directory && !destination.previous.is_empty())
-                    || source
+        // Prefix hits avoid staging or compressing even after a previous step
+        // materialized the stage. Always hash the entire tar before reuse.
+        let probe = (track_prefixes && !destination.previous.is_empty())
+            || (stage.tree.is_none()
+                && destination.last_used.is_some_and(|used| {
+                    source
                         .as_ref()
                         .is_some_and(|meta| meta.modified().is_ok_and(|time| time <= used))
-            });
+                }));
         let mut scratch = emit(probe)?;
         let diff_id = scratch.diff_id();
         let checkpoints = scratch.take_checkpoints();

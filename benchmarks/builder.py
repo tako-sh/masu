@@ -30,22 +30,27 @@ def verify(layout, config):
     return desc["digest"]
 
 
-def fixture(root, files, mib):
+def fixture(root, files, mib, multi):
     project = root / "project"
     src = project / "src"
     src.mkdir(parents=True)
-    (project / "Dockerfile").write_text("FROM scratch\nCOPY src/ /app/\n")
     if files:
+        instruction = "COPY src/ /app/"
         for i in range(files):
             (src / str(i)).write_text(f"file-{i:08d}\n")
         target = src / str(files // 2)
     else:
+        instruction = "COPY src/data /data"
         target = src / "data"
         rng = random.Random(307)
         with target.open("wb") as output:
             for _ in range(mib):
                 output.write(rng.randbytes(1024 ** 2))
-        (project / "Dockerfile").write_text("FROM scratch\nCOPY src/data /data\n")
+    if multi:
+        # Make even a one-file fixture expand into multiple sources.
+        (src / "marker").write_text("marker\n")
+        instruction = "COPY --link src/* /app/"
+    (project / "Dockerfile").write_text(f"FROM scratch\n{instruction}\n")
     return project, target
 
 
@@ -62,7 +67,7 @@ def trials(root, count, rounds, mode):
 
 
 def measure(root, timer, binaries, args, files):
-    project, target = fixture(root, files, args.mib)
+    project, target = fixture(root, files, args.mib, args.multi)
     order = list(range(len(binaries)))
     for index in order:
         steps = root / str(index) / "store" / "steps"
@@ -128,6 +133,8 @@ if __name__ == "__main__":
     parser.add_argument("binaries", nargs="+", type=Path)
     parser.add_argument("--files", type=int, default=8192)
     parser.add_argument("--mib", type=int, default=4)
+    parser.add_argument("--multi", action="store_true",
+                        help="use COPY --link src/* with multiple matching files")
     parser.add_argument("--rounds", type=int, default=11)
     parser.add_argument("--seed-steps", type=int, default=0)
     parser.add_argument("--held", action="store_true",
