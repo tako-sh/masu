@@ -26,8 +26,16 @@ Keep `masu`, `masu-vm` and `guest/` together. From your project, try `masu build
 
 The preview runs ARM64 images. Builds share the selected project folder read-only over VirtioFS while the command runs. Choose a project directory that contains only files you trust the guest to read. Use a Dockerfile inside it. Host-side archive exports and custom store paths are unavailable. The VM has its own registry settings. Commands use a private socket and vsock, with no SSH server or network control endpoint.
 
+One guest agent handles concurrent commands and forwarded ports. Builds use a separate process. The runtime forwards connections only to live containers with a matching published port.
+
 ## Validation
 
 The [manual workflow](https://github.com/tako-sh/masu/actions/workflows/macos.yml) builds both halves. The Mac job runs the host tests, cross-compiles both executables for ARM64 with the Apple SDK and checks their ad hoc signatures. The ARM64 job boots Debian under QEMU and builds and runs a probe from a read-only shared directory. On runners with vhost-vsock it also exercises the command bridge. GitHub’s hosted Mac runner lacks nested virtualization, so an actual Apple Silicon boot still needs hardware validation.
 
 On a supported Mac, run `bash smoke.sh` from the extracted bundle. The test uses a disposable home directory, pulls Alpine, builds a local image, checks persistence across a reboot, serves a file on localhost:18081, and verifies shutdown protection. Linux benchmarks exclude VM overhead.
+
+## Measure on your Mac
+
+From the extracted bundle, run `python3 benchmark.py > mac.json`. The benchmark sets up a separate VM in a temporary home, pulls Alpine and measures first boot, three subsequent boots and 20 warm trials per command. It removes the VM after shutdown. Each result includes the raw samples, median and p95 in milliseconds.
+
+The Mac clock measures CLI launch to the first byte of output and to exit after cleanup. This includes the VM bridge and log delivery. Linux measures startup inside the container, so compare Mac runs on the same machine. The four-container burst, `exec` and cached 4 MiB `COPY` also use the Mac clock. Pull time is excluded.

@@ -48,7 +48,7 @@ jobs:
           mkdir -p masu-macos-arm64/guest
           tar -C masu-macos-arm64 -xzf host.tgz
           tar -C masu-macos-arm64/guest -xzf guest.tgz
-          install -m644 LICENSE macos/{README.md,smoke.sh} masu-macos-arm64/
+          install -m644 LICENSE macos/{README.md,smoke.sh,benchmark.py} masu-macos-arm64/
           test -x masu-macos-arm64/masu
           test -x masu-macos-arm64/masu-vm
           test -s masu-macos-arm64/guest/root.img
