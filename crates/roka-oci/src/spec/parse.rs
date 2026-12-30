@@ -103,7 +103,7 @@ impl TryFrom<service::Mount> for Mount {
                 target,
                 read_only,
             } => {
-                // The actual source is also opened under the managed root
+                // The supervisor checks host grants and opens the directory
                 // without following symlinks when constructing the bundle.
                 if !Path::new(&source).is_absolute()
                     || source.chars().any(|c| c == ',' || c.is_control())

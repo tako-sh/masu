@@ -141,12 +141,14 @@ pub(super) async fn launch(bundle: &Path, id: &str, logs: bool) -> Result<String
         .arg(format!(
             "--property=ExecStopPost={exe} runtime-record {attempt}"
         ));
-    if let Some(root) = env::var_os("ROKA_DATA_DIR") {
-        command.arg(format!(
-            "--setenv=ROKA_DATA_DIR={}",
-            literal(Path::new(&root))?
-        ));
-    }
+    // Pass the supervisor's policy even when the user manager has a
+    // different environment. Keep the JSON out of command-line arguments.
+    command
+        .env(
+            "ROKA_BIND_RULES",
+            env::var_os("ROKA_BIND_RULES").unwrap_or_else(|| "[]".into()),
+        )
+        .arg("--setenv=ROKA_BIND_RULES");
     command
         .arg(exe)
         .arg("runtime-exec")

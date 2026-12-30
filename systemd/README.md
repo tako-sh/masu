@@ -62,6 +62,23 @@ Removing a standalone container disconnects its link and releases its published 
 
 Containers launched with `roka run --rm` are single-use. The CLI normally removes the container after it finishes reading both output streams. If the client disconnects, the runtime lets the command finish and removes the container after a 60-second grace period. Restarting the supervisor restores this cleanup policy. If the supervisor loses the original exit status, the CLI reports an unknown outcome and exits with code 1. Check the command’s effects before retrying it.
 
+## Host access for embedded services
+
+By default the runtime denies external host directory mounts and only publishes ports on loopback. The service account controls these grants. Every client with access to its socket shares them. Use separate accounts to isolate clients.
+
+For example, a drop-in for `roka-runtime.service` can allow a read-only source directory per project and a shared writable output directory.
+
+```ini
+[Service]
+Environment='ROKA_BIND_RULES=[{"source":"/srv/projects/*/files","target":"/src"},{"source":"/srv/output","target":"/out","writable":true}]'
+```
+
+Each `*` in a source matches one identifier, such as `demo`. The first directory must be literal. Host directories must already exist and paths cannot contain symlinks. A target of `*` permits any otherwise valid container destination. Use an exact target when possible. These rules replace the old directory layout under `ROKA_DATA_DIR`. Named volumes and installer caches use separate runtime-managed storage.
+
+To allow a private IPv6 listener, set the same `Environment=ROKA_PEER_PORTS=8080,8443` in drop-ins for both `roka-runtime.service` and `roka-runtime-network.service`. Host and target TCP ports must match and be at least 1024. The requested address must belong to the host and be unique-local. Labels cannot enable host access.
+
+Run `systemctl --user daemon-reload` and restart the affected services during a maintenance window. For an upgrade to launch protocol 2, update the CLI, launcher, supervisor and embedding client together. Use `Service.volume_project` for qualified volume names, `Network::native` for a private gateway, and an explicit install cache target and scope for prepared layers.
+
 ## Troubleshooting
 
 ```sh

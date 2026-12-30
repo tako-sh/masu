@@ -11,6 +11,7 @@ edition.workspace = true
 fixtures = []
 
 [dependencies]
+roka-oci.workspace = true
 libc = "0.2"
 linux-raw-sys = "0.12"
 serde = { version = "1", features = ["derive"] }

@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
+mod binds;
+pub use binds::BindPolicy;
 mod files;
 pub(crate) mod install;
 pub(crate) mod limits;

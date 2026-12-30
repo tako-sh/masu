@@ -25,9 +25,8 @@ fn service_boundaries_and_limits() {
         host: None,
         target: 80,
     });
-    app.mounts.push(
-        service::Mount::bind("/opt/roka/apps/app/prod/data/app", "/roka/data", false).unwrap(),
-    );
+    app.mounts
+        .push(service::Mount::bind("/srv/project/data", "/data", false).unwrap());
     app.user = Some("1000:1001".into());
     app.umask = Some(7);
     app.limits = service::Limits {
@@ -195,7 +194,7 @@ fn malformed_or_untrusted_options_are_rejected() {
     for target in ["/proc", "/data/../etc", "/data/logs", "/data", "/etc/hosts"] {
         let mut app = request();
         app.mounts
-            .push(service::Mount::bind("/opt/roka/shared/data/app", "/data", false).unwrap());
+            .push(service::Mount::bind("/srv/shared", "/data", false).unwrap());
         app.mounts.push(service::Mount::Tmpfs {
             target: target.into(),
             read_only: false,
@@ -250,23 +249,28 @@ fn named_volumes_require_an_unambiguous_project() {
 #[test]
 fn managed_binds_do_not_follow_host_symlinks() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("apps/app/prod/data/app");
+    let path = root.path().join("demo/files");
+    let policy = BindPolicy::parse(
+        &json!([{
+            "source": root.path().join("*/files"),
+            "target": "/data",
+            "writable": true
+        }])
+        .to_string(),
+    )
+    .unwrap();
     fs::create_dir_all(&path).unwrap();
     let mut bind = Mount {
         target: "/data".into(),
         source: path.display().to_string(),
         ..Default::default()
     };
-    assert_eq!(files::managed(root.path(), &bind).unwrap(), path);
+    assert_eq!(files::managed(&policy, &bind).unwrap(), path);
     fs::remove_dir(&path).unwrap();
     symlink(root.path(), &path).unwrap();
-    assert!(files::managed(root.path(), &bind).is_err());
-    bind.source = root
-        .path()
-        .join("apps/app/prod/data/roka")
-        .display()
-        .to_string();
-    assert!(files::managed(root.path(), &bind).is_err());
+    assert!(files::managed(&policy, &bind).is_err());
+    bind.source = root.path().join("demo/other").display().to_string();
+    assert!(files::managed(&policy, &bind).is_err());
 }
 
 #[test]
@@ -424,9 +428,9 @@ fn installer_requires_a_private_cache_and_no_data_mounts() {
         assert!(Spec::try_from(bad).is_err());
     }
     let mut mounted = installer.clone();
-    mounted.mounts.push(
-        service::Mount::bind("/opt/roka/apps/app/prod/data/app", "/roka/data", false).unwrap(),
-    );
+    mounted
+        .mounts
+        .push(service::Mount::bind("/srv/project/data", "/data", false).unwrap());
     assert!(Spec::try_from(mounted).is_err());
     let mut published = installer.clone();
     published.ports.push(service::PublishedPort {
@@ -517,8 +521,7 @@ fn mount_and_port_counts_are_bounded() {
 
 #[test]
 fn mount_target_overlap_respects_component_boundaries() {
-    let bind =
-        |target: &str| service::Mount::bind("/opt/roka/shared/data/app", target, false).unwrap();
+    let bind = |target: &str| service::Mount::bind("/srv/shared", target, false).unwrap();
     let tmpfs = |target: &str| service::Mount::Tmpfs {
         target: target.into(),
         read_only: false,

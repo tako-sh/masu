@@ -220,18 +220,10 @@ pub(super) fn volume(root: &Path, rootfs: &Path, mount: &Mount) -> Result<PathBu
     Ok(data)
 }
 
-pub(super) fn managed(root: &Path, mount: &Mount) -> Result<PathBuf, String> {
+pub(super) fn managed(policy: &super::BindPolicy, mount: &Mount) -> Result<PathBuf, String> {
     let source = Path::new(&mount.source);
-    let relative = source
-        .strip_prefix(root)
-        .map_err(|_| "Bind source outside Roka data")?;
-    let parts: Vec<_> = relative.iter().map(|s| s.to_str().unwrap_or("")).collect();
-    match parts.as_slice() {
-        ["apps", app, env, "data", "app"] if identifier(app) && identifier(env) => (),
-        ["shared", "data", "app"] if mount.target == "/roka/shared-data" => (),
-        ["runtime", "compose", project]
-            if identifier(project) && mount.target == "/run/roka" && mount.read_only => {}
-        _ => return Err("Unapproved host bind source".into()),
+    if !policy.allows(source, &mount.target, mount.read_only) {
+        return Err("Host bind denied by ROKA_BIND_RULES".into());
     }
     directory(source)?;
     Ok(source.to_owned())
@@ -274,14 +266,11 @@ pub(super) fn mounts(
         let path = super::install::cache(&crate::data_dir(), scope, user)?;
         mounts.push(bind(&path, target, false, false));
     }
-    let root = std::env::var_os("ROKA_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "/opt/roka".into());
     let mut custom: Vec<_> = spec.mounts.iter().collect();
     custom.sort_by_key(|m| m.target.len());
     for m in custom {
         let source = match m.kind.as_str() {
-            "bind" => managed(&root, m)?,
+            "bind" => managed(super::BindPolicy::configured()?, m)?,
             "volume" => volume(&crate::volume_root(), &image.rootfs, m)?,
             "tmpfs" => {
                 let mut options = vec!["nosuid".to_owned(), "nodev".to_owned()];

@@ -76,17 +76,7 @@ fn approved(source: &Path, dest: &str, ro: bool, cache_owner: Option<(u32, u32)>
     if let Ok(suffix) = source.strip_prefix(private.join("volumes")) {
         return suffix.iter().count() == 2 && suffix.ends_with("_data");
     }
-    let root = env::var_os("ROKA_DATA_DIR").unwrap_or_else(|| "/opt/roka".into());
-    let Ok(relative) = source.strip_prefix(root) else {
-        return false;
-    };
-    let parts: Vec<_> = relative.iter().map(|s| s.to_str().unwrap_or("")).collect();
-    match parts.as_slice() {
-        ["apps", _, _, "data", "app"] => true,
-        ["shared", "data", "app"] => dest == "/roka/shared-data",
-        ["runtime", "compose", _] => dest == "/run/roka" && ro,
-        _ => false,
-    }
+    roka_oci::spec::BindPolicy::configured().is_ok_and(|policy| policy.allows(source, dest, ro))
 }
 
 pub fn validate(mounts: &[Volume], job_owner: Option<(u32, u32)>) -> std::io::Result<()> {

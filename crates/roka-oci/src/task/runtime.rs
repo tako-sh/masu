@@ -68,6 +68,7 @@ async fn check() -> Result<()> {
 }
 
 pub(crate) async fn preflight() -> std::result::Result<(), String> {
+    crate::spec::BindPolicy::configured()?;
     check()
         .await
         .map_err(|error| format!("roka-run preflight failed: {error}"))
