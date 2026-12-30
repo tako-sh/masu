@@ -10,27 +10,33 @@ Masu is experimental. Releases run on Linux (amd64 and arm64). There’s also an
 
 ## Performance
 
-With the engine running and the image already local, Masu started its first container in **8.6 ms**. Docker took **179.0 ms**. Those are medians from three fresh Linux VMs.
+### Linux
 
-After warmup, the app started in **7.5 ms**. The full `run --rm` took **10.8 ms**, including cleanup. Running `exec` in an existing container took **4.7 ms**.
+With the engine running and the image already local, Masu started its first container in **7.5 ms**. Docker took **155.8 ms**. Those are medians from three fresh Linux VMs.
+
+After warmup, the app started in **6.4 ms**. The full `run --rm` took **10.0 ms**, including cleanup. Running `exec` in an existing container took **4.1 ms**.
 
 <p>
   <picture>
     <source media="(max-width: 700px)" srcset="assets/benchmark-speed-mobile.svg">
-    <img src="assets/benchmark-speed.svg" alt="Masu median startup, run --rm and exec times were 7.5, 10.8 and 4.7 ms." width="100%">
+    <img src="assets/benchmark-speed.svg" alt="Masu median startup, run --rm and exec times were 6.4, 10.0 and 4.1 ms." width="100%">
   </picture>
 </p>
 
-Masu used **12.1 MiB of RAM** with one sleeping container and **13.0 MiB** with 50. That counts the engine and its helpers, excluding the apps.
+Masu used **7.4 MiB of RAM** with one sleeping container and **8.1 MiB** with 50. After four more containers launched and exited together, it settled at **9.7 MiB**. These numbers count the engine and its helpers, excluding the apps.
 
 <p>
   <picture>
     <source media="(max-width: 700px)" srcset="assets/benchmark-memory-mobile.svg">
-    <img src="assets/benchmark-memory.svg" alt="Masu used 12.1, 12.3 and 13.0 MiB with 1, 10 and 50 containers." width="100%">
+    <img src="assets/benchmark-memory.svg" alt="Masu used 7.4, 7.6 and 8.1 MiB with 1, 10 and 50 containers." width="100%">
   </picture>
 </p>
 
-Masu and Podman ran rootless. Docker and nerdctl ran as root. [How we measured it](benchmarks) · [Run at `9b7b940`](https://github.com/tako-sh/masu/actions/runs/52667667669)
+Masu and Podman ran rootless. Docker and nerdctl ran as root. [How we measured it](benchmarks) · [Run at `1aacaf7`](https://github.com/tako-sh/masu/actions/runs/52674312055)
+
+### macOS
+
+The [Apple Silicon preview](macos#measure-on-your-mac) includes a separate benchmark for VM boot, command latency and memory. Run `python3 benchmark.py > benchmarks-macos.json` from the unpacked bundle. The Mac clock includes the trip through the VM.
 
 ## Install
 

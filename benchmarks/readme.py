@@ -64,7 +64,7 @@ def chart(columns, footer, detail, mobile):
 
 def refresh(report):
     sha, run_id = report["commit"], report["run_id"]
-    if (report["suite"] != "all" or not re.fullmatch("[0-9a-f]{40,64}", sha)
+    if (report["platform"] != "linux-amd64" or report["suite"] != "all" or not re.fullmatch("[0-9a-f]{40,64}", sha)
             or not str(run_id).isdigit()):
         raise ValueError("Expected a complete GitHub benchmark report")
     times = report["timing_ms"]
@@ -107,17 +107,23 @@ def refresh(report):
 
     start, run, execute = [values[0] for _, values in speed]
     one, ten, fifty = [values[0] for _, values in memory]
-    paragraph = f'''With the engine running and the image already local, Masu started its first container in **{cold[0]:.1f} ms**. Docker took **{cold[2]:.1f} ms**. Those are medians from three fresh Linux VMs.
+    paragraph = f'''### Linux
+
+With the engine running and the image already local, Masu started its first container in **{cold[0]:.1f} ms**. Docker took **{cold[2]:.1f} ms**. Those are medians from three fresh Linux VMs.
 
 After warmup, the app started in **{start:.1f} ms**. The full `run --rm` took **{run:.1f} ms**, including cleanup. Running `exec` in an existing container took **{execute:.1f} ms**.
 
 {picture("speed", f"Masu median startup, run --rm and exec times were {start:.1f}, {run:.1f} and {execute:.1f} ms.")}
 
-Masu used **{one:.1f} MiB of RAM** with one sleeping container and **{fifty:.1f} MiB** with 50. That counts the engine and its helpers, excluding the apps.
+Masu used **{one:.1f} MiB of RAM** with one sleeping container and **{fifty:.1f} MiB** with 50. After four more containers launched and exited together, it settled at **{column("after-burst", True)[0]:.1f} MiB**. These numbers count the engine and its helpers, excluding the apps.
 
 {picture("memory", f"Masu used {one:.1f}, {ten:.1f} and {fifty:.1f} MiB with 1, 10 and 50 containers.")}
 
-Masu and Podman ran rootless. Docker and nerdctl ran as root. [How we measured it](benchmarks) · [Run at `{sha[:7]}`](https://github.com/tako-sh/masu/actions/runs/{run_id})'''
+Masu and Podman ran rootless. Docker and nerdctl ran as root. [How we measured it](benchmarks) · [Run at `{sha[:7]}`](https://github.com/tako-sh/masu/actions/runs/{run_id})
+
+### macOS
+
+The [Apple Silicon preview](macos#measure-on-your-mac) includes a separate benchmark for VM boot, command latency and memory. Run `python3 benchmark.py > benchmarks-macos.json` from the unpacked bundle. The Mac clock includes the trip through the VM.'''
     path = Path("README.md")
     before, rest = path.read_text().split("## Performance\n")
     _, after = rest.split("## Install\n")
