@@ -195,7 +195,11 @@ pub(super) async fn copy_until(
     mut done: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let file = Arc::new(open(path, false)?);
-    let events = watch(path).ok();
+    // Read immediately. A short command often exits during the first read.
+    // Closing inotify descriptors can block the guest's single I/O thread,
+    // so only subscribe when the command is still running after that burst.
+    let subscribe_at = tokio::time::Instant::now() + std::time::Duration::from_millis(3);
+    let mut subscription = None;
     let mut cursor = 0;
     loop {
         // Read the completion flag first so an exit racing the read always
@@ -213,11 +217,58 @@ pub(super) async fn copy_until(
         if finished || !linked {
             return Ok(());
         }
-        tokio::select! {
-            event = change(events.as_ref()) => event?,
-            changed = done.changed() => if changed.is_err() {return Ok(());},
+        if let Some(ref events) = subscription {
+            tokio::select! {
+                event = change(Option::as_ref(events)) => event?,
+                changed = done.changed() => if changed.is_err() {return Ok(());},
+            }
+        } else {
+            tokio::select! {
+                biased;
+                changed = done.changed() => if changed.is_err() {return Ok(());},
+                _ = tokio::time::sleep_until(subscribe_at) => {
+                    subscription = Some(watch(path).ok());
+                }
+            }
+            // Unconditionally re-read once armed. This includes any writes
+            // between our snapshot and installing the watch.
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn foreground_copy_streams_before_exit_and_drains_the_final_write() {
+    use tokio::time::{Duration, timeout};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let file = create(&path, 1024).unwrap();
+    let (send, done) = tokio::sync::watch::channel(false);
+    let (mut reader, writer) = tokio::io::duplex(64);
+    let copy = copy_until(&path, writer, done);
+    let app = async {
+        let mut data = [0; 5];
+        append(&file, b"first").unwrap();
+        reader.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"first");
+        append(&file, b"early").unwrap();
+        reader.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"early");
+        append(&file, b"later").unwrap();
+        reader.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"later");
+        append(&file, b"final").unwrap();
+        send.send_replace(true);
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"final");
+    };
+    timeout(Duration::from_secs(2), async {
+        let (copied, ()) = tokio::join!(copy, app);
+        copied.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[cfg(all(test, target_os = "linux"))]
