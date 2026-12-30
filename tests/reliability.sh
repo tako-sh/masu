@@ -149,13 +149,47 @@ def cycle(slot, index):
                      str(code), code=code)
         assert result.stdout == "out-" + token and result.stderr == "err-" + token, result
 
-def resources(pids, group):
+def resident_children(pids, groups):
+    # Include reparented descendants in the service cgroups. The supervisor
+    # can lazily grow its idle launcher pool to four even after warm-up.
+    fixed = set()
+    launchers = set()
+    for unit, group in groups.items():
+        members = {int(p) for file in group.rglob("cgroup.procs")
+                   for p in file.read_text().split()}
+        assert pids[unit] in members, (unit, members)
+        for child in members - {pids[unit]}:
+            args = (Path("/proc") / str(child) / "cmdline").read_bytes().split(b"\0")
+            if (unit == supervisor and os.path.basename(args[0]) == b"roka-run"
+                    and args[1:] == [b"serve-tasks", b""]):
+                launchers.add(child)
+            else:
+                fixed.add((unit, child, os.path.basename(args[0])))
+    assert len(launchers) <= 4, ("leaked launchers", launchers)
+    # cgroup.procs omits zombies. Restrict ps to children of these processes.
+    parents = set(pids.values()) | launchers | {p for _, p, _ in fixed}
+    # Select the main processes as well so ps succeeds with zero children.
+    rows = run("ps", "-p", ",".join(map(str, pids.values())), "--ppid",
+               ",".join(map(str, parents)), "-o", "pid=,ppid=,stat=").stdout
+    zombies = [line for line in rows.splitlines() if line.split()[2].startswith("Z")]
+    assert not zombies, ("unreaped children", zombies)
+    return fixed
+
+def resources(pids, groups, expected_children):
     assert all(pid(unit) == expected for unit, expected in pids.items()), "service restarted"
     assert json.loads(roka("ps", "-a", "--json")) == []
     for directory in [runtime / "tasks", runtime / "networks", data / "logs", data / "writable"]:
         remaining = list(directory.iterdir())
         assert not remaining, remaining[:10]
-    assert not list(group.glob("roka-*.scope")), "leaked task cgroup"
+    assert not list(groups[anchor].glob("roka-*.scope")), "leaked task cgroup"
+    children = resident_children(pids, groups)
+    assert children == expected_children, ("changed service children", children ^ expected_children)
+    # Inspect the shared runtime mount namespace, including deleted bind
+    # targets and overlay upperdirs, without counting unrelated host mounts.
+    mounts = run("sudo", "-n", "cat", f"/proc/{pids[anchor]}/mountinfo").stdout
+    roots = [f"{path}/" for path in [runtime / "tasks", runtime / "networks", data / "writable"]]
+    leaked = [line.split()[4] for line in mounts.splitlines() if any(p in line for p in roots)]
+    assert not leaked, ("leaked task mounts", leaked[:10])
     links = run("sudo", "-n", "nsenter", "--target", str(pids[anchor]), "--net",
                 "ip", "-j", "link", "show", "type", "veth").stdout
     assert not json.loads(links), links
@@ -170,9 +204,11 @@ def resources(pids, group):
 
 def stress():
     pids = {unit: pid(unit) for unit in [supervisor, anchor, network]}
-    group = Path("/sys/fs/cgroup") / manager("show", anchor, "-p", "ControlGroup",
-                                            "--value").lstrip("/")
-    assert group.is_dir() and all(value > 1 for value in pids.values())
+    groups = {unit: Path("/sys/fs/cgroup") / manager("show", unit, "-p", "ControlGroup",
+                                                    "--value").lstrip("/") for unit in pids}
+    assert all(group.name == unit and group.is_dir() for unit, group in groups.items())
+    assert all(value > 1 for value in pids.values())
+    expected_children = resident_children(pids, groups)
     with ThreadPoolExecutor(max_workers=8) as pool:
         def wave(first, count):
             def worker(slot):
@@ -181,11 +217,11 @@ def stress():
             list(pool.map(worker, range(8)))
 
         wave(-10, 10)  # Populate the bounded launcher pool before measuring.
-        baseline = resources(pids, group)
+        baseline = resources(pids, groups, expected_children)
         print("Baseline (open descriptors, RSS KiB)", baseline)
         for batch in range(10):
             wave(batch * 125, 125)
-            current = resources(pids, group)
+            current = resources(pids, groups, expected_children)
             print(f"{(batch + 1) * 1000}/10000 cycles", current)
             for unit, (fds, rss) in current.items():
                 initial_fds, initial_rss = baseline[unit]

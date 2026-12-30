@@ -46,6 +46,7 @@ query() {
     ' query "$1")
     test "$result" = "$suffix"
     roka stop -t 20 "$name"
+    roka inspect "$name" | jq -e '.running == false and .exit_code == 0' >/dev/null
     roka rm "$name"
 }
 

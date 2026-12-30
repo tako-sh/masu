@@ -102,10 +102,11 @@ jobs:
       - name: Verify user installation, upgrade and rollback with a live task
         run: bash systemd/test-install.sh
       - name: Build and serve application Dockerfiles
+        id: apps
         if: inputs.compatibility
         run: bash tests/compatibility.sh
       - name: Recreate PostgreSQL with a named volume and a separate client
-        if: inputs.compatibility
+        if: "!cancelled() && inputs.compatibility && steps.apps.outcome != 'skipped'"
         run: bash tests/database.sh
       - name: Exercise sustained runtime workloads
         if: inputs.stress
