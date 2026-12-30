@@ -205,6 +205,17 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Allocated cache blocks, excluding workspaces, leases, and lock files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheUsage {
+    pub allocated_bytes: u64,
+    /// Estimated removable bytes at the time of the scan. Active builds
+    /// can acquire or release inputs before a subsequent prune.
+    pub reclaimable_bytes: u64,
+}
+
+const CACHE_DIRS: [&str; 5] = ["blobs/sha256", "refs", "steps", "lower", "cache-mounts"];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Store {
     root: PathBuf,
@@ -464,8 +475,8 @@ impl Store {
     }
 
     pub fn root_size(&self) -> Result<u64> {
-        let mut total = tree_size(&self.blobs_dir())?;
-        for kind in ["refs", "steps", "lower", "cache-mounts"] {
+        let mut total = 0u64;
+        for kind in CACHE_DIRS {
             total = total.saturating_add(tree_size(&self.root.join(kind))?);
         }
         Ok(total)
@@ -526,6 +537,35 @@ mod tests {
     fn reports_free_disk_space_for_a_workspace() {
         let dir = tempfile::tempdir().unwrap();
         assert!(free_disk_bytes(dir.path()).unwrap() > 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn full_disk_while_finishing_a_layer_never_publishes_partial_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let raw = b"retryable layer";
+        let diff_id = format!("sha256:{}", sha256_hex(raw));
+        // Use the actual kernel ENOSPC error without filling the test volume.
+        let temp = NamedTempFile::new_in(store.blobs_dir())
+            .unwrap()
+            .into_temp_path();
+        let full = File::options().write(true).open("/dev/full").unwrap();
+        let output = NamedTempFile::from_parts(full, temp);
+        let mut encoder = zstd::stream::write::Encoder::new(HashingWriter::new(output), 3).unwrap();
+        encoder.write_all(raw).unwrap();
+        let err = store
+            .finish_layer(LayerEncoder::Zstd(encoder), &diff_id)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&io::Error::from_raw_os_error(libc::ENOSPC).to_string())
+        );
+        assert_eq!(store.blobs_dir().read_dir().unwrap().count(), 0);
+        let layer = store
+            .store_layer_from_reader(raw.as_slice(), &diff_id, LayerCompression::Zstd)
+            .unwrap();
+        assert!(store.verify_blob(&layer));
     }
 
     #[test]

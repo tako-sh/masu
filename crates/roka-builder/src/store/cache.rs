@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
-    Layer, Store, allocated, free_disk_bytes, min_free_bytes, tree_size, validate_digest,
-    write_json_atomic,
+    CACHE_DIRS, CacheUsage, Layer, Store, allocated, free_disk_bytes, min_free_bytes, tree_size,
+    validate_digest, write_json_atomic,
 };
 use crate::Result;
 use crate::copy_stream::CopyHint;
@@ -248,13 +248,14 @@ impl Store {
 
     // OS locks disappear on process death, so interrupted builds never
     // need a timeout or a PID check to reclaim their pins.
-    fn active_pins(&self) -> Result<Option<HashSet<PathBuf>>> {
+    fn active_pins(&self, clean: bool) -> Result<Option<HashSet<PathBuf>>> {
         let mut active = None;
         for entry in fs::read_dir(self.root.join("leases"))? {
             let path = entry?.path();
             let file = File::open(&path)?;
             match file.try_lock() {
-                Ok(()) => fs::remove_file(path)?,
+                Ok(()) if clean => fs::remove_file(path)?,
+                Ok(()) => {}
                 Err(std::fs::TryLockError::WouldBlock) => {
                     let pins = active.get_or_insert_with(HashSet::new);
                     pins.extend(fs::read_to_string(path)?.lines().map(|p| self.root.join(p)));
@@ -461,6 +462,51 @@ impl Store {
         self.collect(max_bytes, false)
     }
 
+    /// Preview a zero-budget collection without retiring leases, changing
+    /// timestamps or refreshing usage markers. No scan runs on cache hits.
+    pub fn cache_usage(&self) -> Result<CacheUsage> {
+        let _guard = self.exclusive_gc()?;
+        let active = self.active_pins(false)?;
+        let allocated_bytes = self.root_size()?;
+        let mut retained = 0u64;
+        for kind in CACHE_DIRS {
+            let dir = self.root.join(kind);
+            retained = retained.saturating_add(allocated(&dir.metadata()?));
+            // At zero budget every receipt is disposable. Live leases pin
+            // their inputs directly, including a mount's accounting file.
+            let Some(pins) = &active else { continue };
+            if matches!(kind, "refs" | "steps") {
+                continue;
+            }
+            for item in fs::read_dir(dir)? {
+                let path = item?.path();
+                let held = if kind == "blobs/sha256" {
+                    path.file_name()
+                        .is_some_and(|s| s.as_encoded_bytes().starts_with(b"."))
+                } else {
+                    path.extension().is_some_and(|s| s == "used")
+                        && pins.contains(&path.with_extension(""))
+                };
+                if held || pins.contains(&path) {
+                    retained = retained.saturating_add(tree_size(&path)?);
+                }
+            }
+        }
+        Ok(CacheUsage {
+            allocated_bytes,
+            reclaimable_bytes: allocated_bytes.saturating_sub(retained),
+        })
+    }
+
+    /// Recheck live build and export leases, collect unused cache entries,
+    /// and return the measured decrease in allocated cache bytes.
+    pub fn prune_cache(&self) -> Result<u64> {
+        let _guard = self.exclusive_gc()?;
+        let before = self.root_size()?;
+        self.collect_locked(0, false)?;
+        Ok(before.saturating_sub(self.root_size()?))
+    }
+
     // New step receipts debit the available headroom without extending
     // the deadline. Other publications still trigger a complete sweep.
     fn recently_collected(&self, max_bytes: u64) -> bool {
@@ -486,10 +532,19 @@ impl Store {
             && free_disk_bytes(&self.root).is_some_and(|n| n >= 2 * min_free_bytes())
     }
 
-    fn collect(&self, max_bytes: u64, allow_defer: bool) -> Result<()> {
+    fn exclusive_gc(&self) -> Result<File> {
         let lock = Self::lock_file(&self.root.join(".lock"))?;
         lock.lock()?;
-        let active = self.active_pins()?;
+        Ok(lock)
+    }
+
+    fn collect(&self, max_bytes: u64, allow_defer: bool) -> Result<()> {
+        let _guard = self.exclusive_gc()?;
+        self.collect_locked(max_bytes, allow_defer)
+    }
+
+    fn collect_locked(&self, max_bytes: u64, allow_defer: bool) -> Result<()> {
+        let active = self.active_pins(true)?;
         let idle = active.is_none();
         let pins = active.unwrap_or_default();
         self.clean_scratch(idle, &pins)?;
@@ -1185,6 +1240,82 @@ mod tests {
         assert!(store.blob_exists(&layer));
         drop(reader);
         assert_eq!(fs::read_dir(store.blobs_dir()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn preview_does_not_collect_and_apply_rechecks_late_export_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let baseline = store.root_size().unwrap();
+        let build = store.clone().begin_build().unwrap();
+        let mount = store.cache_mount_path("deps");
+        build.pin(&mount).unwrap();
+        fs::create_dir(&mount).unwrap();
+        fs::write(mount.join("index"), [1u8; 8192]).unwrap();
+        build.touch_cache_usage("deps", CacheKind::Downloads);
+        let marker = store.usage_marker("cache-mounts", "deps");
+        let usage = fs::read(&marker).unwrap();
+        let temp = tempfile::NamedTempFile::new_in(store.blobs_dir()).unwrap();
+        fs::write(temp.path(), b"pending").unwrap();
+        let first = layer(&store, 1);
+        let second = layer(&store, 2);
+        let stale = store.root.join("leases/stale");
+        fs::write(&stale, b"").unwrap();
+
+        let preview = store.cache_usage().unwrap();
+        let size = |layer: &Layer| allocated(&store.blob_path(&layer.digest).metadata().unwrap());
+        assert_eq!(preview.allocated_bytes, store.root_size().unwrap());
+        assert_eq!(preview.reclaimable_bytes, size(&first) + size(&second));
+        assert_eq!(fs::read(&marker).unwrap(), usage);
+        assert!(stale.exists());
+        build.pin_blob(&first.digest).unwrap();
+        let expected = size(&second);
+        assert_eq!(store.prune_cache().unwrap(), expected);
+        assert!(store.blob_exists(&first) && !store.blob_exists(&second));
+        assert!(!stale.exists() && marker.exists() && temp.path().exists());
+        assert_eq!(store.cache_usage().unwrap().reclaimable_bytes, 0);
+        drop(temp);
+        drop(build);
+        let before = store.cache_usage().unwrap();
+        assert_eq!(store.prune_cache().unwrap(), before.reclaimable_bytes);
+        assert_eq!(store.cache_usage().unwrap().allocated_bytes, baseline);
+    }
+
+    #[test]
+    fn interrupted_builder_releases_its_workspace_and_incomplete_publications() {
+        const CHILD: &str = "ROKA_TEST_INTERRUPTED_STORE";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let build = Store::new(root.into()).unwrap().begin_build().unwrap();
+            let output = layer(&build, 1);
+            build
+                .write_step("complete", Some(&output), CacheKind::Application)
+                .unwrap();
+            let workspace = build.workdir().unwrap();
+            fs::write(workspace.path().join("pending"), b"partial").unwrap();
+            let _unclaimed = layer(&build, 2);
+            let _pending = tempfile::NamedTempFile::new_in(build.blobs_dir()).unwrap();
+            // Exit without running the build lease or temp file destructors.
+            std::process::exit(0);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "store::cache::tests::interrupted_builder_releases_its_workspace_and_incomplete_publications"])
+            .env(CHILD, dir.path())
+            .status().unwrap();
+        assert!(status.success());
+        let store = Store::new(dir.path().into()).unwrap();
+        let count = |dir: &str| fs::read_dir(store.root.join(dir)).unwrap().count();
+        assert_eq!(
+            (count("leases"), count("tmp"), count("blobs/sha256")),
+            (1, 1, 3)
+        );
+        store.maintenance(DEFAULT_LIMIT).unwrap();
+        assert_eq!(
+            (count("leases"), count("tmp"), count("blobs/sha256")),
+            (0, 0, 1)
+        );
+        let output = store.read_step("complete").unwrap().unwrap();
+        assert!(store.verify_blob(&output));
     }
 
     #[test]
