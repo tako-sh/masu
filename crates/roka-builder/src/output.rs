@@ -64,7 +64,7 @@ impl BuiltImage {
     /// directory must remain alive and read-only through import. Public
     /// exports always copy their layers, so edits cannot affect the cache.
     pub fn runtime_layout(&self) -> Result<(tempfile::TempDir, String)> {
-        let dir = tempfile::tempdir_in(self.store.root().join("tmp"))?;
+        let dir = self.store.workdir()?;
         let digest = write_layout(self, dir.path(), "roka:local", true)?;
         Ok((dir, digest))
     }
@@ -283,7 +283,10 @@ mod tests {
     use serde_json::Value;
 
     fn fake_image(dir: &tempfile::TempDir) -> BuiltImage {
-        let store = Store::new(dir.path().join("store")).unwrap();
+        let store = Store::new(dir.path().join("store"))
+            .unwrap()
+            .begin_build()
+            .unwrap();
         let raw = dir.path().join("layer.tar");
         fs::write(&raw, b"0123456789".repeat(100)).unwrap();
         let diff_id = format!("sha256:{}", sha256_hex(&fs::read(&raw).unwrap()));
@@ -303,6 +306,22 @@ mod tests {
             layers: vec![layer],
             platform: crate::Platform::parse("linux/arm64").unwrap(),
         }
+    }
+
+    #[test]
+    fn runtime_layout_survives_peer_cleanup_until_import_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = fake_image(&dir);
+        let (layout, manifest) = image.runtime_layout().unwrap();
+        let peer = Store::new(image.store.root().to_owned()).unwrap();
+        drop(peer.begin_build().unwrap());
+        let blob = layout.path().join("blobs/sha256").join(&manifest[7..]);
+        assert_eq!(sha256_hex(&fs::read(blob).unwrap()), manifest[7..]);
+
+        // Leave the directory behind as an interrupted importer would.
+        let abandoned = layout.keep();
+        drop(image);
+        assert!(!abandoned.exists());
     }
 
     #[test]
