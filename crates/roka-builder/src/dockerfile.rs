@@ -20,6 +20,111 @@ pub struct Instruction {
     pub heredocs: Vec<Heredoc>,
 }
 
+// Stage dependencies must be known before the first pull. Parse their literal
+// values here and leave expansion of unrelated options to the stage executor.
+fn set_source(source: &mut Option<String>, value: &str, flag: &str) -> Result<()> {
+    if source.is_some() {
+        return Err(BuildError::new(format!("duplicate {flag}")));
+    }
+    if value.contains('$') {
+        return Err(BuildError::unsupported(format!(
+            "{flag} requires a literal source, variable expansion is not supported"
+        )));
+    }
+    let value = expand_value(value, &BTreeMap::new())?;
+    if value.is_empty() {
+        return Err(BuildError::new(format!("{flag} requires a source")));
+    }
+    *source = Some(value);
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct CopyPrefix<'a> {
+    pub from: Option<String>,
+    pub flags: Vec<&'a str>,
+    pub body: &'a str,
+}
+
+pub fn copy_prefix(args: &str, allow_from: bool) -> Result<CopyPrefix<'_>> {
+    let mut prefix = CopyPrefix {
+        body: args.trim_start(),
+        ..Default::default()
+    };
+    while let Some(rest) = prefix.body.strip_prefix("--") {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..end];
+        if token == "from" || token.starts_with("from=") {
+            if !allow_from {
+                return Err(BuildError::new("ADD does not support --from"));
+            }
+            set_source(
+                &mut prefix.from,
+                token.strip_prefix("from=").unwrap_or(""),
+                "COPY --from",
+            )?;
+        } else {
+            prefix.flags.push(token);
+        }
+        prefix.body = rest[end..].trim_start();
+    }
+    Ok(prefix)
+}
+
+pub fn next_run_flag<'a>(rest: &mut &'a str) -> Result<Option<(&'a str, &'a str)>> {
+    if !rest.starts_with("--") {
+        return Ok(None);
+    }
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let token = &rest[..end];
+    if token == "--" {
+        return Ok(None);
+    }
+    *rest = rest[end..].trim_start();
+    if let Some((name, value)) = token.split_once('=') {
+        return Ok(Some((name, value)));
+    }
+    if !matches!(token, "--mount" | "--security" | "--network") {
+        return Ok(Some((token, "")));
+    }
+    if rest.is_empty() {
+        return Err(BuildError::new(format!("RUN {token} requires a value")));
+    }
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let value = &rest[..end];
+    *rest = rest[end..].trim_start();
+    Ok(Some((token, value)))
+}
+
+#[derive(Default)]
+pub struct MountOptions<'a> {
+    pub from: Option<String>,
+    pub fields: Vec<(&'a str, &'a str)>,
+}
+
+pub fn mount_options(raw: &str) -> Result<MountOptions<'_>> {
+    let mut options = MountOptions::default();
+    let raw = raw
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| raw.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+        .unwrap_or(raw);
+    // Split before expanding field values so an ARG cannot introduce a
+    // dependency that was absent when planning the build.
+    for part in raw.split(',') {
+        let (key, value) = part.split_once('=').unwrap_or((part, "true"));
+        if key.trim() == "from" {
+            if !part.contains('=') {
+                return Err(BuildError::new("RUN --mount from requires a source"));
+            }
+            set_source(&mut options.from, value.trim(), "RUN --mount from")?;
+        } else {
+            options.fields.push((key.trim(), value.trim()));
+        }
+    }
+    Ok(options)
+}
+
 fn scan_heredoc_markers(line: &str) -> Vec<(String, String, bool, bool)> {
     let bytes = line.as_bytes();
     let mut markers = Vec::new();

@@ -540,6 +540,118 @@ async fn add_extracts_local_tar_archives_into_the_destination_directory() {
 }
 
 #[tokio::test]
+async fn copy_from_literal_stage_uses_its_contents_on_cold_and_warm_builds() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(&context).unwrap();
+    fs::write(context.join("content"), b"expected").unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        r#"
+FROM scratch AS first
+COPY content /payload
+COPY <<EOF /other/payload
+other
+EOF
+FROM scratch AS unused
+COPY missing /missing
+FROM scratch
+ARG MODE=0644
+COPY --chmod=$MODE --from="FIRST" / /out/
+COPY --from=0 /payload /also
+COPY --from=first /payload /other/ /payload /multi/
+"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let image = build(options(&context, &store)).await.unwrap();
+        let bundle = export_bundle(&image, &dir.path().join("staging")).unwrap();
+        let (_, _, entries) = read_bundle(&bundle);
+        for path in ["out/payload", "also", "multi/payload"] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.0 == path && e.5.as_deref() == Some("expected")),
+                "{entries:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn onbuild_cannot_read_an_unplanned_stage_as_an_empty_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    fs::create_dir_all(&context).unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch AS unused\n\
+        FROM scratch AS base\n\
+        ONBUILD COPY --from=unused / /out/\n\
+        FROM base\n",
+    )
+    .unwrap();
+    let error = build(options(&context, &dir.path().join("store")))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("source stage 0 was not built"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn copy_and_add_preserve_argument_order_across_source_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(context.join("dir")).unwrap();
+    fs::create_dir_all(context.join("dir2")).unwrap();
+    fs::write(context.join("dir/name"), b"directory").unwrap();
+    fs::write(context.join("dir2/name"), b"second").unwrap();
+    fs::write(context.join("archived"), b"archive").unwrap();
+    fs::write(context.join("name"), b"plain").unwrap();
+    let mut tar = tar::Builder::new(File::create(context.join("item.tar")).unwrap());
+    tar.append_path_with_name(context.join("archived"), "name")
+        .unwrap();
+    tar.finish().unwrap();
+
+    for (instruction, expected) in [
+        ("ADD item.tar name /data/", "plain"),
+        ("ADD name item.tar /data/", "archive"),
+        ("ADD dir name /data/", "plain"),
+        ("ADD dir name dir /data/", "directory"),
+        ("COPY dir name dir /data/", "directory"),
+        ("COPY dir* dir /data/", "directory"),
+        ("COPY dir dir* /data/", "second"),
+        ("COPY name <<name /data/\ninline\nname", "inline\n"),
+        ("COPY <<name name /data/\ninline\nname", "plain"),
+        (
+            "COPY <<name <<name /data/\nfirst\nname\nlast\nname",
+            "last\n",
+        ),
+    ] {
+        fs::write(
+            context.join("Dockerfile"),
+            format!("FROM scratch\n{instruction}\n"),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let image = build(options(&context, &store)).await.unwrap();
+            let bundle = export_bundle(&image, &dir.path().join("staging")).unwrap();
+            let (_, _, entries) = read_bundle(&bundle);
+            let contents: Vec<_> = entries
+                .iter()
+                .filter(|e| e.0 == "data/name")
+                .map(|e| e.5.as_deref())
+                .collect();
+            assert_eq!(contents, [Some(expected)], "{instruction}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn json_copy_expands_environment_and_multisource_order_wins() {
     let dir = tempfile::tempdir().unwrap();
     let context = dir.path().join("project");

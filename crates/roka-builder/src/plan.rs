@@ -29,28 +29,17 @@ pub struct Plan {
     pub stages: Vec<StagePlan>,
     pub target: usize,
     pub platform: Platform,
+    pub required: Vec<bool>,
+    pub registry_bases: Vec<ImageRef>,
 }
 
 impl Plan {
     pub fn parse(instructions: Vec<Instruction>, opts: &BuildOptions) -> Result<Self> {
         let mut global = builtin_args(opts.platform.clone());
         let mut stages: Vec<StagePlan> = Vec::new();
-        let mut current: Option<(Option<String>, BaseSpec, Vec<Instruction>)> = None;
-        let mut saw_from = false;
-
         for instruction in instructions {
             match instruction.keyword.as_str() {
                 "from" => {
-                    saw_from = true;
-                    if let Some((name, base, body)) = current.take() {
-                        let index = stages.len();
-                        stages.push(StagePlan {
-                            index,
-                            name,
-                            base,
-                            instructions: body,
-                        });
-                    }
                     let (base, name) = parse_from(
                         &instruction.args,
                         &global,
@@ -71,119 +60,106 @@ impl Plan {
                             instruction.line, name
                         )));
                     }
-                    current = Some((name, base, Vec::new()));
+                    stages.push(StagePlan {
+                        index: stages.len(),
+                        name,
+                        base,
+                        instructions: Vec::new(),
+                    });
                 }
-                "arg" if !saw_from => {
-                    if let Some((name, value)) =
+                "arg" if stages.is_empty() => {
+                    if let Some((name, Some(value))) =
                         parse_arg(&instruction.args, &global, opts, Some(&global))?
-                        && let Some(value) = value
                     {
                         global.insert(name, value);
                     }
                 }
-                "arg" => {
-                    let (_, _, body) = current.as_mut().ok_or_else(|| {
+                _ => {
+                    let stage = stages.last_mut().ok_or_else(|| {
                         BuildError::new(format!(
-                            "Dockerfile line {}: ARG outside a build stage",
-                            instruction.line
+                            "Dockerfile line {}: {} is not allowed before the first FROM",
+                            instruction.line,
+                            instruction.keyword.to_ascii_uppercase()
                         ))
                     })?;
-                    body.push(instruction);
-                }
-                _ if !saw_from => {
-                    return Err(BuildError::new(format!(
-                        "Dockerfile line {}: {} is not allowed before the first FROM",
-                        instruction.line,
-                        instruction.keyword.to_ascii_uppercase()
-                    )));
-                }
-                _ => {
-                    let (_, _, body) = current.as_mut().expect("stage exists after FROM");
-                    body.push(instruction);
+                    stage.instructions.push(instruction);
                 }
             }
-        }
-        if let Some((name, base, body)) = current {
-            let index = stages.len();
-            stages.push(StagePlan {
-                index,
-                name,
-                base,
-                instructions: body,
-            });
         }
         if stages.is_empty() {
             return Err(BuildError::new("Dockerfile has no FROM instruction"));
         }
         let target = match &opts.target {
             None => stages.len() - 1,
-            Some(raw) => {
-                if let Ok(index) = raw.parse::<usize>() {
-                    if index < stages.len() {
-                        index
-                    } else {
-                        return Err(BuildError::new(format!("unknown build target '{raw}'")));
+            Some(raw) => find_stage(&stages, raw)
+                .ok_or_else(|| BuildError::new(format!("unknown build target '{raw}'")))?,
+        };
+
+        // A stage may only depend on earlier stages. A reverse walk therefore
+        // visits each reachable stage once, including transitive dependencies.
+        let mut required = vec![false; stages.len()];
+        required[target] = true;
+        let mut external = Vec::new();
+        for stage in stages[..=target].iter().rev() {
+            if !required[stage.index] {
+                continue;
+            }
+            if let BaseSpec::Stage(parent) = stage.base {
+                required[parent] = true;
+            }
+            for instruction in &stage.instructions {
+                for source in instruction_sources(instruction)
+                    .map_err(|e| e.context(format!("Dockerfile line {}", instruction.line)))?
+                {
+                    if let Some(index) = find_stage(&stages, &source) {
+                        if index >= stage.index {
+                            return Err(BuildError::new(format!(
+                                "Dockerfile line {}: source '{source}' must refer to an earlier build stage",
+                                instruction.line
+                            )));
+                        }
+                        required[index] = true;
+                    } else if !opts.named_contexts.contains_key(&source) {
+                        if instruction.keyword == "run" || source.parse::<usize>().is_ok() {
+                            return Err(BuildError::new(format!(
+                                "Dockerfile line {}: '{source}' is not an earlier stage or named context",
+                                instruction.line
+                            )));
+                        }
+                        let reference = ImageRef::parse(&source).map_err(|e| {
+                            e.context(format!("Dockerfile line {}: COPY --from", instruction.line))
+                        })?;
+                        external.push(reference);
                     }
-                } else if let Some(stage) = stages.iter().find(|s| {
-                    s.name
-                        .as_deref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(raw))
-                }) {
-                    stage.index
-                } else {
-                    return Err(BuildError::new(format!("unknown build target '{raw}'")));
                 }
             }
-        };
+        }
+        let mut seen = HashSet::new();
+        let registry_bases = stages
+            .iter()
+            .filter_map(|stage| match &stage.base {
+                BaseSpec::Registry(reference) if required[stage.index] => Some(reference.clone()),
+                _ => None,
+            })
+            .chain(external)
+            .filter(|r| seen.insert(r.canonical_name()))
+            .collect();
         Ok(Self {
             global_args: global,
             stages,
             target,
             platform: opts.platform.clone(),
+            required,
+            registry_bases,
         })
-    }
-
-    pub fn required_stages(&self) -> Result<HashSet<usize>> {
-        fn visit(plan: &Plan, index: usize, required: &mut HashSet<usize>) -> Result<()> {
-            let Some(stage) = plan.stages.get(index) else {
-                return Err(BuildError::new(format!("unknown stage '{index}'")));
-            };
-            if !required.insert(index) {
-                return Ok(());
-            }
-            if let BaseSpec::Stage(dependency) = &stage.base {
-                visit(plan, *dependency, required)?;
-            }
-            let mut visit_ref = |raw: &str| -> Result<()> {
-                if let Ok(stage_index) = plan.find_stage(raw) {
-                    visit(plan, stage_index, required)?;
-                }
-                Ok(())
-            };
-            for instruction in &stage.instructions {
-                if matches!(instruction.keyword.as_str(), "copy" | "add")
-                    && let Some(from) = copy_from_flag(&instruction.args)
-                {
-                    visit_ref(&from)?;
-                }
-                if instruction.keyword == "run" {
-                    for from in run_mount_froms(&instruction.args) {
-                        visit_ref(&from)?;
-                    }
-                }
-            }
-            Ok(())
-        }
-        let mut required = HashSet::new();
-        visit(self, self.target, &mut required)?;
-        Ok(required)
     }
 
     pub fn base_kind(&self, reference: &ImageRef) -> CacheKind {
         // A single reference can supply both stages. Keep the higher priority.
         let mut kind = CacheKind::Builder;
         for stage in self.stages.iter().take(self.target + 1) {
-            if let BaseSpec::Registry(base) = &stage.base
+            if self.required[stage.index]
+                && let BaseSpec::Registry(base) = &stage.base
                 && base.canonical_name() == reference.canonical_name()
             {
                 if stage.index != self.target {
@@ -195,81 +171,43 @@ impl Plan {
         kind
     }
 
-    pub fn registry_bases(&self) -> Vec<ImageRef> {
-        let Ok(required) = self.required_stages() else {
-            return Vec::new();
-        };
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for stage in &self.stages {
-            if !required.contains(&stage.index) {
-                continue;
-            }
-            if let BaseSpec::Registry(reference) = &stage.base {
-                let key = reference.canonical_name();
-                if seen.insert(key) {
-                    out.push(reference.clone());
-                }
-            }
-        }
-        out
+    pub fn find_stage(&self, raw: &str) -> Option<usize> {
+        find_stage(&self.stages, raw)
     }
+}
 
-    /// Registry bases needed by FROM plus external COPY/ADD --from=<image>.
-    pub fn all_registry_bases(
-        &self,
-        named_contexts: &BTreeMap<String, std::path::PathBuf>,
-    ) -> Vec<ImageRef> {
-        let mut out = self.registry_bases();
-        let mut seen: HashSet<String> = out.iter().map(|r| r.canonical_name()).collect();
-        let Ok(required) = self.required_stages() else {
-            return out;
-        };
-        for stage in &self.stages {
-            if !required.contains(&stage.index) {
-                continue;
-            }
-            for instruction in &stage.instructions {
-                if !matches!(instruction.keyword.as_str(), "copy" | "add") {
-                    continue;
-                }
-                let Some(from) = copy_from_flag(&instruction.args) else {
-                    continue;
-                };
-                if named_contexts.contains_key(&from)
-                    || from.parse::<usize>().is_ok()
-                    || self.find_stage(&from).is_ok()
+fn find_stage(stages: &[StagePlan], raw: &str) -> Option<usize> {
+    if let Ok(index) = raw.parse::<usize>() {
+        return (index < stages.len()).then_some(index);
+    }
+    stages.iter().position(|s| {
+        s.name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(raw))
+    })
+}
+
+fn instruction_sources(instruction: &Instruction) -> Result<Vec<String>> {
+    let mut sources = Vec::new();
+    match instruction.keyword.as_str() {
+        "copy" | "add" => {
+            let prefix = dockerfile::copy_prefix(&instruction.args, instruction.keyword == "copy")?;
+            sources.extend(prefix.from);
+        }
+        "run" => {
+            let mut rest = instruction.args.trim_start();
+            while let Some((flag, value)) = dockerfile::next_run_flag(&mut rest)? {
+                if flag == "--mount"
+                    && let Some(from) = dockerfile::mount_options(value)?.from
+                    && from != "context"
                 {
-                    continue;
-                }
-                if let Ok(reference) = ImageRef::parse(&from) {
-                    let key = reference.canonical_name();
-                    if seen.insert(key) {
-                        out.push(reference);
-                    }
+                    sources.push(from);
                 }
             }
         }
-        out
+        _ => {}
     }
-
-    pub fn find_stage(&self, raw: &str) -> Result<usize> {
-        if let Ok(index) = raw.parse::<usize>() {
-            if index < self.stages.len() {
-                return Ok(index);
-            }
-            return Err(BuildError::new(format!("unknown stage '{raw}'")));
-        }
-        self.stages
-            .iter()
-            .find(|s| {
-                s.name
-                    .as_deref()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(raw))
-            })
-            .map(|s| s.index)
-            .ok_or_else(|| BuildError::new(format!("unknown stage '{raw}'")))
-    }
+    Ok(sources)
 }
 
 fn builtin_args(platform: Platform) -> BTreeMap<String, String> {
@@ -416,70 +354,6 @@ pub fn parse_arg(
     Ok(Some((name, None)))
 }
 
-fn run_mount_froms(args: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = args.trim_start();
-    while rest.starts_with("--") {
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let token = &rest[..end];
-        if token == "--" {
-            break;
-        }
-        let (name, inline) = match token.split_once('=') {
-            Some((name, value)) => (name, Some(value)),
-            None => (token, None),
-        };
-        let next = rest[end..].trim_start();
-        if name == "--mount" {
-            let (value, consumed) = match inline {
-                Some(value) => (value.to_string(), 0),
-                None => {
-                    let next_end = next.find(char::is_whitespace).unwrap_or(next.len());
-                    (next[..next_end].to_string(), next_end)
-                }
-            };
-            for part in value.split(',') {
-                if let Some(from) = part.trim().strip_prefix("from=") {
-                    let from = from.trim_matches(['"', '\\']).to_string();
-                    if !from.is_empty() && !from.contains('$') && !out.contains(&from) {
-                        out.push(from);
-                    }
-                }
-            }
-            rest = if consumed == 0 {
-                next
-            } else {
-                next[consumed..].trim_start()
-            };
-            continue;
-        }
-        if matches!(name, "--network" | "--security") && inline.is_none() {
-            let next_end = next.find(char::is_whitespace).unwrap_or(next.len());
-            rest = next[next_end..].trim_start();
-        } else {
-            rest = next;
-        }
-    }
-    out
-}
-
-/// Read a literal --from flag from raw COPY/ADD arguments, before expansion.
-fn copy_from_flag(args: &str) -> Option<String> {
-    let mut rest = args.trim_start();
-    while rest.starts_with("--") {
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let token = &rest[..end];
-        if let Some(value) = token.strip_prefix("--from=") {
-            let value = value.trim_matches(['"', '\'']);
-            if !value.is_empty() && !value.contains('$') {
-                return Some(value.to_string());
-            }
-        }
-        rest = rest[end..].trim_start();
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,7 +381,7 @@ COPY --from=build /out /out
         let plan = Plan::parse(dockerfile::parse(text).unwrap(), &opts).unwrap();
         assert_eq!(plan.stages.len(), 3);
         assert_eq!(plan.target, 2);
-        let bases = plan.registry_bases();
+        let bases = &plan.registry_bases;
         assert_eq!(bases.len(), 2);
         assert_eq!(bases[0].canonical_name(), "docker.io/library/busybox:1.37");
         assert_eq!(plan.find_stage("BUILD").unwrap(), 0);
@@ -537,8 +411,7 @@ COPY --from=build /out /out
         )
         .unwrap();
         assert!(matches!(plan.stages[0].base, BaseSpec::NamedContext(ref name) if name == "base"));
-        assert!(plan.registry_bases().is_empty());
-        assert!(plan.all_registry_bases(&opts.named_contexts).is_empty());
+        assert!(plan.registry_bases.is_empty());
 
         let err = Plan::parse(
             dockerfile::parse("FROM --platform=linux/amd64 alpine AS build\n").unwrap(),
@@ -546,6 +419,66 @@ COPY --from=build /out /out
         )
         .unwrap_err();
         assert!(err.is_unsupported(), "{err}");
+    }
+
+    #[test]
+    fn source_flags_fail_before_pulls_and_keep_the_instruction_line() {
+        for (instruction, reason) in [
+            ("COPY --from=$STAGE / /out/", "literal"),
+            ("COPY --from=\"${STAGE}\" / /out/", "literal"),
+            ("COPY --from=first --link --from=0 / /out/", "duplicate"),
+            ("COPY --from= / /out/", "requires a source"),
+            ("COPY --from=next / /out/", "earlier"),
+            ("COPY --from=9 / /out/", "earlier"),
+            ("ADD --from=first / /out/", "does not support"),
+            ("RUN --mount=from=$STAGE,target=/app true", "literal"),
+            (
+                "RUN --mount from=first,from=0,target=/app true",
+                "duplicate",
+            ),
+            ("RUN --mount=from=next,target=/app true", "earlier"),
+        ] {
+            let text = format!(
+                "FROM scratch AS first\nFROM example.com/base AS next\nARG STAGE=first\n{instruction}\n"
+            );
+            let err = Plan::parse(dockerfile::parse(&text).unwrap(), &options("")).unwrap_err();
+            assert!(
+                err.to_string().starts_with("Dockerfile line 4:"),
+                "{instruction}: {err}"
+            );
+            assert!(err.to_string().contains(reason), "{instruction}: {err}");
+        }
+    }
+
+    #[test]
+    fn discovers_only_reachable_sources_across_copy_mounts_and_parent_stages() {
+        let text = r#"
+FROM alpine AS first
+FROM ignored AS unused
+COPY --from=also-ignored /file /file
+FROM first AS tools
+FROM scratch AS data
+COPY --from="TOOLS" /data /data
+FROM scratch AS final
+RUN --network none --mount type=bind,from='data',target=/mnt --mount=from=context,target=/src true
+COPY --from=external:1 /file /first
+COPY --from=external:1 /file /second
+FROM ignored-later
+"#;
+        let mut opts = options("");
+        opts.target = Some("FINAL".into());
+        let plan = Plan::parse(dockerfile::parse(text).unwrap(), &opts).unwrap();
+        assert_eq!(plan.required, [true, false, true, true, true, false]);
+        assert_eq!(
+            plan.registry_bases
+                .iter()
+                .map(ImageRef::canonical_name)
+                .collect::<Vec<_>>(),
+            [
+                "docker.io/library/alpine:latest",
+                "docker.io/library/external:1"
+            ]
+        );
     }
 
     #[test]

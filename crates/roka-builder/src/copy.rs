@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -33,32 +33,12 @@ pub struct ExpandedSource {
     pub name: Option<String>,
 }
 
-#[cfg(test)]
-pub fn expand_sources(root: &Path, patterns: &[String]) -> Result<Vec<String>> {
-    Ok(expand_sources_for(root, patterns, false)?
+/// Matches within one pattern are sorted and deduplicated by expand_one_pattern.
+/// Keep separate arguments in instruction order, including repeated matches.
+pub fn expand_source(root: &Path, raw: &str, follow_final: bool) -> Result<Vec<ExpandedSource>> {
+    expand_one_pattern(root, raw)?
         .into_iter()
-        .map(|source| source.path)
-        .collect())
-}
-
-pub fn expand_sources_for(
-    root: &Path,
-    patterns: &[String],
-    follow_final: bool,
-) -> Result<Vec<ExpandedSource>> {
-    if patterns.is_empty() {
-        return Err(BuildError::new("COPY requires at least one source"));
-    }
-    let mut sources = Vec::new();
-    let mut seen = HashSet::new();
-    for raw in patterns {
-        let mut expanded = expand_one_pattern(root, raw)?;
-        expanded.sort();
-        expanded.dedup();
-        for (path, logical) in expanded {
-            if !seen.insert(path.clone()) {
-                continue;
-            }
+        .map(|(path, logical)| {
             let name = if follow_final && !logical.is_empty() {
                 Some(filename_of(&logical)?.to_string())
             } else {
@@ -69,17 +49,13 @@ pub fn expand_sources_for(
             } else {
                 path
             };
-            sources.push(ExpandedSource {
+            Ok(ExpandedSource {
                 path,
                 logical,
                 name,
-            });
-        }
-    }
-    if sources.is_empty() {
-        return Err(BuildError::new("COPY has no matching source files"));
-    }
-    Ok(sources)
+            })
+        })
+        .collect()
 }
 
 fn logical_child(parent: &str, child: &str) -> String {
@@ -609,20 +585,18 @@ mod tests {
         fs::write(dir.path().join("src/a.rs"), b"a").unwrap();
         fs::write(dir.path().join("src/nested/b.rs"), b"b").unwrap();
         fs::write(dir.path().join("other.txt"), b"c").unwrap();
+        let expand = |pattern| {
+            expand_source(dir.path(), pattern, false)
+                .map(|sources| sources.into_iter().map(|s| s.path).collect::<Vec<_>>())
+        };
+        assert_eq!(expand("src/*.rs").unwrap(), vec!["src/a.rs"]);
         assert_eq!(
-            expand_sources(dir.path(), &["src/*.rs".into()]).unwrap(),
-            vec!["src/a.rs"]
-        );
-        assert_eq!(
-            expand_sources(dir.path(), &["**/*.rs".into()]).unwrap(),
+            expand("**/*.rs").unwrap(),
             vec!["src/a.rs", "src/nested/b.rs"]
         );
-        assert!(expand_sources(dir.path(), &["../escape".into()]).is_err());
-        assert!(expand_sources(dir.path(), &["missing".into()]).is_err());
-        assert_eq!(
-            expand_sources(dir.path(), &[".".into()]).unwrap(),
-            vec![String::new()]
-        );
+        assert!(expand("../escape").is_err());
+        assert!(expand("missing").is_err());
+        assert_eq!(expand(".").unwrap(), vec![String::new()]);
     }
 
     #[test]

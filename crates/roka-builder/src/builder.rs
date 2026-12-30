@@ -385,11 +385,11 @@ async fn build_core(
     let text = fs::read_to_string(&dockerfile)
         .map_err(|e| BuildError::new(format!("read Dockerfile {}: {e}", dockerfile.display())))?;
     let instructions = dockerfile::parse(&text)?;
-    let plan = Plan::parse(instructions, &opts)?;
+    let mut plan = Plan::parse(instructions, &opts)?;
 
     crate::store::ensure_free_space(store.root(), "image builder cache")?;
     let mut bases: HashMap<String, BaseImage> = HashMap::new();
-    let references = plan.all_registry_bases(&opts.named_contexts);
+    let references = std::mem::take(&mut plan.registry_bases);
     let mut deferred = None;
     if !references.is_empty() {
         let registry = RegistryClient::new(store.clone())?;
@@ -712,32 +712,18 @@ fn run_build(
         deferred,
         named_contexts,
     };
-    let required = plan.required_stages()?;
-    let mut stages: Vec<StageState> = Vec::new();
-    for plan_stage in plan.stages.iter().take(plan.target + 1) {
-        if !required.contains(&plan_stage.index) {
-            stages.push(StageState {
-                index: plan_stage.index,
-                base_count: 0,
-                base_reference: None,
-                base_kind: CacheKind::Application,
-                layers: Vec::new(),
-                config: Map::new(),
-                history: Vec::new(),
-                args: BTreeMap::new(),
-                cmd_set: false,
-                onbuild: Vec::new(),
-                tree: None,
-            });
+    let mut stages = Vec::with_capacity(plan.target + 1);
+    for plan_stage in &plan.stages[..=plan.target] {
+        if !plan.required[plan_stage.index] {
+            stages.push(None);
             continue;
         }
         let mut stage = engine.initial_stage(plan_stage, &stages)?;
         if let BaseSpec::Registry(reference) = &plan_stage.base {
             stage.base_kind = plan.base_kind(reference);
         }
-        let mut instructions = stage.onbuild.clone();
-        instructions.extend(plan_stage.instructions.iter().cloned());
-        for instruction in &instructions {
+        let triggers = std::mem::take(&mut stage.onbuild);
+        for instruction in triggers.iter().chain(&plan_stage.instructions) {
             let started = std::time::Instant::now();
             let result = engine.execute_instruction(&mut stage, instruction, &mut stages, &plan);
             if trace_enabled() {
@@ -767,10 +753,11 @@ fn run_build(
         if let Some(tree) = &mut stage.tree {
             tree.snapshot = None;
         }
-        stages.push(stage);
+        stages.push(Some(stage));
     }
     let target = stages
         .last_mut()
+        .and_then(Option::as_mut)
         .ok_or_else(|| BuildError::new("Dockerfile has no build stages"))?;
     if !opts.labels.is_empty() {
         let mut labels = target
@@ -927,7 +914,7 @@ impl<'a> Engine<'a> {
     fn initial_stage(
         &self,
         plan_stage: &crate::plan::StagePlan,
-        stages: &[StageState],
+        stages: &[Option<StageState>],
     ) -> Result<StageState> {
         let mut state = StageState {
             index: plan_stage.index,
@@ -953,6 +940,7 @@ impl<'a> Engine<'a> {
             BaseSpec::Stage(source) => {
                 let previous = stages
                     .get(*source)
+                    .and_then(Option::as_ref)
                     .ok_or_else(|| BuildError::new(format!("unknown parent stage {source}")))?;
                 state.layers = previous.layers.clone();
                 // Share only the original image. A FROM of a build stage can
@@ -1177,7 +1165,7 @@ impl<'a> Engine<'a> {
         &self,
         stage: &mut StageState,
         instruction: &Instruction,
-        stages: &mut [StageState],
+        stages: &mut [Option<StageState>],
         plan: &Plan,
     ) -> Result<()> {
         let keyword = instruction.keyword.as_str();
@@ -1652,7 +1640,7 @@ impl<'a> Engine<'a> {
         &self,
         stage: &mut StageState,
         instruction: &Instruction,
-        stages: &mut [StageState],
+        stages: &mut [Option<StageState>],
         plan: &Plan,
         is_add: bool,
     ) -> Result<()> {
@@ -1664,7 +1652,7 @@ impl<'a> Engine<'a> {
                 .map(|arg| dockerfile::expand_heredoc(&arg, &vars))
                 .collect::<Result<Vec<_>>>()?
         } else {
-            dockerfile::expand_words(&rest, &vars)?
+            dockerfile::expand_words(rest, &vars)?
         };
         if args.len() < 2 {
             return Err(BuildError::new(if is_add {
@@ -1696,16 +1684,18 @@ impl<'a> Engine<'a> {
         let copy_key = if !self.opts.no_cache
             && instruction.heredocs.is_empty()
             && let Some(from) = &flags.from
-            && let Ok(index) = plan.find_stage(from)
-            && let Some(source) = stages.get(index)
+            && let Some(index) = plan.find_stage(from)
+            && let Some(source) = stages.get(index).and_then(Option::as_ref)
         {
             Some(self.filesystem_key(
                 stage,
                 json!([
-                    if flags.link {
-                        "copy-stage-linked-v1"
-                    } else {
-                        "copy-stage-v0"
+                    // Earlier multi-source receipts discarded repeated inputs.
+                    match (flags.link, sources.len() > 1) {
+                        (true, true) => "copy-stage-linked-v2",
+                        (false, true) => "copy-stage-v1",
+                        (true, false) => "copy-stage-linked-v1",
+                        (false, false) => "copy-stage-v0",
                     },
                     source.ancestry(),
                     sources,
@@ -1731,50 +1721,24 @@ impl<'a> Engine<'a> {
             bool,
             Option<IgnoreRules>,
         ) = if let Some(from) = &flags.from {
-            if is_add {
-                return Err(BuildError::new("ADD does not support --from"));
-            }
-            match plan.find_stage(from) {
-                Ok(source_index) => {
-                    if source_index >= stage.index {
-                        return Err(BuildError::new(format!(
-                            "COPY --from={from} must refer to an earlier build stage"
-                        )));
-                    }
-                    self.materialize_stage(&mut stages[source_index])?;
-                    let root = stages[source_index]
-                        .tree
-                        .as_ref()
-                        .expect("materialized")
-                        .root
-                        .clone();
-                    (root, true, false, None)
-                }
-                Err(stage_error) => {
-                    if let Some(context) = self.named_contexts.get(from) {
-                        let ignore = load_context_ignore(context)?;
-                        (context.clone(), false, true, Some(ignore))
-                    } else if let Ok(reference) = crate::reference::ImageRef::parse(from) {
-                        let base = self.bases.get(&reference.canonical_name()).ok_or_else(|| {
-                            BuildError::new(format!(
-                                "COPY --from '{from}' refers to an image that was not prepared: {stage_error}"
-                            ))
-                        })?;
-                        let root = self
-                            .extracted_base(
-                                &base.layers,
-                                plan.base_kind(&reference),
-                                Some(&reference),
-                            )?
-                            .path()
-                            .to_owned();
-                        (root, true, false, None)
-                    } else {
-                        return Err(BuildError::new(format!(
-                            "invalid COPY --from '{from}': {stage_error}"
-                        )));
-                    }
-                }
+            if let Some(index) = plan.find_stage(from) {
+                let root = self.stage_root(stages, index)?;
+                (root, true, false, None)
+            } else if let Some(context) = self.named_contexts.get(from) {
+                let ignore = load_context_ignore(context)?;
+                (context.clone(), false, true, Some(ignore))
+            } else {
+                let reference = ImageRef::parse(from)?;
+                let base = self.bases.get(&reference.canonical_name()).ok_or_else(|| {
+                    BuildError::new(format!(
+                        "COPY --from '{from}' refers to an image that was not prepared"
+                    ))
+                })?;
+                let root = self
+                    .extracted_base(&base.layers, plan.base_kind(&reference), Some(&reference))?
+                    .path()
+                    .to_owned();
+                (root, true, false, None)
             }
         } else {
             (self.context.clone(), false, true, Some(self.ignore.clone()))
@@ -1785,8 +1749,12 @@ impl<'a> Engine<'a> {
         };
         let modes = flags.chmod;
         let mut heredoc_temp: Option<tempfile::TempDir> = None;
-        let mut copy_sources: Vec<(PathBuf, String, bool, Option<String>, String)> = Vec::new();
-        let mut plain_sources = Vec::new();
+        enum CopySource {
+            File(copy::ExpandedSource),
+            Heredoc(copy::ExpandedSource),
+            Archive(PathBuf),
+        }
+        let mut copy_sources = Vec::new();
         let mut used_heredocs = vec![false; instruction.heredocs.len()];
         for source in sources {
             let heredoc = instruction
@@ -1812,29 +1780,29 @@ impl<'a> Engine<'a> {
                 } else {
                     heredoc.content.clone()
                 };
-                let mut name = heredoc.marker.clone();
-                if dir.path().join(&name).exists() {
-                    name = format!("{}-{}", index, name);
-                }
-                let path = dir.path().join(&name);
-                fs::write(&path, content)?;
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-                copy_sources.push((dir.path().to_path_buf(), name.clone(), true, None, name));
-            } else {
-                plain_sources.push(source.clone());
+                // A repeated marker can have different contents at each position.
+                let path = index.to_string();
+                fs::write(dir.path().join(&path), content)?;
+                fs::set_permissions(dir.path().join(&path), fs::Permissions::from_mode(0o644))?;
+                copy_sources.push(CopySource::Heredoc(copy::ExpandedSource {
+                    path,
+                    logical: heredoc.marker.clone(),
+                    name: Some(heredoc.marker.clone()),
+                }));
+                continue;
             }
-        }
-        if !plain_sources.is_empty() {
-            for expanded in
-                copy::expand_sources_for(&source_root, &plain_sources, flags.from.is_some())?
-            {
-                copy_sources.push((
-                    source_root.clone(),
-                    expanded.path,
-                    false,
-                    expanded.name,
-                    expanded.logical,
-                ));
+            for expanded in copy::expand_source(&source_root, source, flags.from.is_some())? {
+                let item = if is_add
+                    && !source_ignore
+                        .as_ref()
+                        .is_some_and(|rules| rules.excluded(Path::new(&expanded.path)))
+                    && unpack::is_tar_archive(&source_root.join(&expanded.path))?
+                {
+                    CopySource::Archive(source_root.join(expanded.path))
+                } else {
+                    CopySource::File(expanded)
+                };
+                copy_sources.push(item);
             }
         }
         if copy_sources.len() > 1 && !as_dir {
@@ -1842,40 +1810,22 @@ impl<'a> Engine<'a> {
                 "COPY with multiple sources requires a directory destination ending with '/'",
             ));
         }
-        let mut file_sources = Vec::new();
-        let mut archive_sources = Vec::new();
-        if is_add && flags.from.is_none() {
-            for item in copy_sources {
-                let ignored = !item.2
-                    && source_ignore
-                        .as_ref()
-                        .is_some_and(|rules| rules.excluded(Path::new(&item.1)));
-                if !item.2 && !ignored && unpack::is_tar_archive(&item.0.join(&item.1))? {
-                    archive_sources.push((item.0, item.1));
-                } else {
-                    file_sources.push(item);
-                }
-            }
-        } else {
-            file_sources = copy_sources;
-        }
-        let single_local =
-            !is_add && flags.from.is_none() && heredoc_temp.is_none() && file_sources.len() == 1;
+        let single_local = match copy_sources.as_slice() {
+            [CopySource::File(file)] if !is_add && flags.from.is_none() => Some(file),
+            _ => None,
+        };
         // A single local tree has unique paths and cannot collide with a
         // parent in an empty image. Keep only its compressed bytes until
         // RUN, a later merge or COPY --from needs to materialize the chain.
-        let direct =
-            flags.link || (single_local && stage.layers.is_empty() && stage.tree.is_none());
+        let direct = flags.link
+            || (single_local.is_some() && stage.layers.is_empty() && stage.tree.is_none());
         let target = CopyTarget {
             store: &self.store,
             staging_dir: (!direct).then_some(self.workspace_path.as_path()),
         };
-        let source = if single_local && destination.key.is_some() {
-            let (root, rel, ..) = &file_sources[0];
-            fs::symlink_metadata(root.join(rel)).ok()
-        } else {
-            None
-        };
+        let source = single_local
+            .filter(|_| destination.key.is_some())
+            .and_then(|file| fs::symlink_metadata(source_root.join(&file.path)).ok());
         let directory = source.as_ref().is_some_and(fs::Metadata::is_dir);
         let emit = |probe: bool| -> Result<_> {
             let mut builder = TarWriter::new(CopyWriter::new(
@@ -1884,7 +1834,7 @@ impl<'a> Engine<'a> {
                 directory,
                 &destination.previous,
             )?);
-            let overlapping = archive_sources.len() + file_sources.len() > 1;
+            let overlapping = copy_sources.len() > 1;
             let mut links = LinkTracker::for_copy(overlapping);
             let mut emitted = 0usize;
             let sparse = flags.link
@@ -1892,46 +1842,53 @@ impl<'a> Engine<'a> {
                     .as_ref()
                     .is_some_and(IgnoreRules::has_includes);
             let mut seen = (overlapping || sparse).then(BTreeMap::new);
-            for (item_root, rel) in archive_sources.iter().rev() {
-                let extract_dir = tempfile::tempdir_in(&self.workspace_path)?;
-                fs::set_permissions(extract_dir.path(), fs::Permissions::from_mode(0o755))?;
-                unpack::extract_archive(&item_root.join(rel), extract_dir.path(), self.ids)?;
-                let mode = copy::CopyMode {
-                    linked: false,
-                    owner,
-                    mode: modes,
-                    preserve_owner: true,
-                    ignore: None,
-                    context: false,
+            // The first source to emit a destination owns it. Walk backwards
+            // across every source kind so the last argument takes precedence.
+            for item in copy_sources.iter().rev() {
+                let (item_root, expanded) = match item {
+                    CopySource::File(source) => (source_root.as_path(), source),
+                    CopySource::Heredoc(source) => (
+                        heredoc_temp.as_ref().expect("heredoc workspace").path(),
+                        source,
+                    ),
+                    CopySource::Archive(path) => {
+                        let extract_dir = tempfile::tempdir_in(&self.workspace_path)?;
+                        fs::set_permissions(extract_dir.path(), fs::Permissions::from_mode(0o755))?;
+                        unpack::extract_archive(path, extract_dir.path(), self.ids)?;
+                        let mode = copy::CopyMode {
+                            linked: false,
+                            owner,
+                            mode: modes,
+                            preserve_owner: true,
+                            ignore: None,
+                            context: false,
+                        };
+                        copy::emit_source(
+                            &mut builder,
+                            &mut links,
+                            extract_dir.path(),
+                            "",
+                            "",
+                            base_rel,
+                            &mode,
+                            self.ids,
+                            &mut emitted,
+                            &mut seen,
+                            0,
+                        )?;
+                        continue;
+                    }
                 };
-                copy::emit_source(
-                    &mut builder,
-                    &mut links,
-                    extract_dir.path(),
-                    "",
-                    "",
-                    base_rel,
-                    &mode,
-                    self.ids,
-                    &mut emitted,
-                    &mut seen,
-                    0,
-                )?;
-            }
-            for (item_root, rel, is_heredoc, source_name, logical_rel) in file_sources.iter().rev()
-            {
-                let source_path = if rel.is_empty() {
-                    item_root.clone()
-                } else {
-                    item_root.join(rel)
-                };
+                let is_heredoc = matches!(item, CopySource::Heredoc(_));
+                let rel = &expanded.path;
+                let source_path = item_root.join(rel);
                 let meta = fs::symlink_metadata(&source_path)
                     .map_err(|e| BuildError::new(format!("inspect COPY source /{rel}: {e}")))?;
                 let is_dir = meta.is_dir();
                 let dest_rel = if is_dir || rel.is_empty() {
                     base_rel.clone()
                 } else if as_dir {
-                    let name = match source_name {
+                    let name = match &expanded.name {
                         Some(name) => name.clone(),
                         None => copy::filename_of(rel)?.to_string(),
                     };
@@ -1954,7 +1911,7 @@ impl<'a> Engine<'a> {
                     owner,
                     mode: modes,
                     preserve_owner: preserve_owner && !is_heredoc,
-                    ignore: if *is_heredoc {
+                    ignore: if is_heredoc {
                         None
                     } else {
                         source_ignore.clone()
@@ -1966,7 +1923,7 @@ impl<'a> Engine<'a> {
                     &mut links,
                     item_root,
                     rel,
-                    logical_rel,
+                    &expanded.logical,
                     &dest_rel,
                     &mode,
                     self.ids,
@@ -2232,6 +2189,15 @@ impl<'a> Engine<'a> {
         Ok(ExtractedBase::Shared(lower))
     }
 
+    fn stage_root(&self, stages: &mut [Option<StageState>], index: usize) -> Result<PathBuf> {
+        let source = stages
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| BuildError::new(format!("source stage {index} was not built")))?;
+        self.materialize_stage(source)?;
+        Ok(source.tree.as_ref().expect("materialized").root.clone())
+    }
+
     fn materialize_stage(&self, stage: &mut StageState) -> Result<()> {
         if stage.tree.is_some() {
             return Ok(());
@@ -2335,7 +2301,7 @@ impl<'a> Engine<'a> {
         &self,
         stage: &mut StageState,
         instruction: &Instruction,
-        stages: &mut [StageState],
+        stages: &mut [Option<StageState>],
         plan: &Plan,
     ) -> Result<()> {
         let vars = self.vars(stage);
@@ -2415,7 +2381,7 @@ impl<'a> Engine<'a> {
             Some(false) if self.opts.network == NetworkMode::Default => false,
             _ => self.opts.network == NetworkMode::None || parsed.network == Some(true),
         };
-        let mounts = self.parse_run_mounts(&parsed.mounts, stage, &cwd, plan, stages)?;
+        let mounts = self.parse_run_mounts(&parsed.mounts, stage, plan)?;
         let mut mount_key = Vec::new();
         let mut cacheable = !self.opts.no_cache;
         for mount in &mounts {
@@ -2728,16 +2694,13 @@ impl<'a> Engine<'a> {
 
     fn parse_run_mounts(
         &self,
-        raws: &[String],
+        mounts: &[BTreeMap<String, String>],
         stage: &StageState,
-        _cwd: &str,
         plan: &Plan,
-        stages: &[StageState],
     ) -> Result<Vec<RunMount>> {
         let mut out: Vec<RunMount> = Vec::new();
         let mut seen_targets: BTreeSet<String> = BTreeSet::new();
-        for raw in raws {
-            let options = parse_mount_options(raw)?;
+        for options in mounts {
             let kind = options.get("type").map(String::as_str).unwrap_or("bind");
             if kind == "ssh" {
                 return Err(BuildError::unsupported(
@@ -2850,13 +2813,12 @@ impl<'a> Engine<'a> {
                     let source = options.get("source").cloned().unwrap_or_default();
                     match options.get("from") {
                         Some(from) if from != "context" => match plan.find_stage(from) {
-                            Ok(stage_index) => {
+                            Some(stage_index) => {
                                 if stage_index >= stage.index {
                                     return Err(BuildError::new(format!(
                                         "RUN --mount from={from} must refer to an earlier build stage"
                                     )));
                                 }
-                                let _ = stages;
                                 RunMount {
                                     target,
                                     kind: RunMountKind::BindStage {
@@ -2866,7 +2828,7 @@ impl<'a> Engine<'a> {
                                     },
                                 }
                             }
-                            Err(_) if self.named_contexts.contains_key(from) => RunMount {
+                            None if self.named_contexts.contains_key(from) => RunMount {
                                 target,
                                 kind: RunMountKind::BindNamedContext {
                                     name: from.clone(),
@@ -2874,7 +2836,7 @@ impl<'a> Engine<'a> {
                                     read_only,
                                 },
                             },
-                            Err(_) => {
+                            None => {
                                 return Err(BuildError::new(format!(
                                     "RUN --mount from='{from}' is not an earlier stage or named context"
                                 )));
@@ -2966,7 +2928,7 @@ impl<'a> Engine<'a> {
     fn build_run_mounts(
         &self,
         mounts: &[RunMount],
-        stages: &mut [StageState],
+        stages: &mut [Option<StageState>],
         workspace: &Path,
     ) -> Result<(Vec<MountSpec>, RunKeeps)> {
         let mut specs = Vec::new();
@@ -3056,13 +3018,7 @@ impl<'a> Engine<'a> {
                     source,
                     read_only,
                 } => {
-                    self.materialize_stage(&mut stages[*source_stage])?;
-                    let root = stages[*source_stage]
-                        .tree
-                        .as_ref()
-                        .expect("materialized")
-                        .root
-                        .clone();
+                    let root = self.stage_root(stages, *source_stage)?;
                     let (host, is_file) =
                         self.prepare_bind_mount(&root, source, *read_only, None, &mut keeps)?;
                     specs.push(if is_file {
@@ -3204,7 +3160,7 @@ enum RunMountKind {
 }
 
 impl RunMount {
-    fn cache_key(&self, stages: &[StageState]) -> Result<Value> {
+    fn cache_key(&self, stages: &[Option<StageState>]) -> Result<Value> {
         Ok(match &self.kind {
             RunMountKind::Cache {
                 id,
@@ -3228,10 +3184,11 @@ impl RunMount {
                 source,
                 read_only,
             } => {
-                let ancestry: Vec<String> = stages
+                let ancestry = stages
                     .get(*stage)
-                    .map(|s| s.layers.iter().map(|l| l.diff_id.clone()).collect())
-                    .unwrap_or_default();
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| BuildError::new(format!("source stage {stage} was not built")))?
+                    .ancestry();
                 json!([
                     "bind-stage",
                     self.target,
@@ -3259,16 +3216,26 @@ impl RunMount {
 
 struct ParsedRun {
     body: String,
-    mounts: Vec<String>,
+    mounts: Vec<BTreeMap<String, String>>,
     network: Option<bool>,
 }
 
-fn parse_mount_options(raw: &str) -> Result<BTreeMap<String, String>> {
+fn parse_mount_options(
+    raw: &str,
+    vars: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let fields = dockerfile::mount_options(raw)?;
     let mut options = BTreeMap::new();
-    for part in raw.split(',') {
-        let (key, value) = match part.split_once('=') {
-            Some((key, value)) => (key.trim(), value.trim()),
-            None => (part.trim(), "true"),
+    if let Some(from) = fields.from {
+        options.insert("from".to_string(), from);
+    }
+    for (key, raw_value) in fields.fields {
+        let expanded;
+        let value = if raw.starts_with('\'') && raw.ends_with('\'') {
+            raw_value
+        } else {
+            expanded = dockerfile::expand_value(raw_value, vars)?;
+            &expanded
         };
         let (key, value) = match key {
             "" => return Err(BuildError::new("empty RUN --mount option")),
@@ -3279,8 +3246,9 @@ fn parse_mount_options(raw: &str) -> Result<BTreeMap<String, String>> {
                 "readonly",
                 if parse_bool(value)? { "false" } else { "true" },
             ),
-            "type" | "from" | "id" | "sharing" | "mode" | "size" | "uid" | "gid" | "required"
-            | "env" => (key, value),
+            "type" | "id" | "sharing" | "mode" | "size" | "uid" | "gid" | "required" | "env" => {
+                (key, value)
+            }
             _ => {
                 return Err(BuildError::new(format!(
                     "unknown RUN --mount option '{key}'"
@@ -3296,55 +3264,11 @@ fn parse_run_prefix(args: &str, vars: &BTreeMap<String, String>) -> Result<Parse
     let mut rest = args.trim_start();
     let mut mounts = Vec::new();
     let mut network = None;
-    loop {
-        if !rest.starts_with("--") {
-            break;
-        }
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let token = &rest[..end];
-        if token == "--" {
-            break;
-        }
-        let (name, inline_value) = match token.split_once('=') {
-            Some((name, value)) => (name, Some(value.to_string())),
-            None => (token, None),
-        };
-        let next = rest[end..].trim_start();
-        let next_end = next.find(char::is_whitespace).unwrap_or(next.len());
+    while let Some((name, value)) = dockerfile::next_run_flag(&mut rest)? {
         match name {
-            "--mount" => {
-                let value = match inline_value {
-                    Some(value) => {
-                        rest = next;
-                        value
-                    }
-                    None => {
-                        if next.is_empty() {
-                            return Err(BuildError::new("RUN --mount requires a value"));
-                        }
-                        let value = next[..next_end].to_string();
-                        rest = next[next_end..].trim_start();
-                        value
-                    }
-                };
-                mounts.push(dockerfile::expand_value(&value, vars)?);
-            }
+            "--mount" => mounts.push(parse_mount_options(value, vars)?),
             "--network" => {
-                let value = match inline_value {
-                    Some(value) => {
-                        rest = next;
-                        value
-                    }
-                    None => {
-                        if next.is_empty() {
-                            return Err(BuildError::new("RUN --network requires a value"));
-                        }
-                        let value = next[..next_end].to_string();
-                        rest = next[next_end..].trim_start();
-                        value
-                    }
-                };
-                network = Some(match value.as_str() {
+                network = Some(match value {
                     "none" => true,
                     "default" | "host" => false,
                     other => {
@@ -3355,20 +3279,6 @@ fn parse_run_prefix(args: &str, vars: &BTreeMap<String, String>) -> Result<Parse
                 });
             }
             "--security" => {
-                let value = match inline_value {
-                    Some(value) => {
-                        rest = next;
-                        value
-                    }
-                    None => {
-                        if next.is_empty() {
-                            return Err(BuildError::new("RUN --security requires a value"));
-                        }
-                        let value = next[..next_end].to_string();
-                        rest = next[next_end..].trim_start();
-                        value
-                    }
-                };
                 if value == "insecure" {
                     return Err(BuildError::unsupported(
                         "unsupported RUN --security mode 'insecure'",
@@ -3402,30 +3312,21 @@ struct CopyFlags {
     chmod: Option<u32>,
 }
 
-fn parse_copy_flags(
-    args: &str,
+fn parse_copy_flags<'a>(
+    args: &'a str,
     vars: &BTreeMap<String, String>,
     allow_from: bool,
-) -> Result<(CopyFlags, String)> {
+) -> Result<(CopyFlags, &'a str)> {
+    let prefix = dockerfile::copy_prefix(args, allow_from)?;
     let mut flags = CopyFlags {
         link: false,
-        from: None,
+        from: prefix.from,
         chown: None,
         chmod: None,
     };
-    let mut rest = args.trim_start();
-    loop {
-        if !rest.starts_with("--") {
-            break;
-        }
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let token = &rest[..end];
-        let body = token
-            .strip_prefix("--")
-            .ok_or_else(|| BuildError::new("invalid COPY flag"))?;
+    for body in prefix.flags {
         if body == "link" && allow_from {
             flags.link = true;
-            rest = rest[end..].trim_start();
             continue;
         }
         if matches!(body, "link" | "parents" | "exclude" | "keep-git-dir") {
@@ -3435,22 +3336,13 @@ fn parse_copy_flags(
         }
         let (name, value) = body
             .split_once('=')
-            .ok_or_else(|| BuildError::new(format!("COPY flag '{token}' requires a value")))?;
+            .ok_or_else(|| BuildError::new(format!("COPY flag '--{body}' requires a value")))?;
         let value = dockerfile::expand_value(value, vars)?;
         match name {
             "link" if allow_from => {
                 flags.link = value
                     .parse()
                     .map_err(|_| BuildError::new("COPY --link expects true or false"))?;
-            }
-            "from" => {
-                if !allow_from {
-                    return Err(BuildError::new("ADD does not support --from"));
-                }
-                if value.is_empty() {
-                    return Err(BuildError::new("COPY --from requires a stage"));
-                }
-                flags.from = Some(value);
             }
             "chown" => {
                 if value.is_empty() {
@@ -3470,9 +3362,8 @@ fn parse_copy_flags(
                 return Err(BuildError::new(format!("unknown COPY flag --{other}")));
             }
         }
-        rest = rest[end..].trim_start();
     }
-    Ok((flags, rest.to_string()))
+    Ok((flags, prefix.body))
 }
 
 fn parse_key_values(
@@ -3941,10 +3832,19 @@ mod tests {
         .unwrap();
         assert_eq!(run.body, "echo hi && echo done");
         assert_eq!(run.network, Some(true));
-        assert_eq!(
-            run.mounts,
-            vec!["type=cache,target=/roka/cache,id=cache-arm64,sharing=locked"]
-        );
+        assert_eq!(run.mounts.len(), 1);
+        assert_eq!(run.mounts[0]["id"], "cache-arm64");
+        let run = parse_run_prefix(
+            "--mount='type=bind,from=build,source=$TARGETARCH,target=/mnt' true",
+            &vars,
+        )
+        .unwrap();
+        assert_eq!(run.mounts[0]["from"], "build");
+        assert_eq!(run.mounts[0]["source"], "$TARGETARCH");
+        let vars = BTreeMap::from([("NAME".into(), "file,from=other".into())]);
+        let run = parse_run_prefix("--mount=target=/mnt,source=$NAME true", &vars).unwrap();
+        assert_eq!(run.mounts[0]["source"], "file,from=other");
+        assert!(!run.mounts[0].contains_key("from"));
         assert!(parse_run_prefix("--unknown=1 true", &vars).is_err());
         assert!(
             parse_copy_flags("--link=true a b", &vars, true)
@@ -3964,6 +3864,7 @@ mod tests {
 
     #[test]
     fn run_mount_aliases_match_docker_and_typos_are_terminal() {
+        let parse_mount_options = |raw: &str| super::parse_mount_options(raw, &BTreeMap::new());
         let cache = parse_mount_options("type=cache,target=/cache").unwrap();
         for alias in ["dst", "destination"] {
             assert_eq!(
