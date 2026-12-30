@@ -73,15 +73,15 @@ def collect(suite, root):
         samples = folder / ("memory.jsonl" if engine else "samples.jsonl")
         rows = [json.loads(line) for line in samples.read_text().splitlines()]
         machine = {"versions": (folder / "versions.txt").read_text().splitlines(), "samples": rows}
-        if not engine or engine == "masu":
-            machine["masu_service_start_ns"] = int((folder / "service-start-ns").read_text())
+        if not engine or engine == "roka":
+            machine["roka_service_start_ns"] = int((folder / "service-start-ns").read_text())
         machines[name] = machine
         if engine:
             memory_samples(rows, memory, engine, replica)
         else:
             timing_samples(rows, timing)
-            timing.setdefault("service-start", {}).setdefault("Masu", []).append(
-                machine["masu_service_start_ns"] / 1e6)
+            timing.setdefault("service-start", {}).setdefault("Roka", []).append(
+                machine["roka_service_start_ns"] / 1e6)
 
     for metric, engines in timing.items():
         for engine, values in engines.items():

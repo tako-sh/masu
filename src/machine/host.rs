@@ -28,7 +28,7 @@ const MEMORY: u8 = 3;
 
 fn directory() -> io::Result<PathBuf> {
     let home = PathBuf::from(env::var_os("HOME").ok_or_else(|| Error::other("missing HOME"))?);
-    let dir = home.join(".masu");
+    let dir = home.join(".roka");
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
         _ => {}
@@ -40,7 +40,7 @@ fn directory() -> io::Result<PathBuf> {
         || stat.mode() & 0o077 != 0
     {
         return Err(Error::other(
-            "~/.masu must be a private directory owned by you (0700)",
+            "~/.roka must be a private directory owned by you (0700)",
         ));
     }
     Ok(dir)
@@ -58,7 +58,7 @@ async fn connect(dir: &Path) -> io::Result<UnixStream> {
         .open(dir.join("machine.log"))?;
     let mut start = std::process::Command::new(env::current_exe()?);
     start
-        .arg("__masu-host")
+        .arg("__roka-host")
         // The long-lived controller and VM helper never need caller secrets.
         .env_clear()
         .env("HOME", dir.parent().unwrap())
@@ -86,14 +86,14 @@ async fn connect(dir: &Path) -> io::Result<UnixStream> {
                 && !status.success()
             {
                 return Err(Error::other(
-                    "machine failed to boot, see ~/.masu/machine.log",
+                    "machine failed to boot, see ~/.roka/machine.log",
                 ));
             }
             sleep(Duration::from_millis(15)).await;
         }
     })
     .await
-    .map_err(|_| Error::other("machine boot timed out, see ~/.masu/machine.log"))?
+    .map_err(|_| Error::other("machine boot timed out, see ~/.roka/machine.log"))?
 }
 
 fn local_args(cmd: &mut Command) -> io::Result<()> {
@@ -169,7 +169,7 @@ pub(crate) async fn run(mut cmd: Command) -> crate::Result<ExitCode> {
     if let Command::Build(args) = &cmd {
         let state = dir.canonicalize()?;
         if state.starts_with(&args.context) || args.context.starts_with(&state) {
-            return Err("choose a build directory separate from ~/.masu".into());
+            return Err("choose a build directory separate from ~/.roka".into());
         }
     }
     let mut stream = connect(&dir).await?;
@@ -363,7 +363,7 @@ async fn submit(client: &mut UnixStream, ports: &Mutex<Ports>) -> io::Result<()>
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        let path = std::mem::replace(&mut args.context, Path::new("/mnt/masu").join(&key));
+        let path = std::mem::replace(&mut args.context, Path::new("/mnt/roka").join(&key));
         Some((id, key, path))
     } else {
         None
@@ -479,7 +479,7 @@ async fn control(helper_pid: u32) -> io::Result<Option<UnixStream>> {
                         let ports=ports.clone();
                         clients.spawn(async move {
                             if let Err(error)=submit(&mut client,&ports).await {
-                                let _=frame(&mut client,STDERR,format!("masu: {error}\n").as_bytes()).await;
+                                let _=frame(&mut client,STDERR,format!("roka: {error}\n").as_bytes()).await;
                                 let _=frame(&mut client,EXIT,&[1]).await;
                             }
                         });
@@ -513,7 +513,7 @@ pub(super) async fn serve() -> io::Result<()> {
         Err(fs::TryLockError::WouldBlock) => return Ok(()),
         Err(fs::TryLockError::Error(e)) => return Err(e),
     }
-    let helper = env::current_exe()?.with_file_name("masu-vm");
+    let helper = env::current_exe()?.with_file_name("roka-vm");
     let socket = listener("vz.sock")?.into_std()?;
     let mut vm = tokio::process::Command::new(helper)
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(socket)))
@@ -626,7 +626,7 @@ mod tests {
         let file = project.join("Release");
         fs::write(&file, "FROM scratch").unwrap();
         let mut command = Cli::try_parse_from([
-            "masu",
+            "roka",
             "build",
             project.to_str().unwrap(),
             "-f",
@@ -649,7 +649,7 @@ mod tests {
     #[tokio::test]
     async fn command_and_output_preserve_argv_channels_and_exit_status() {
         let mut cmd = Cli::try_parse_from([
-            "masu",
+            "roka",
             "run",
             "-e",
             "PATH",

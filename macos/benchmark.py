@@ -84,7 +84,7 @@ def sample_memory(home, baseline, expected):
     # Use only this run's controller PIDs. Other user VMs can be running.
     with socket.socket(socket.AF_UNIX) as ctl:
         ctl.settimeout(10)
-        ctl.connect(str(home / ".masu/control.sock"))
+        ctl.connect(str(home / ".roka/control.sock"))
         ctl.sendall(b"\x03")
         with ctl.makefile("rb") as wire:
             size, = struct.unpack(">I", wire.read(4))
@@ -99,7 +99,7 @@ def sample_memory(home, baseline, expected):
     table = processes()
     data = {"guest_used": (total - available) / 1024,
             "guest_total": total / 1024,
-            "masu_host_rss": (table[controller][0] + table[helper][0]) / 1024}
+            "roka_host_rss": (table[controller][0] + table[helper][0]) / 1024}
     # Virtualization.framework may account VM pages to a separate XPC service.
     # Its RSS can overlap the guest. Never add these measurements together.
     candidates = [(pid, rss) for pid, (rss, name) in table.items()
@@ -128,8 +128,8 @@ class OrbStack:
         for key in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_DEFAULT_PLATFORM",
                     "BUILDX_BUILDER", "BUILDKIT_HOST", "DOCKER_BUILDKIT"):
             self.env.pop(key, None)
-        self.name = "masu-bench-" + uuid.uuid4().hex
-        self.label = "dev.masu.benchmark=" + self.name
+        self.name = "roka-bench-" + uuid.uuid4().hex
+        self.label = "dev.roka.benchmark=" + self.name
         self.tags = []
         endpoint = self.call("context", "inspect", "orbstack", "--format",
                              "{{.Endpoints.docker.Host}}").decode()
@@ -208,19 +208,19 @@ def visible_memory(data):
     return {"visible_used": (total - available) / 1024, "visible_total": total / 1024}
 
 
-def comparison(masu, orb):
+def comparison(roka, orb):
     def pair(left, right):
-        return {stat: {"masu": left[stat], "orbstack": right[stat]} for stat in ("median", "p95")}
+        return {stat: {"roka": left[stat], "orbstack": right[stat]} for stat in ("median", "p95")}
 
     times = {key: pair(stats, orb["timing_ms"][key])
-             for key, stats in masu["timing_ms"].items() if key in orb["timing_ms"]}
+             for key, stats in roka["timing_ms"].items() if key in orb["timing_ms"]}
     memory = {phase: pair(stats["visible_used"], orb["memory_mib"][phase]["visible_used"])
-              for phase, stats in masu["memory_mib"].items() if phase in orb["memory_mib"]}
+              for phase, stats in roka["memory_mib"].items() if phase in orb["memory_mib"]}
     return {"timing_ms": times, "container_visible_used_mib": memory}
 
 
 def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
-    command = orb.command if orb else [str(Path.cwd() / "masu")]
+    command = orb.command if orb else [str(Path.cwd() / "roka")]
     env = orb.env if orb else dict(os.environ, HOME=str(home))
     prefix = orb.name + "-" if orb else ""
     errors = {}
@@ -361,7 +361,7 @@ def main():
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         sys.exit("Requires an Apple Silicon Mac")
-    if not subprocess.check_output(["./masu-vm", "--check"]).strip().endswith(b"true"):
+    if not subprocess.check_output(["./roka-vm", "--check"]).strip().endswith(b"true"):
         sys.exit("Hardware virtualization unavailable")
     try:
         orb = OrbStack() if args.compare else None
@@ -369,18 +369,18 @@ def main():
         sys.exit(f"OrbStack setup failed. Check docker --context orbstack info, Buildx "
                  f"and access to Docker Hub.\n{error}")
     shared = dict(image=orb.image, comparison_id=orb.name[-8:].encode()) if orb else {}
-    root = Path(tempfile.mkdtemp(prefix="masu-bench.", dir="/tmp"))
+    root = Path(tempfile.mkdtemp(prefix="roka-bench.", dir="/tmp"))
     try:
         result = measure(root, args.suite, **shared)
     finally:
         # Leave evidence and the data disk intact if shutdown fails.
-        stopped = subprocess.run(["./masu", "machine", "stop"], env=dict(os.environ, HOME=str(root)),
+        stopped = subprocess.run(["./roka", "machine", "stop"], env=dict(os.environ, HOME=str(root)),
                                  stdout=subprocess.DEVNULL, timeout=60)
         if stopped.returncode:
-            sys.exit(f"Unable to stop benchmark VM. See {root}/.masu/machine.log")
+            sys.exit(f"Unable to stop benchmark VM. See {root}/.roka/machine.log")
         shutil.rmtree(root)
     if orb:
-        with tempfile.TemporaryDirectory(prefix="masu-orb.", dir="/tmp") as other:
+        with tempfile.TemporaryDirectory(prefix="roka-orb.", dir="/tmp") as other:
             try:
                 peer = measure(Path(other), args.suite, orb=orb, **shared)
             finally:

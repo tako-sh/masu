@@ -1,7 +1,7 @@
 use crate::Result;
 use crate::cli::RunArgs;
-use masu_builder::ImageRef;
-use masu_oci::{
+use roka_builder::ImageRef;
+use roka_oci::{
     client,
     service::{PublishedPort, Service},
 };
@@ -43,7 +43,7 @@ async fn launch(mut service: Service, image: &str, auto_remove: bool) -> Result<
 fn default_name() -> Result<String> {
     let mut bytes = [0; 6];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(format!("masu-{}", hex::encode(bytes)))
+    Ok(format!("roka-{}", hex::encode(bytes)))
 }
 
 pub async fn run(
@@ -82,7 +82,7 @@ pub async fn run(
     }
     service
         .labels
-        .push(("sh.masu.image".into(), args.image.clone()));
+        .push(("sh.roka.image".into(), args.image.clone()));
     let id = launch(service, &args.image, args.rm).await?;
     if args.detach {
         stdout.write_all(format!("{id}\n").as_bytes()).await?;
@@ -149,7 +149,7 @@ pub async fn list(all: bool) -> Result<String> {
             .map(|port| format!("{}->{}", port["host"], port["target"]))
             .collect::<Vec<_>>()
             .join(", ");
-        let image = task["labels"]["sh.masu.image"]
+        let image = task["labels"]["sh.roka.image"]
             .as_str()
             .or_else(|| task["image"].as_str())
             .unwrap_or("-");

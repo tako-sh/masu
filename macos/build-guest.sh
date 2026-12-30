@@ -36,37 +36,37 @@ unshare --mount --propagation private bash -ec '
     chroot "$root" apt-get install --no-install-recommends -y "$@"
     # Only the Virtio disk and ext4 are needed to reach the root filesystem.
     # Keep the distribution kernel and its other modules on disk.
-    echo MODULES=list >"$root/etc/initramfs-tools/conf.d/masu"
+    echo MODULES=list >"$root/etc/initramfs-tools/conf.d/roka"
     printf "%s\n" virtio_pci virtio_mmio virtio_blk ext4 >>"$root/etc/initramfs-tools/modules"
     chroot "$root" update-initramfs -u -k all
 ' guest "$root" "${packages[@]}"
 rm "$root/usr/sbin/policy-rc.d"
 curl -fLSs --retry 3 https://github.com/opencontainers/umoci/releases/download/v0.6.0/umoci.linux.arm64 -o "$temp/umoci"
 echo "5cfd17f2e7a4bcf9ed67ea1b955ca893d200349b9ce6a3d3707dba415f458a1f  $temp/umoci" | sha256sum -c -
-install -Dm755 "$temp/umoci" "$root/usr/local/libexec/masu/umoci"
-install -m755 "$bin"/{masu,masu-runtime,masu-run} "$root/usr/local/bin/"
-install -Dm644 systemd/*.service macos/masu-bridge* -t "$root/etc/systemd/user"
-chroot "$root" useradd -u 1000 -U -s /bin/bash -M masu
+install -Dm755 "$temp/umoci" "$root/usr/local/libexec/roka/umoci"
+install -m755 "$bin"/{roka,roka-runtime,roka-run} "$root/usr/local/bin/"
+install -Dm644 systemd/*.service macos/roka-bridge* -t "$root/etc/systemd/user"
+chroot "$root" useradd -u 1000 -U -s /bin/bash -M roka
 for range in subuid subgid; do
-    grep -q '^masu:' "$root/etc/$range" || echo 'masu:100000:65536' >>"$root/etc/$range"
+    grep -q '^roka:' "$root/etc/$range" || echo 'roka:100000:65536' >>"$root/etc/$range"
 done
 
 # Rebuild the guest on upgrade, keep user-owned layers and cache on disk two.
 echo '/dev/vdb /home ext4 defaults,x-systemd.makefs 0 2' >"$root/etc/fstab"
-echo 'd /home/masu 0700 masu masu -' >"$root/etc/tmpfiles.d/masu.conf"
-mkdir -p "$root"/{etc/systemd/system/user@.service.d,etc/systemd/user/default.target.wants,var/lib/systemd/linger,mnt/masu}
-touch "$root/var/lib/systemd/linger/masu"
+echo 'd /home/roka 0700 roka roka -' >"$root/etc/tmpfiles.d/roka.conf"
+mkdir -p "$root"/{etc/systemd/system/user@.service.d,etc/systemd/user/default.target.wants,var/lib/systemd/linger,mnt/roka}
+touch "$root/var/lib/systemd/linger/roka"
 printf '[Service]\nDelegate=cpu memory pids cpuset\n' >"$root/etc/systemd/system/user@.service.d/delegate.conf"
-for unit in masu-runtime.service masu-bridge.socket; do
+for unit in roka-runtime.service roka-bridge.socket; do
     ln -s "../$unit" "$root/etc/systemd/user/default.target.wants/$unit"
 done
-printf '[Match]\nName=en* eth*\n[Network]\nDHCP=ipv4\n' >"$root/etc/systemd/network/20-masu.network"
+printf '[Match]\nName=en* eth*\n[Network]\nDHCP=ipv4\n' >"$root/etc/systemd/network/20-roka.network"
 systemctl --root="$root" enable systemd-networkd systemd-resolved
 ln -sf /run/systemd/resolve/resolv.conf "$root/etc/resolv.conf"
-echo masu >"$root/etc/hostname"
+echo roka >"$root/etc/hostname"
 # VirtioFS and vsock are loaded independently of block and network I/O.
-printf 'virtiofs\nvmw_vsock_virtio_transport\nvirtio_balloon\n' >"$root/etc/modules-load.d/masu.conf"
-echo 'masu /mnt/masu virtiofs ro,nodev,nosuid,noexec,nofail 0 0' >>"$root/etc/fstab"
+printf 'virtiofs\nvmw_vsock_virtio_transport\nvirtio_balloon\n' >"$root/etc/modules-load.d/roka.conf"
+echo 'roka /mnt/roka virtiofs ro,nodev,nosuid,noexec,nofail 0 0' >>"$root/etc/fstab"
 kernel=$(find "$root/boot" -name 'vmlinuz-*' -print -quit)
 if gzip -t "$kernel" 2>/dev/null; then
     gzip -dc "$kernel" >"$out/kernel"

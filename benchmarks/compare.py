@@ -12,10 +12,10 @@ import subprocess
 import sys
 import time
 
-PROBE = "localhost/masu-probe:test"
-BUILT = "localhost/masu-build:test"
+PROBE = "localhost/roka-probe:test"
+BUILT = "localhost/roka-build:test"
 ENGINES = {
-    "Masu": ["masu"],
+    "Roka": ["roka"],
     "Podman": ["podman"],
     "Docker": ["docker"],
     "nerdctl": ["nerdctl"],
@@ -81,7 +81,7 @@ async def http_ready(engine, cli):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     mapping = f"{port}:8080"
-    if engine != "Masu":  # Masu always binds loopback
+    if engine != "Roka":  # Roka always binds loopback
         mapping = "127.0.0.1:" + mapping
     nonce = secrets.token_hex(8)
     command = [*cli, "run", "--rm", "-p", mapping, PROBE, "/probe", nonce]

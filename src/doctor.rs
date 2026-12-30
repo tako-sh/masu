@@ -25,7 +25,7 @@ fn tools() -> Result<String, String> {
         .into_iter()
         .filter(|name| !env::split_paths(&paths).any(|dir| executable(&dir.join(name))))
         .collect();
-    if !["/usr/local/libexec/masu/userns/bwrap", "/usr/bin/bwrap"]
+    if !["/usr/local/libexec/roka/userns/bwrap", "/usr/bin/bwrap"]
         .iter()
         .any(|path| executable(Path::new(path)))
     {
@@ -42,12 +42,12 @@ fn tools() -> Result<String, String> {
 }
 
 fn anchor() -> Result<PathBuf, String> {
-    let path = masu_oci::run_dir().join("owner.pid");
+    let path = roka_oci::run_dir().join("owner.pid");
     let pid = fs::read_to_string(path)
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
         .filter(|pid| *pid > 1)
-        .ok_or("Start masu-runtime.service and check the anchor journal")?;
+        .ok_or("Start roka-runtime.service and check the anchor journal")?;
     Ok(Path::new("/proc").join(pid.to_string()))
 }
 
@@ -92,7 +92,7 @@ fn controllers(proc: &Path) -> Result<String, String> {
         .ok()
         .and_then(|s| delegated(&s))
         .and_then(|path| fs::read_to_string(path.join("cgroup.subtree_control")).ok())
-        .ok_or("Check cgroup v2 and DelegateSubgroup=driver on masu-runtime-anchor.service")?;
+        .ok_or("Check cgroup v2 and DelegateSubgroup=driver on roka-runtime-anchor.service")?;
     if !required
         .iter()
         .all(|name| enabled.split_whitespace().any(|item| item == *name))
@@ -104,7 +104,7 @@ fn controllers(proc: &Path) -> Result<String, String> {
 
 pub async fn check() -> (String, bool) {
     let mut text = format!(
-        "Masu {} on Linux {}\n",
+        "Roka {} on Linux {}\n",
         env!("CARGO_PKG_VERSION"),
         env::consts::ARCH
     );
@@ -130,10 +130,10 @@ pub async fn check() -> (String, bool) {
     );
     report(
         "Unpack",
-        masu_oci::images::checked_umoci()
+        roka_oci::images::checked_umoci()
             .map(|path| format!("umoci 0.6.0 at {path}"))
             .map_err(|e| {
-                format!("Install umoci 0.6.0 in /usr/local/libexec/masu or /usr/bin ({e})")
+                format!("Install umoci 0.6.0 in /usr/local/libexec/roka or /usr/bin ({e})")
             }),
     );
     match anchor() {
@@ -145,9 +145,9 @@ pub async fn check() -> (String, bool) {
     }
     report(
         "Supervisor",
-        masu_oci::client::runtime_info().await.map(|info| {
+        roka_oci::client::runtime_info().await.map(|info| {
             format!(
-                "masu-runtime {} with {}, protocol {}",
+                "roka-runtime {} with {}, protocol {}",
                 info.version, info.backend, info.protocol
             )
         }),

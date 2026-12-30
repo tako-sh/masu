@@ -120,7 +120,7 @@ if __name__ == "__main__":
         parser.error("Use positive sizes and rounds, and a nonnegative step count")
     binaries = [str(p.resolve(strict=True)) for p in args.binaries]
     output = dict(vars(args), binaries=binaries)
-    with tempfile.TemporaryDirectory(prefix="masu-copy-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="roka-copy-") as scratch:
         directory = Path(scratch)
         timer = directory / "timer"
         subprocess.run(["cc", "-O2", Path(__file__).with_name("build-time.c"), "-o", timer],

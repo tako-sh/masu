@@ -12,7 +12,7 @@ use tokio::{
 };
 
 fn cli(home: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_masu"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_roka"));
     cmd.env("XDG_RUNTIME_DIR", home)
         .env("HOME", home)
         .kill_on_drop(true);
@@ -69,7 +69,7 @@ async fn multi_platform_build_requires_a_single_registry_output() {
 async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
-    let runtime = home.join("masu-oci");
+    let runtime = home.join("roka-oci");
     let context = home.join("app");
     fs::create_dir(&runtime).unwrap();
     fs::create_dir(&context).unwrap();
@@ -130,7 +130,7 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     assert!(status.unwrap().status.success());
 
     let id = "a".repeat(64);
-    let dir = home.join(".local/share/masu-runtime/logs").join(&id);
+    let dir = home.join(".local/share/roka-runtime/logs").join(&id);
     fs::create_dir_all(&dir).unwrap();
     for (file, bytes) in [("stdout.log", "hello\n"), ("stderr.log", "warning\n")] {
         let path = dir.join(file);
@@ -188,11 +188,11 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
 async fn auto_remove_distinguishes_unknown_exit_from_a_program_failure() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
-    let runtime = home.join("masu-oci");
+    let runtime = home.join("roka-oci");
     fs::create_dir(&runtime).unwrap();
     let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
     let id = "c".repeat(64);
-    let logs = home.join(".local/share/masu-runtime/logs").join(&id);
+    let logs = home.join(".local/share/roka-runtime/logs").join(&id);
     fs::create_dir_all(&logs).unwrap();
     for name in ["stdout.log", "stderr.log"] {
         let path = logs.join(name);
@@ -249,7 +249,7 @@ async fn auto_remove_distinguishes_unknown_exit_from_a_program_failure() {
 #[tokio::test]
 async fn rm_requests_guarded_removal_and_never_falls_back_to_force() {
     let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("masu-oci");
+    let runtime = temp.path().join("roka-oci");
     fs::create_dir(&runtime).unwrap();
     let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
     let mut cmd = cli(temp.path());
@@ -280,7 +280,7 @@ async fn rm_requests_guarded_removal_and_never_falls_back_to_force() {
 #[tokio::test]
 async fn only_a_missing_tag_triggers_a_pull_and_create_by_digest() {
     let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("masu-oci");
+    let runtime = temp.path().join("roka-oci");
     fs::create_dir(&runtime).unwrap();
     let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
     let mut cmd = cli(temp.path());
@@ -334,7 +334,7 @@ async fn only_a_missing_tag_triggers_a_pull_and_create_by_digest() {
 #[tokio::test]
 async fn doctor_checks_the_running_protocol_even_if_host_checks_fail() {
     let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("masu-oci");
+    let runtime = temp.path().join("roka-oci");
     fs::create_dir(&runtime).unwrap();
     let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
     for protocol in [1, 999] {
@@ -342,7 +342,7 @@ async fn doctor_checks_the_running_protocol_even_if_host_checks_fail() {
         cmd.arg("doctor");
         let serve = respond(&socket, |msg| {
             assert_eq!(msg, "RuntimeInfo");
-            json!({"backend": "masu-run", "version": "0.1.0", "protocol": protocol})
+            json!({"backend": "roka-run", "version": "0.1.0", "protocol": protocol})
         });
         let (output, ()) = tokio::join!(cmd.output(), serve);
         let output = output.unwrap();
@@ -351,7 +351,7 @@ async fn doctor_checks_the_running_protocol_even_if_host_checks_fail() {
         assert!(!output.status.success());
         assert!(report.contains("Anchor"));
         if protocol == 1 {
-            assert!(report.contains("masu-run, protocol 1"));
+            assert!(report.contains("roka-run, protocol 1"));
         } else {
             assert!(report.contains("Incompatible runtime"));
         }
@@ -361,7 +361,7 @@ async fn doctor_checks_the_running_protocol_even_if_host_checks_fail() {
 #[tokio::test]
 async fn lost_launch_reply_never_replays_a_mutation() {
     let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("masu-oci");
+    let runtime = temp.path().join("roka-oci");
     fs::create_dir(&runtime).unwrap();
     let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
     let mut cmd = cli(temp.path());
@@ -387,7 +387,7 @@ async fn lost_launch_reply_never_replays_a_mutation() {
 #[tokio::test]
 async fn exec_resolves_and_runs_in_one_request() {
     let temp = tempfile::tempdir().unwrap();
-    let runtime = temp.path().join("masu-oci");
+    let runtime = temp.path().join("roka-oci");
     fs::create_dir(&runtime).unwrap();
     let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
     let mut cmd = cli(temp.path());

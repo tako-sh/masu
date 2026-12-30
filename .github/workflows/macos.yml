@@ -3,11 +3,11 @@ on:
   workflow_dispatch:
     inputs:
       benchmark:
-        description: Also measure on a dedicated Apple Silicon runner labelled masu-bench
+        description: Also measure on a dedicated Apple Silicon runner labelled roka-bench
         type: boolean
         default: false
       orbstack:
-        description: Run the benchmark with a running OrbStack installation on masu-bench
+        description: Run the benchmark with a running OrbStack installation on roka-bench
         type: boolean
         default: false
 permissions:
@@ -54,41 +54,41 @@ jobs:
           merge-multiple: true
       - name: Assemble portable Apple Silicon preview
         run: |
-          mkdir -p masu-macos-arm64/guest
-          tar -C masu-macos-arm64 -xzf host.tgz
-          tar -C masu-macos-arm64/guest -xzf guest.tgz
-          echo "$GITHUB_SHA" > masu-macos-arm64/revision
-          install -m644 LICENSE macos/{README.md,smoke.sh,benchmark.py} masu-macos-arm64/
-          test -x masu-macos-arm64/masu
-          test -x masu-macos-arm64/masu-vm
-          test -s masu-macos-arm64/guest/root.img
-          tar -cSzf masu-macos-arm64.tar.gz masu-macos-arm64
-          sha256sum masu-macos-arm64.tar.gz > masu-macos-arm64.tar.gz.sha256
+          mkdir -p roka-macos-arm64/guest
+          tar -C roka-macos-arm64 -xzf host.tgz
+          tar -C roka-macos-arm64/guest -xzf guest.tgz
+          echo "$GITHUB_SHA" > roka-macos-arm64/revision
+          install -m644 LICENSE macos/{README.md,smoke.sh,benchmark.py} roka-macos-arm64/
+          test -x roka-macos-arm64/roka
+          test -x roka-macos-arm64/roka-vm
+          test -s roka-macos-arm64/guest/root.img
+          tar -cSzf roka-macos-arm64.tar.gz roka-macos-arm64
+          sha256sum roka-macos-arm64.tar.gz > roka-macos-arm64.tar.gz.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: masu-macos-arm64
-          path: masu-macos-arm64.tar.gz*
+          name: roka-macos-arm64
+          path: roka-macos-arm64.tar.gz*
           compression-level: 0
           overwrite: true
 
   benchmark:
     if: (inputs.benchmark || inputs.orbstack) && github.ref == 'refs/heads/master'
     needs: package
-    runs-on: [self-hosted, macOS, ARM64, masu-bench]
+    runs-on: [self-hosted, macOS, ARM64, roka-bench]
     timeout-minutes: 20
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: masu-macos-arm64
+          name: roka-macos-arm64
           path: preview
       - name: Measure VM memory and command latency on Apple Silicon
         working-directory: preview
         env:
           COMPARE_ORBSTACK: ${{ inputs.orbstack }}
         run: |
-          shasum -a 256 -c masu-macos-arm64.tar.gz.sha256
-          tar -xzf masu-macos-arm64.tar.gz
-          cd masu-macos-arm64
+          shasum -a 256 -c roka-macos-arm64.tar.gz.sha256
+          tar -xzf roka-macos-arm64.tar.gz
+          cd roka-macos-arm64
           test "$(cat revision)" = "$GITHUB_SHA"
           args=()
           if [[ "$COMPARE_ORBSTACK" == true ]]; then

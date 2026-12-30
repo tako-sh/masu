@@ -5,7 +5,7 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 
-static inline int masu_pass_socket(int control, int guest) {
+static inline int roka_pass_socket(int control, int guest) {
     union {
         struct cmsghdr align;
         unsigned char bytes[CMSG_SPACE(sizeof(int))];

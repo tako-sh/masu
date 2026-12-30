@@ -62,10 +62,10 @@ jobs:
               jq -er '[.packages[].version] | unique | select(length == 1) | .[0]')
           fi
           test "$(dpkg --print-architecture)" = "$ARCH"
-          test "$(target/release/masu --version)" = "masu $VERSION"
-          name="masu-v$VERSION-linux-$ARCH"
+          test "$(target/release/roka --version)" = "roka $VERSION"
+          name="roka-v$VERSION-linux-$ARCH"
           mkdir -p "dist/$name/systemd"
-          install -m 755 target/release/{masu,masu-runtime,masu-run} "dist/$name/"
+          install -m 755 target/release/{roka,roka-runtime,roka-run} "dist/$name/"
           install -m 644 LICENSE README.md "dist/$name/"
           install -Dm 644 assets/readme-banner.webp "dist/$name/assets/readme-banner.webp"
           install -m 644 systemd/{*.service,README.md} "dist/$name/systemd/"
@@ -84,7 +84,7 @@ jobs:
         if: failure()
         run: |
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
-          journalctl --user -u 'masu-runtime*' -n 80 --no-pager
+          journalctl --user -u 'roka-runtime*' -n 80 --no-pager
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: inputs.version != ''
         with:

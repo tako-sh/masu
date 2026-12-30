@@ -38,9 +38,9 @@ jobs:
           retention-days: 1
           if-no-files-found: error
           path: |
-            target/release/masu
-            target/release/masu-runtime
-            target/release/masu-run
+            target/release/roka
+            target/release/roka-runtime
+            target/release/roka-run
 
   measure:
     needs: build
@@ -73,7 +73,7 @@ jobs:
       - if: failure()
         run: |
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
-          journalctl --user -u 'masu-runtime*' -n 50 --no-pager
+          journalctl --user -u 'roka-runtime*' -n 50 --no-pager
           sudo journalctl -k --grep DENIED -n 15 --no-pager
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

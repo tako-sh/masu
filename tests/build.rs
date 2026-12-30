@@ -6,7 +6,7 @@ use std::io::Read;
 use std::os::unix::fs as unix_fs;
 use std::path::Path;
 
-use masu_builder::{
+use roka_builder::{
     BuildOptions, Platform, build, export_bundle, export_docker_archive, export_oci_layout,
 };
 use serde_json::Value;
@@ -102,17 +102,17 @@ fn helper_preserves_feature_errors_and_honors_trace_setting() {
         )
         .unwrap();
         let response = dir.path().join(format!("response-{trace}.json"));
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_masu"))
-            .arg("__masu-builder-helper")
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_roka"))
+            .arg("__roka-builder-helper")
             .arg(&request)
             .arg(&response)
-            .env("MASU_BUILDER_TRACE", trace)
+            .env("ROKA_BUILDER_TRACE", trace)
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(stderr.contains("[trace]"), trace == "1", "{stderr}");
-        let result: masu_builder::Result<masu_builder::BuiltImage> =
+        let result: roka_builder::Result<roka_builder::BuiltImage> =
             serde_json::from_slice(&fs::read(response).unwrap()).unwrap();
         let error = result.unwrap_err();
         assert_eq!(error.is_unsupported(), unsupported, "{error}");
@@ -154,13 +154,13 @@ CMD ["/app/a.txt"]
     )
     .unwrap();
     let mut opts = options(&context, &store);
-    opts.build_args.insert("WHO".into(), "masu".into());
+    opts.build_args.insert("WHO".into(), "roka".into());
     let image = build(opts).await.unwrap();
     let config: Value = serde_json::from_slice(&image.config_bytes).unwrap();
     assert_eq!(config["architecture"], "arm64");
     assert_eq!(config["os"], "linux");
     assert_eq!(config["config"]["WorkingDir"], "/app");
-    assert_eq!(config["config"]["Labels"]["who"], "masu");
+    assert_eq!(config["config"]["Labels"]["who"], "roka");
     assert_eq!(config["config"]["Cmd"], serde_json::json!(["/app/a.txt"]));
     assert_eq!(config["config"]["Volume"], Value::Null);
     assert_eq!(config["config"]["Volumes"]["/data"], serde_json::json!({}));
@@ -219,7 +219,7 @@ CMD ["/app/a.txt"]
     // Determinism: a fresh store builds byte-identical layers/config IDs.
     let store2 = dir.path().join("store2");
     let mut opts2 = options(&context, &store2);
-    opts2.build_args.insert("WHO".into(), "masu".into());
+    opts2.build_args.insert("WHO".into(), "roka".into());
     let image2 = build(opts2).await.unwrap();
     assert_eq!(image.config_id, image2.config_id);
     assert_eq!(
@@ -747,7 +747,7 @@ async fn from_named_service_context_preserves_base_image_config() {
         .insert("base".into(), base_context.clone());
     opts.named_context_bases.insert(
         "base".into(),
-        masu_builder::NamedBaseImage {
+        roka_builder::NamedBaseImage {
             config: base.config.clone(),
             layers: base.layers.clone(),
         },
@@ -924,7 +924,7 @@ async fn repeated_multistage_build_skips_extraction_and_rechecks_context_inputs(
     opts.named_contexts.insert("base".into(), context.clone());
     opts.named_context_bases.insert(
         "base".into(),
-        masu_builder::NamedBaseImage {
+        roka_builder::NamedBaseImage {
             config: base.config.clone(),
             layers: base.layers.clone(),
         },

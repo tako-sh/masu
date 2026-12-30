@@ -4,7 +4,7 @@
 <rect x="39" y="123" width="1290.00" height="3" fill="#56475e" rx="3"/>
 <rect x="39" y="747" width="1290.00" height="3" fill="#56475e" rx="3"/>
 <text x="39" y="87" font-size="44" font-weight="600" text-anchor="start" fill="#c9bdd4">Engine</text>
-<text x="39" y="210" font-size="47" font-weight="600" text-anchor="start" fill="#a4dfce">Masu</text>
+<text x="39" y="210" font-size="47" font-weight="600" text-anchor="start" fill="#a4dfce">Roka</text>
 <text x="39" y="363" font-size="47" font-weight="600" text-anchor="start" fill="#fff4ea">Podman</text>
 <text x="39" y="516" font-size="47" font-weight="600" text-anchor="start" fill="#fff4ea">Docker</text>
 <text x="39" y="669" font-size="47" font-weight="600" text-anchor="start" fill="#fff4ea">nerdctl</text>
@@ -57,5 +57,5 @@
 <text x="1014" y="669" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">633.7</text>
 <text x="1314" y="669" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">78.2×</text>
 <text x="39" y="818" font-size="39" font-weight="400" text-anchor="start" fill="#c9bdd4">Engine PSS in MiB</text>
-<text x="1329" y="818" font-size="39" font-weight="400" text-anchor="end" fill="#c9bdd4">Lower is better · Ratios vs Masu</text>
+<text x="1329" y="818" font-size="39" font-weight="400" text-anchor="end" fill="#c9bdd4">Lower is better · Ratios vs Roka</text>
 </svg>

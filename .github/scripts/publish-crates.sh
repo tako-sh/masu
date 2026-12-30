@@ -12,7 +12,7 @@ for archive in target/package/*-"$version".crate; do
   file=${archive##*/}
   name=${file%-"$version".crate}
   # A previous attempt may have published only part of the workspace.
-  status=$(curl -sS --retry 3 -A "Masu release (https://github.com/tako-sh/masu)" \
+  status=$(curl -sS --retry 3 -A "Roka release (https://github.com/tako-sh/roka)" \
     -o target/registry-version.json -w '%{http_code}' \
     "https://crates.io/api/v1/crates/$name/$version")
   case "$status" in

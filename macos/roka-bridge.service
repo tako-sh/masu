@@ -1,0 +1,8 @@
+[Unit]
+Description=Roka guest bridge
+Wants=roka-runtime.service
+After=roka-runtime.service
+
+[Service]
+ExecStart=/usr/local/bin/roka __roka-guest
+Restart=on-failure

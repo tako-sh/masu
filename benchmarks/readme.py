@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import sys
 
-ENGINES = ["Masu", "Podman", "Docker", "nerdctl"]
+ENGINES = ["Roka", "Podman", "Docker", "nerdctl"]
 WHITE, MUTED, MINT, CORAL = "#fff4ea", "#c9bdd4", "#a4dfce", "#f39885"
 
 
@@ -57,7 +57,7 @@ def chart(columns, footer, detail, mobile):
                      40 if mobile else 35, anchor="end")
 
     text(pad, height - 46, footer, MUTED, 39 if mobile else 32, 400)
-    text(width - pad, height - 46, "Lower is better · Ratios vs Masu" if mobile else detail,
+    text(width - pad, height - 46, "Lower is better · Ratios vs Roka" if mobile else detail,
          MUTED, 39 if mobile else 32, 400, "end")
     return "\n".join(svg + ["</svg>", ""])
 
@@ -93,7 +93,7 @@ def refresh(report):
         ("memory", memory, "Engine PSS in MiB", "3 Linux VMs per engine"),
     ]:
         for suffix in ("", "-mobile"):
-            footer = label if suffix else label + " · Lower is better · Ratios vs Masu"
+            footer = label if suffix else label + " · Lower is better · Ratios vs Roka"
             Path(f"assets/benchmark-{group}{suffix}.svg").write_text(
                 chart(measurements, footer, detail, bool(suffix)))
 
@@ -109,25 +109,21 @@ def refresh(report):
     one, ten, fifty = [values[0] for _, values in memory]
     paragraph = f'''### Linux
 
-With the engine running and the image already local, Masu started its first container in **{cold[0]:.1f} ms**. Docker took **{cold[2]:.1f} ms**. Those are medians from three fresh Linux VMs.
+With the engine running and the image already local, Roka started its first container in **{cold[0]:.1f} ms**. Docker took **{cold[2]:.1f} ms**. Those are medians from three fresh Linux VMs.
 
 After warmup, the app started in **{start:.1f} ms**. The full `run --rm` took **{run:.1f} ms**, including cleanup. Running `exec` in an existing container took **{execute:.1f} ms**.
 
-{picture("speed", f"Masu median startup, run --rm and exec times were {start:.1f}, {run:.1f} and {execute:.1f} ms.")}
+{picture("speed", f"Roka median startup, run --rm and exec times were {start:.1f}, {run:.1f} and {execute:.1f} ms.")}
 
-Masu used **{one:.1f} MiB of RAM** with one sleeping container and **{fifty:.1f} MiB** with 50. After four more containers launched and exited together, it settled at **{column("after-burst", True)[0]:.1f} MiB**. These numbers count the engine and its helpers, excluding the apps.
+Roka used **{one:.1f} MiB of RAM** with one sleeping container and **{fifty:.1f} MiB** with 50. After four more containers launched and exited together, it settled at **{column("after-burst", True)[0]:.1f} MiB**. These numbers count the engine and its helpers, excluding the apps.
 
-{picture("memory", f"Masu used {one:.1f}, {ten:.1f} and {fifty:.1f} MiB with 1, 10 and 50 containers.")}
+{picture("memory", f"Roka used {one:.1f}, {ten:.1f} and {fifty:.1f} MiB with 1, 10 and 50 containers.")}
 
-Masu and Podman ran rootless. Docker and nerdctl ran as root. [How we measured it](benchmarks) · [Run at `{sha[:7]}`](https://github.com/tako-sh/masu/actions/runs/{run_id})
-
-### macOS
-
-The [Apple Silicon preview](macos#measure-on-your-mac) includes a separate benchmark for VM boot, command latency and memory. Run `python3 benchmark.py > benchmarks-macos.json` from the unpacked bundle. The Mac clock includes the trip through the VM.'''
+Roka and Podman ran rootless. Docker and nerdctl ran as root. [How we measured it](benchmarks) · [Run at `{sha[:7]}`](https://github.com/tako-sh/roka/actions/runs/{run_id})'''
     path = Path("README.md")
     before, rest = path.read_text().split("## Performance\n")
-    _, after = rest.split("## Install\n")
-    path.write_text(f"{before}## Performance\n\n{paragraph}\n\n## Install\n{after}")
+    _, after = rest.split("### macOS\n")
+    path.write_text(f"{before}## Performance\n\n{paragraph}\n\n### macOS\n{after}")
 
 
 if __name__ == "__main__":

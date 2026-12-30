@@ -1,0 +1,20 @@
+[Unit]
+Description=Roka OCI runtime
+Requires=roka-runtime-network.service
+After=roka-runtime-network.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+# Keep future task launches and completion recorders on the stable installed
+# path, even when an upgrade replaces the running daemon's executable.
+Environment=ROKA_RUNTIME_BINARY=/usr/local/bin/roka-runtime
+ExecStart=/usr/local/bin/roka-runtime runtime-enter
+WatchdogSec=30s
+Restart=always
+RestartSec=1
+TimeoutStartSec=60s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=default.target

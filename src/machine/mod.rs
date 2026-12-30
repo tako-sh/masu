@@ -85,7 +85,7 @@ async fn frame(stream: &mut (impl AsyncWrite + Unpin), channel: u8, data: &[u8])
 pub(crate) fn internal() -> Option<crate::Result<std::process::ExitCode>> {
     let arg = std::env::args_os().nth(1)?;
     #[cfg(target_os = "linux")]
-    if arg == "__masu-child" {
+    if arg == "__roka-child" {
         // The build helper can stream its inherited stdout and stderr without
         // redirecting the shared agent’s descriptors. No secrets on argv.
         return Some(
@@ -99,9 +99,9 @@ pub(crate) fn internal() -> Option<crate::Result<std::process::ExitCode>> {
     #[cfg(target_os = "linux")]
     use {guest::serve, std::io::Read};
     let expected = if cfg!(target_os = "macos") {
-        "__masu-host"
+        "__roka-host"
     } else {
-        "__masu-guest"
+        "__roka-guest"
     };
     if arg != expected {
         return None;

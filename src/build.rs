@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::cli::BuildArgs;
-use masu_builder::{
+use roka_builder::{
     BuildOptions, ImageRef, NetworkMode, Platform, Result, build, build_and_push,
     build_and_push_platforms, export_bundle, export_docker_archive, export_oci_layout,
 };
@@ -20,7 +20,7 @@ pub async fn run(args: BuildArgs) -> Result<()> {
     let tag = args
         .tag
         .as_deref()
-        .map(masu_builder::ImageRef::parse)
+        .map(roka_builder::ImageRef::parse)
         .transpose()?;
     if tag.as_ref().is_some_and(|r| r.digest.is_some()) {
         return Err("A build tag cannot include a digest".into());
@@ -29,9 +29,9 @@ pub async fn run(args: BuildArgs) -> Result<()> {
     for entry in &args.build_arg {
         let (key, value) = entry
             .split_once('=')
-            .ok_or_else(|| masu_builder::BuildError::new("--build-arg expects KEY=VALUE"))?;
+            .ok_or_else(|| roka_builder::BuildError::new("--build-arg expects KEY=VALUE"))?;
         if key.is_empty() {
-            return Err(masu_builder::BuildError::new(
+            return Err(roka_builder::BuildError::new(
                 "--build-arg has an empty name",
             ));
         }
@@ -48,7 +48,7 @@ pub async fn run(args: BuildArgs) -> Result<()> {
         "default" => NetworkMode::Default,
         "none" => NetworkMode::None,
         other => {
-            return Err(masu_builder::BuildError::new(format!(
+            return Err(roka_builder::BuildError::new(format!(
                 "unsupported --network value '{other}'"
             )));
         }
@@ -98,7 +98,7 @@ pub async fn run(args: BuildArgs) -> Result<()> {
     }
     let image = build(opts).await?;
     if let Some(dir) = &args.oci {
-        let tag = args.tag.clone().unwrap_or_else(|| "masu:local".into());
+        let tag = args.tag.clone().unwrap_or_else(|| "roka:local".into());
         export_oci_layout(&image, dir, &tag)?;
     }
     if let Some(path) = &args.docker_tar {
@@ -109,11 +109,11 @@ pub async fn run(args: BuildArgs) -> Result<()> {
         export_bundle(&image, dir)?;
     }
     if load {
-        use masu_oci::client;
+        use roka_oci::client;
         let name = tag.map(|tag| client::local_tag(&tag.canonical_name()));
         let loading = |e: String| {
             format!(
-                "loading image: {e}. Check masu-runtime.service or use --oci DIR for a standalone export"
+                "loading image: {e}. Check roka-runtime.service or use --oci DIR for a standalone export"
             )
         };
         // The immutable config digest covers both configuration and ordered
@@ -132,7 +132,7 @@ pub async fn run(args: BuildArgs) -> Result<()> {
         }
     }
     let pushed = if let Some(reference) = &destination {
-        let digest = masu_builder::push_images(std::slice::from_ref(&image), reference).await?;
+        let digest = roka_builder::push_images(std::slice::from_ref(&image), reference).await?;
         Some((reference, digest))
     } else {
         None
@@ -143,7 +143,7 @@ pub async fn run(args: BuildArgs) -> Result<()> {
 
 fn report(
     config_id: &str,
-    layers: &[masu_builder::Layer],
+    layers: &[roka_builder::Layer],
     pushed: Option<(&ImageRef, String)>,
     started: Instant,
 ) {

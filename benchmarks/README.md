@@ -1,6 +1,6 @@
 # Benchmarks
 
-Choose a branch or tag in [Run workflow](https://github.com/tako-sh/masu/actions/workflows/benchmarks.yml) and select `timing`, `memory` or `all`. The workflow builds that exact revision once in release mode. It never runs on a push or PR.
+Choose a branch or tag in [Run workflow](https://github.com/tako-sh/roka/actions/workflows/benchmarks.yml) and select `timing`, `memory` or `all`. The workflow builds that exact revision once in release mode. It never runs on a push or PR.
 
 ```sh
 gh workflow run benchmarks.yml --ref master -f suite=all
@@ -13,9 +13,9 @@ The job summary shows medians. `benchmarks.json` includes the commit, versions, 
 
 ## Linux timing
 
-Three Ubuntu x86-64 VMs each preload the same local static probe. Masu and Podman run rootless. Docker and nerdctl run as root. Each round shuffles engine order. The first two trials are warmups, with trial -2 also reported separately for startup and run-rm. Warm medians and nearest-rank p95 pool the remaining samples across machines.
+Three Ubuntu x86-64 VMs each preload the same local static probe. Roka and Podman run rootless. Docker and nerdctl run as root. Each round shuffles engine order. The first two trials are warmups, with trial -2 also reported separately for startup and run-rm. Warm medians and nearest-rank p95 pool the remaining samples across machines.
 
-- Startup measures CLI spawn to the first monotonic clock read inside the container. Run-rm includes the foreground CLI returning after exit. Engine startup and image loading are excluded. Masu service startup is measured separately.
+- Startup measures CLI spawn to the first monotonic clock read inside the container. Run-rm includes the foreground CLI returning after exit. Engine startup and image loading are excluded. Roka service startup is measured separately.
 - HTTP checks a unique loopback response from a new container. Burst runs four concurrent run-rm calls. Exec runs inside an existing container.
 - Cached and rebuild time a tagged build with a BusyBox SHA-256 step over 4 MiB of deterministic input. Rebuild uses `--no-cache`. Each block ends by verifying the digest. The tree test builds 8,192 files and five uncached steps that edit, remove, link and move files. It verifies the final output. Standalone nerdctl has no integrated builder.
 
@@ -33,7 +33,7 @@ Use Python 3.9+, a C compiler and one or more release binaries. Set `TMPDIR` to 
 
 ```sh
 mkdir -p target/bench
-TMPDIR="$PWD/target/bench" python3 benchmarks/builder.py /path/to/before/masu target/release/masu \
+TMPDIR="$PWD/target/bench" python3 benchmarks/builder.py /path/to/before/roka target/release/roka \
   --rounds 11 --files 8192 --mib 4 > target/bench/copy.json
 jq '.tree.medians, .file.medians' target/bench/copy.json
 ```
@@ -42,9 +42,9 @@ The script builds a tree of small files and a single seeded file from scratch. E
 
 - `ms` covers CLI startup through exit, including export and cache maintenance. Fixture creation and descriptor checks are outside the timer.
 - `rss_mib` records Linux `wait4` peak RSS for a build. It measures the largest process, so simultaneous worker peaks are not additive. `disk_mib` converts the kernel's block output count to MiB.
-- The same OCI destination is reused across trials. Masu verifies existing layers and compares the config, manifest, layout marker and index byte for byte. A matching export can skip rewriting and syncing these files. A fresh destination still needs the full export.
+- The same OCI destination is reused across trials. Roka verifies existing layers and compares the config, manifest, layout marker and index byte for byte. A matching export can skip rewriting and syncing these files. A fresh destination still needs the full export.
 - Try `--files 16384 --mib 64` for large inputs. A single local COPY into an empty stage can stream directly into compression. Merges that require a seekable tar spill to disk above 8 MiB. A warm local directory COPY hashes the normalized stream and keeps up to 128 KiB of tar data while checking for edits. On a hit it can skip both decompression and compression. On a miss it can recover an unchanged prefix from the previous layer and verify its SHA-256. Compare edited and unchanged medians separately.
-- Masu keeps prefix hints for up to 16 recent revisions per destination, with a 64 KiB budget for checkpoint values. Very old revisions may start compression before the final lookup. A missing or mismatched prefix, or an edit beyond the first 1 GiB of tar data, can require a second checked walk.
+- Roka keeps prefix hints for up to 16 recent revisions per destination, with a 64 KiB budget for checkpoint values. Very old revisions may start compression before the final lookup. A missing or mismatched prefix, or an edit beyond the first 1 GiB of tar data, can require a second checked walk.
 - Add `--revisit` to alternate between the last two directory edits. The script checks that each restored revision produces its original manifest. Compare these timings with the unchanged builds to catch unnecessary compression on cache hits.
 - Add `--seed-steps 10000` to populate each private store with synthetic empty step receipts. Read-only builds can defer a full scan for up to 60 seconds after an idle sweep. The builder still checks active leases, scratch cleanup, cache mutations, budget changes and available disk space.
 

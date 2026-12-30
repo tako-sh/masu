@@ -9,18 +9,18 @@ import subprocess
 import sys
 import time
 
-IMAGE = "localhost/masu-probe:test"
+IMAGE = "localhost/roka-probe:test"
 COUNTS = (0, 1, 10, 50)
 # Check executable paths as well as services. Network and pause helpers can
 # outlive their parents or run in independent transient systemd units.
 HELPERS = {
-    "masu", "masu-run", "masu-runtime", "dockerd", "docker-proxy", "containerd",
+    "roka", "roka-run", "roka-runtime", "dockerd", "docker-proxy", "containerd",
     "containerd-shim-runc-v2", "runc", "nerdctl", "podman", "conmon", "crun",
     "catatonit", "pause", "rootlessport", "rootlesskit", "pasta", "passt",
     "pasta.avx2", "passt.avx2", "slirp4netns", "aardvark-dns", "netavark",
     "fuse-overlayfs", "fuse-overlayfs.static", "gvproxy", "gvisor-tap-vsock",
 }
-UNITS = ("/masu-runtime", "/docker.service", "/containerd.service",
+UNITS = ("/roka-runtime", "/docker.service", "/containerd.service",
          "/libpod-", "/podman-", "/docker-", "/nerdctl-")
 
 
@@ -85,7 +85,7 @@ def main():
                 if app["processes"] != n:
                     raise RuntimeError(f"Expected {n} running probes, found {app}")
                 for name in {"docker": ["dockerd", "containerd"], "nerdctl": ["containerd"],
-                             "masu": ["masu-runtime", "slirp4netns"], "podman": []}[engine]:
+                             "roka": ["roka-runtime", "slirp4netns"], "podman": []}[engine]:
                     if name not in groups:
                         raise RuntimeError(f"Missing {name} from {groups}")
                 if engine in ("docker", "nerdctl", "podman"):

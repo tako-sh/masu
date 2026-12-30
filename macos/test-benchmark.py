@@ -124,14 +124,14 @@ class OrbStackTest(unittest.TestCase):
 
     def test_only_shared_measurements_are_compared(self):
         one, two = benchmark.summary([1]), benchmark.summary([2])
-        masu = dict(timing_ms=dict(exec=one, boot=one, edited_copy_4096_files=one),
+        roka = dict(timing_ms=dict(exec=one, boot=one, edited_copy_4096_files=one),
                     memory_mib={"0": {"guest_used": one}, "1": {"visible_used": one}})
         orb = dict(timing_ms=dict(exec=two), memory_mib={"1": {"visible_used": two}})
-        result = benchmark.comparison(masu, orb)
+        result = benchmark.comparison(roka, orb)
         self.assertEqual(set(result["timing_ms"]), {"exec"})
         self.assertEqual(set(result["container_visible_used_mib"]), {"1"})
-        self.assertEqual(result["timing_ms"]["exec"]["median"], {"masu": 1, "orbstack": 2})
-        self.assertEqual(result["container_visible_used_mib"]["1"]["p95"], {"masu": 1, "orbstack": 2})
+        self.assertEqual(result["timing_ms"]["exec"]["median"], {"roka": 1, "orbstack": 2})
+        self.assertEqual(result["container_visible_used_mib"]["1"]["p95"], {"roka": 1, "orbstack": 2})
 
     def test_visible_memory(self):
         data = benchmark.visible_memory(b"MemTotal: 4096 kB\nMemFree: 150 kB\nMemAvailable: 1024 kB")
@@ -145,8 +145,8 @@ class MemoryTest(unittest.TestCase):
     def read(self, count, extra):
         with tempfile.TemporaryDirectory(dir="/tmp") as root, socket.socket(socket.AF_UNIX) as server:
             home = Path(root)
-            (home / ".masu").mkdir()
-            server.bind(str(home / ".masu/control.sock"))
+            (home / ".roka").mkdir()
+            server.bind(str(home / ".roka/control.sock"))
             server.listen()
 
             def reply():
@@ -158,7 +158,7 @@ class MemoryTest(unittest.TestCase):
 
             worker = Thread(target=reply, daemon=True)
             worker.start()
-            processes = {4: (2048, "masu"), 5: (1024, "masu-vm")}
+            processes = {4: (2048, "roka"), 5: (1024, "roka-vm")}
             for pid in extra:
                 processes[pid] = (4096, "com.apple.Virtualization.VirtualMachine")
             with patch.object(benchmark, "processes", return_value=processes):
@@ -168,7 +168,7 @@ class MemoryTest(unittest.TestCase):
 
     def test_separate_vm_and_host(self):
         data = self.read(10, [1, 2])
-        self.assertEqual(data, {"guest_total": 2, "guest_used": 0.5, "masu_host_rss": 3, "vm_service_rss": 4})
+        self.assertEqual(data, {"guest_total": 2, "guest_used": 0.5, "roka_host_rss": 3, "vm_service_rss": 4})
         self.assertNotIn("vm_service_rss", self.read(10, [1, 2, 3]))
 
     def test_wrong_number_of_containers(self):

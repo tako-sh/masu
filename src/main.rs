@@ -11,7 +11,7 @@ mod machine;
 
 use clap::Parser;
 #[cfg(target_os = "linux")]
-use masu_oci::client;
+use roka_oci::client;
 use std::process::ExitCode;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -22,9 +22,9 @@ fn main() -> ExitCode {
         return finish(result);
     }
     #[cfg(target_os = "linux")]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__masu-builder-helper"))
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__roka-builder-helper"))
     {
-        masu_builder::helper_main();
+        roka_builder::helper_main();
     }
     let cli = Cli::parse();
     finish(execute(cli.command))
@@ -44,7 +44,7 @@ fn finish(result: Result<ExitCode>) -> ExitCode {
     match result {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("masu: {error}");
+            eprintln!("roka: {error}");
             ExitCode::FAILURE
         }
     }

@@ -1,0 +1,6 @@
+[Unit]
+Description=Roka host connection over virtio-vsock
+
+[Socket]
+ListenStream=vsock::4050
+Accept=no

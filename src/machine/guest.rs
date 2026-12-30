@@ -13,7 +13,7 @@ use tokio::{
 };
 
 async fn state() -> io::Result<State> {
-    let (containers, ports) = masu_oci::client::machine_state()
+    let (containers, ports) = roka_oci::client::machine_state()
         .await
         .map_err(Error::other)?;
     Ok(State { containers, ports })
@@ -57,7 +57,7 @@ fn interrupt(child: &Child) {
 
 async fn build(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
     let mut child = tokio::process::Command::new(std::env::current_exe()?)
-        .arg("__masu-child")
+        .arg("__roka-child")
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -141,7 +141,7 @@ async fn execute(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
     let code = match response.unwrap() {
         Ok(code) => code,
         Err(e) => {
-            frame(&mut stream, STDERR, format!("masu: {e}\n").as_bytes()).await?;
+            frame(&mut stream, STDERR, format!("roka: {e}\n").as_bytes()).await?;
             1
         }
     };
@@ -179,7 +179,7 @@ async fn handle(mut stream: UnixStream) -> io::Result<()> {
         Request::State => send(&mut stream, &state().await?).await,
         Request::Memory => send(&mut stream, &(memory()?, state().await?.containers)).await,
         Request::Forward(port) => {
-            let mut proxy = masu_oci::client::forward_port(port)
+            let mut proxy = roka_oci::client::forward_port(port)
                 .await
                 .map_err(Error::other)?;
             tokio::io::copy_bidirectional(&mut stream, &mut proxy).await?;
@@ -205,7 +205,7 @@ fn listener() -> io::Result<AsyncFd<OwnedFd>> {
             || addr.svm_family as i32 != libc::AF_VSOCK
             || addr.svm_port != 4050
         {
-            return Err(Error::other("expected the Masu vsock listener"));
+            return Err(Error::other("expected the Roka vsock listener"));
         }
         if libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) < 0
             || libc::fcntl(3, libc::F_SETFL, libc::O_NONBLOCK) < 0
@@ -280,7 +280,7 @@ mod tests {
         };
         let read = async {
             assert_eq!(host.read_u8().await.unwrap(), STDERR);
-            assert!(read_bytes(&mut host).await.unwrap().starts_with(b"masu: "));
+            assert!(read_bytes(&mut host).await.unwrap().starts_with(b"roka: "));
             assert_eq!(host.read_u8().await.unwrap(), EXIT);
             assert_eq!(read_bytes(&mut host).await.unwrap(), vec![1]);
         };

@@ -70,11 +70,11 @@ jobs:
           path: dist
       - name: Check both release archives
         working-directory: dist
-        run: sha256sum -c masu-"$GITHUB_REF_NAME"-linux-{amd64,arm64}.tar.gz.sha256
+        run: sha256sum -c roka-"$GITHUB_REF_NAME"-linux-{amd64,arm64}.tar.gz.sha256
       - uses: jdx/packslip@a7e9e3f5f813570fac1f36705974c97199b21c0e # v1.13.0
         with:
           artifacts: dist/*.tar.gz
-          bin: masu masu-runtime masu-run
+          bin: roka roka-runtime roka-run
           out: dist
           upload: false
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -117,8 +117,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum -c masu-"$GITHUB_REF_NAME"-linux-{amd64,arm64}.tar.gz.sha256
+          sha256sum -c roka-"$GITHUB_REF_NAME"-linux-{amd64,arm64}.tar.gz.sha256
           test -s packslip.sigstore.json
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes --title "Masu $GITHUB_REF_NAME" \
-            packslip.sigstore.json masu-"$GITHUB_REF_NAME"-linux-{amd64,arm64}.tar.gz{,.sha256}
+            --verify-tag --generate-notes --title "Roka $GITHUB_REF_NAME" \
+            packslip.sigstore.json roka-"$GITHUB_REF_NAME"-linux-{amd64,arm64}.tar.gz{,.sha256}

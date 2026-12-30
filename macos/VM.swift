@@ -5,7 +5,7 @@ import Foundation
 import Virtualization
 
 func fail(_ reason: Any) -> Never {
-    FileHandle.standardError.write(Data("masu-vm: \(reason)\n".utf8))
+    FileHandle.standardError.write(Data("roka-vm: \(reason)\n".utf8))
     exit(1)
 }
 
@@ -57,7 +57,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
         serial.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: .standardError)
         config.serialPorts = [serial]
-        let contexts = VZVirtioFileSystemDeviceConfiguration(tag: "masu")
+        let contexts = VZVirtioFileSystemDeviceConfiguration(tag: "roka")
         contexts.share = VZMultipleDirectoryShare(directories: [:])
         config.directorySharingDevices = [contexts]
 
@@ -157,7 +157,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         device.connect(toPort: 4050) { result in
             self.connecting -= 1
             guard case .success(let connection) = result,
-                  masu_pass_socket(client, connection.fileDescriptor) != 0
+                  roka_pass_socket(client, connection.fileDescriptor) != 0
             else { cleanup(); return }
             // Rust performs nonblocking I/O directly on the socket. Keep the
             // VZ connection and read-only share alive until its lease closes.

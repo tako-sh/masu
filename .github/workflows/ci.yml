@@ -33,6 +33,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
       - name: Verify seccomp filter equivalence
-        run: cargo test --locked -p masu-run --all-features --test filter_equivalence -- --ignored
+        run: cargo test --locked -p roka-run --all-features --test filter_equivalence -- --ignored
       - name: Verify crates as consumers will build them
         run: cargo publish --workspace --locked --dry-run

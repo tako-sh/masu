@@ -14,7 +14,7 @@ hooks {
       ["merge-conflicts"] = Builtins.check_merge_conflict
       ["private-keys"] = Builtins.detect_private_key
       ["rust"] {
-        glob = List("*.rs", "**/Cargo.toml", "Cargo.lock", "crates/masu-run/masked.txt", ".cargo/**")
+        glob = List("*.rs", "**/Cargo.toml", "Cargo.lock", "crates/roka-run/masked.txt", ".cargo/**")
         check = "mise run lint && mise run test"
       }
     }

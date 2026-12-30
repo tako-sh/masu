@@ -19,7 +19,7 @@ download() {
     echo "$4  $3" | sha256sum -c
 }
 
-sudo install -m755 "$GITHUB_WORKSPACE"/engine/{masu,masu-runtime,masu-run} /usr/local/bin/
+sudo install -m755 "$GITHUB_WORKSPACE"/engine/{roka,roka-runtime,roka-run} /usr/local/bin/
 case $(dpkg --print-architecture) in
     amd64) digest=b51c267ec394499e42c6fde47f240b7b7dba57ea49df0b5acd304378b82a3b71 ;;
     arm64) digest=5cfd17f2e7a4bcf9ed67ea1b955ca893d200349b9ce6a3d3707dba415f458a1f ;;
@@ -27,7 +27,7 @@ case $(dpkg --print-architecture) in
 esac
 umoci="umoci.linux.$(dpkg --print-architecture)"
 download opencontainers/umoci v0.6.0 "$umoci" "$digest"
-sudo install -Dm755 "$umoci" /usr/local/libexec/masu/umoci
+sudo install -Dm755 "$umoci" /usr/local/libexec/roka/umoci
 
 if ! $runtime_only; then
     download containerd/nerdctl v2.4.5 nerdctl-2.4.5-linux-amd64.tar.gz 95ca9df6e7f87f0ead6408a4394078bc15df10ac3c7dee694ff09fd36a8ea343
@@ -43,7 +43,7 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
 echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
 sudo mkdir -p "/etc/systemd/system/user@$(id -u).service.d"
-printf '[Service]\nDelegate=cpu memory pids cpuset\n' | sudo tee "/etc/systemd/system/user@$(id -u).service.d/masu.conf" --output-error=exit >/dev/null
+printf '[Service]\nDelegate=cpu memory pids cpuset\n' | sudo tee "/etc/systemd/system/user@$(id -u).service.d/roka.conf" --output-error=exit >/dev/null
 sudo systemctl daemon-reload
 sudo loginctl enable-linger "$USER"
 sudo systemctl start "user@$(id -u).service"
@@ -57,24 +57,24 @@ fi
 
 # Ubuntu gates unprivileged user namespaces by executable path.
 if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
-    helpers=/usr/local/libexec/masu/userns
+    helpers=/usr/local/libexec/roka/userns
     sudo install -d -m750 -g "$(id -gn)" "$helpers"
     for binary in unshare bwrap; do
         sudo install -m750 -g "$(id -gn)" "/usr/bin/$binary" "$helpers/$binary"
-        printf 'abi <abi/4.0>,\nprofile masu-%s %s/%s flags=(unconfined) { userns, }\n' \
+        printf 'abi <abi/4.0>,\nprofile roka-%s %s/%s flags=(unconfined) { userns, }\n' \
             "$binary" "$helpers" "$binary" | sudo apparmor_parser -r
     done
-    sed -i "s|/usr/bin/unshare|$helpers/unshare|" "$units/masu-runtime-anchor.service"
+    sed -i "s|/usr/bin/unshare|$helpers/unshare|" "$units/roka-runtime-anchor.service"
     export PATH="$helpers:$PATH"
     echo "$helpers" >> "$GITHUB_PATH"
 fi
 
 systemctl --user daemon-reload
-if [[ -z ${MEMORY_ENGINE:-} || $MEMORY_ENGINE = masu ]]; then
+if [[ -z ${MEMORY_ENGINE:-} || $MEMORY_ENGINE = roka ]]; then
     started=$(date +%s%N)
-    systemctl --user start masu-runtime.service
+    systemctl --user start roka-runtime.service
     echo "$(( $(date +%s%N) - started ))" > "$GITHUB_WORKSPACE/results/service-start-ns"
-    masu-runtime runtime-ctl check
+    roka-runtime runtime-ctl check
 fi
 if $runtime_only; then exit 0; fi
 cd "$GITHUB_WORKSPACE"
@@ -82,7 +82,7 @@ cd "$GITHUB_WORKSPACE"
     uname -srmo
     nproc
     grep -m1 'model name' /proc/cpuinfo
-    masu --version
+    roka --version
     podman --version
     if [[ -z ${MEMORY_ENGINE:-} || $MEMORY_ENGINE = podman ]]; then
         podman info --format '{{.Host.Security.Rootless}} {{.Host.OCIRuntime.Name}} {{.Host.NetworkBackend}} {{.Store.GraphDriverName}}'
@@ -99,19 +99,19 @@ cd "$GITHUB_WORKSPACE"
 mkdir fixture
 gcc -Os -static -s -o fixture/probe benchmarks/probe.c
 printf 'FROM scratch\nCOPY probe /probe\nCMD ["/probe"]\n' > fixture/Dockerfile
-image=localhost/masu-probe:test
+image=localhost/roka-probe:test
 load=()
-if [[ -z ${MEMORY_ENGINE:-} || $MEMORY_ENGINE = masu ]]; then
+if [[ -z ${MEMORY_ENGINE:-} || $MEMORY_ENGINE = roka ]]; then
     load=(--load)
 fi
-masu build fixture -t "$image" --docker-tar "$work/probe.tar" "${load[@]}"
+roka build fixture -t "$image" --docker-tar "$work/probe.tar" "${load[@]}"
 sha256sum "$work/probe.tar" fixture/probe | tee -a results/versions.txt
 # A fresh, dedicated VM per engine for memory measurements. In particular,
 # containerd runs without Docker on the nerdctl VM and is counted on both.
 if [[ -n ${MEMORY_ENGINE:-} ]]; then
     sudo systemctl stop docker.socket docker.service containerd.service
     case "$MEMORY_ENGINE" in
-        masu) ;;
+        roka) ;;
         podman) podman load -i "$work/probe.tar" ;;
         docker)
             sudo systemctl start containerd.service docker.service

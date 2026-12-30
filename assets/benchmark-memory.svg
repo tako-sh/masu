@@ -4,7 +4,7 @@
 <rect x="56" y="123" width="2048.00" height="3" fill="#56475e" rx="3"/>
 <rect x="56" y="596" width="2048.00" height="3" fill="#56475e" rx="3"/>
 <text x="56" y="87" font-size="44" font-weight="600" text-anchor="start" fill="#c9bdd4">Engine</text>
-<text x="56" y="210" font-size="44" font-weight="600" text-anchor="start" fill="#a4dfce">Masu</text>
+<text x="56" y="210" font-size="44" font-weight="600" text-anchor="start" fill="#a4dfce">Roka</text>
 <text x="56" y="318" font-size="44" font-weight="600" text-anchor="start" fill="#fff4ea">Podman</text>
 <text x="56" y="426" font-size="44" font-weight="600" text-anchor="start" fill="#fff4ea">Docker</text>
 <text x="56" y="534" font-size="44" font-weight="600" text-anchor="start" fill="#fff4ea">nerdctl</text>
@@ -47,6 +47,6 @@
 <rect x="1528" y="496" width="237.70" height="48" fill="#f39885" rx="3"/>
 <text x="1784" y="534" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">633.7</text>
 <text x="2090" y="534" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">78.2×</text>
-<text x="56" y="674" font-size="32" font-weight="400" text-anchor="start" fill="#c9bdd4">Engine PSS in MiB · Lower is better · Ratios vs Masu</text>
+<text x="56" y="674" font-size="32" font-weight="400" text-anchor="start" fill="#c9bdd4">Engine PSS in MiB · Lower is better · Ratios vs Roka</text>
 <text x="2104" y="674" font-size="32" font-weight="400" text-anchor="end" fill="#c9bdd4">3 Linux VMs per engine</text>
 </svg>

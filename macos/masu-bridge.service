@@ -1,8 +1,0 @@
-[Unit]
-Description=Masu guest bridge
-Wants=masu-runtime.service
-After=masu-runtime.service
-
-[Service]
-ExecStart=/usr/local/bin/masu __masu-guest
-Restart=on-failure
