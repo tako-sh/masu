@@ -1766,22 +1766,6 @@ mod tests {
                 );
             }
         }
-        // amd64 emits the same bytes that arm64 inherits. The remote base
-        // must still be mounted when the local layer appears first.
-        fs::write(
-            opts.context.join("Dockerfile"),
-            format!(
-                "FROM scratch AS amd64\nCOPY seed /data/seed\nFROM {} AS arm64\nFROM $TARGETARCH\n",
-                f.source
-            ),
-        )
-        .unwrap();
-        f.data.lock().unwrap().mount_status = Some(202);
-        let error = build_and_push_platforms(opts.clone(), &platforms, &f.dest("team/overlap"))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("--remote-only"), "{error}");
-        assert_eq!(f.downloads(), 0);
         f.data.lock().unwrap().requests.clear();
         let invalid = [
             platforms[0].clone(),
@@ -1799,9 +1783,30 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("linux/arm64"), "{error}");
-        let data = f.data.lock().unwrap();
-        assert!(!data.requests.iter().any(|s| s.starts_with("PUT ")));
-        assert_eq!(format!("sha256:{}", sha256_hex(&data.files[tag])), digest);
+        {
+            let data = f.data.lock().unwrap();
+            assert!(!data.requests.iter().any(|s| s.starts_with("PUT ")));
+            assert_eq!(format!("sha256:{}", sha256_hex(&data.files[tag])), digest);
+        }
+
+        // Run the refused registry mount last. Its concurrent uploads may
+        // still reach the fixture after the failing request returns.
+        // amd64 emits the same bytes that arm64 inherits. The remote base
+        // must still be mounted when the local layer appears first.
+        fs::write(
+            opts.context.join("Dockerfile"),
+            format!(
+                "FROM scratch AS amd64\nCOPY seed /data/seed\nFROM {} AS arm64\nFROM $TARGETARCH\n",
+                f.source
+            ),
+        )
+        .unwrap();
+        f.data.lock().unwrap().mount_status = Some(202);
+        let error = build_and_push_platforms(opts.clone(), &platforms, &f.dest("team/overlap"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("--remote-only"), "{error}");
+        assert_eq!(f.downloads(), 0);
     }
 
     #[tokio::test]
