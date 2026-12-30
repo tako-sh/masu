@@ -31,7 +31,7 @@ roka run --rm -p 8080:80 app
   <img src="assets/benchmark-memory.svg" alt="Engine memory with 1, 10 and 50 sleeping containers, excluding applications" width="100%">
 </picture>
 
-Roka and Podman ran rootless. Docker ran as root. [Methodology](benchmarks) · [Run at `1aacaf7`](https://github.com/tako-sh/roka/actions/runs/52674312055)
+Roka and Podman ran rootless. Docker ran as root. [Methodology](benchmarks) · [Run at `63a7cd9`](https://github.com/tako-sh/roka/actions/runs/52786483945)
 
 ### macOS
 

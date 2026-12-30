@@ -9,34 +9,34 @@
 <text x="56" y="426" font-size="44" font-weight="600" text-anchor="start" fill="#fff4ea">Docker</text>
 <text x="264" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">1 container</text>
 <rect x="262" y="154" width="2.00" height="300" fill="#67576b" rx="3"/>
-<rect x="264" y="172" width="14.88" height="48" fill="#a4dfce" rx="3"/>
-<text x="297" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">7.4</text>
-<rect x="264" y="280" width="34.90" height="48" fill="#f39885" rx="3"/>
-<text x="317" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">17.4</text>
-<text x="826" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">2.3×</text>
+<rect x="264" y="172" width="16.77" height="48" fill="#a4dfce" rx="3"/>
+<text x="299" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">8.1</text>
+<rect x="264" y="280" width="36.21" height="48" fill="#f39885" rx="3"/>
+<text x="318" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">17.4</text>
+<text x="826" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">2.2×</text>
 <rect x="264" y="388" width="306.00" height="48" fill="#f39885" rx="3"/>
-<text x="588" y="426" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">152.3</text>
-<text x="826" y="426" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">20.6×</text>
+<text x="588" y="426" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">147.2</text>
+<text x="826" y="426" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">18.3×</text>
 <text x="896" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">10 containers</text>
 <rect x="894" y="154" width="2.00" height="300" fill="#67576b" rx="3"/>
-<rect x="896" y="172" width="12.35" height="48" fill="#a4dfce" rx="3"/>
-<text x="926" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">7.6</text>
-<rect x="896" y="280" width="267.90" height="48" fill="#f39885" rx="3"/>
-<text x="1182" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">164.5</text>
-<text x="1458" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">21.7×</text>
+<rect x="896" y="172" width="13.77" height="48" fill="#a4dfce" rx="3"/>
+<text x="928" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">8.3</text>
+<rect x="896" y="280" width="274.38" height="48" fill="#f39885" rx="3"/>
+<text x="1188" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">164.5</text>
+<text x="1458" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">19.9×</text>
 <rect x="896" y="388" width="306.00" height="48" fill="#f39885" rx="3"/>
-<text x="1220" y="426" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">187.9</text>
-<text x="1458" y="426" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">24.8×</text>
+<text x="1220" y="426" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">183.5</text>
+<text x="1458" y="426" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">22.2×</text>
 <text x="1528" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">50 containers</text>
 <rect x="1526" y="154" width="2.00" height="300" fill="#67576b" rx="3"/>
-<rect x="1528" y="172" width="3.04" height="48" fill="#a4dfce" rx="3"/>
-<text x="1549" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">8.1</text>
+<rect x="1528" y="172" width="3.29" height="48" fill="#a4dfce" rx="3"/>
+<text x="1549" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">8.8</text>
 <rect x="1528" y="280" width="306.00" height="48" fill="#f39885" rx="3"/>
 <text x="1852" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">815.7</text>
-<text x="2090" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">100.6×</text>
-<rect x="1528" y="388" width="127.51" height="48" fill="#f39885" rx="3"/>
-<text x="1674" y="426" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">339.9</text>
-<text x="2090" y="426" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">41.9×</text>
+<text x="2090" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">93.1×</text>
+<rect x="1528" y="388" width="127.49" height="48" fill="#f39885" rx="3"/>
+<text x="1673" y="426" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">339.8</text>
+<text x="2090" y="426" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">38.8×</text>
 <text x="56" y="566" font-size="32" font-weight="400" text-anchor="start" fill="#c9bdd4">Engine PSS in MiB · Lower is better · Ratios vs Roka</text>
 <text x="2104" y="566" font-size="32" font-weight="400" text-anchor="end" fill="#c9bdd4">3 Linux VMs per engine</text>
 </svg>

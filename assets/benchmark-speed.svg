@@ -9,34 +9,34 @@
 <text x="56" y="426" font-size="44" font-weight="600" text-anchor="start" fill="#fff4ea">Docker</text>
 <text x="264" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">Startup</text>
 <rect x="262" y="154" width="2.00" height="300" fill="#67576b" rx="3"/>
-<rect x="264" y="172" width="14.33" height="48" fill="#a4dfce" rx="3"/>
-<text x="296" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">6.4</text>
-<rect x="264" y="280" width="189.96" height="48" fill="#f39885" rx="3"/>
-<text x="472" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">84.4</text>
-<text x="826" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">13.3×</text>
+<rect x="264" y="172" width="14.12" height="48" fill="#a4dfce" rx="3"/>
+<text x="296" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">6.0</text>
+<rect x="264" y="280" width="198.08" height="48" fill="#f39885" rx="3"/>
+<text x="480" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">83.8</text>
+<text x="826" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">14×</text>
 <rect x="264" y="388" width="306.00" height="48" fill="#f39885" rx="3"/>
-<text x="588" y="426" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">136.0</text>
-<text x="826" y="426" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">21.3×</text>
+<text x="588" y="426" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">129.5</text>
+<text x="826" y="426" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">21.7×</text>
 <text x="896" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">run --rm</text>
 <rect x="894" y="154" width="2.00" height="300" fill="#67576b" rx="3"/>
-<rect x="896" y="172" width="14.20" height="48" fill="#a4dfce" rx="3"/>
-<text x="928" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">10.0</text>
-<rect x="896" y="280" width="154.68" height="48" fill="#f39885" rx="3"/>
-<text x="1069" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">109.2</text>
-<text x="1458" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">10.9×</text>
+<rect x="896" y="172" width="15.52" height="48" fill="#a4dfce" rx="3"/>
+<text x="930" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">10.3</text>
+<rect x="896" y="280" width="170.32" height="48" fill="#f39885" rx="3"/>
+<text x="1084" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">112.8</text>
+<text x="1458" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">11×</text>
 <rect x="896" y="388" width="306.00" height="48" fill="#f39885" rx="3"/>
-<text x="1220" y="426" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">216.1</text>
-<text x="1458" y="426" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">21.6×</text>
+<text x="1220" y="426" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">202.6</text>
+<text x="1458" y="426" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">19.7×</text>
 <text x="1528" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">exec</text>
 <rect x="1526" y="154" width="2.00" height="300" fill="#67576b" rx="3"/>
-<rect x="1528" y="172" width="12.39" height="48" fill="#a4dfce" rx="3"/>
-<text x="1558" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">4.1</text>
+<rect x="1528" y="172" width="12.52" height="48" fill="#a4dfce" rx="3"/>
+<text x="1559" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">4.2</text>
 <rect x="1528" y="280" width="306.00" height="48" fill="#f39885" rx="3"/>
-<text x="1852" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">100.5</text>
-<text x="2090" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">24.7×</text>
-<rect x="1528" y="388" width="140.69" height="48" fill="#f39885" rx="3"/>
-<text x="1687" y="426" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">46.2</text>
-<text x="2090" y="426" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">11.4×</text>
+<text x="1852" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">103.7</text>
+<text x="2090" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">24.4×</text>
+<rect x="1528" y="388" width="143.84" height="48" fill="#f39885" rx="3"/>
+<text x="1690" y="426" font-size="37" font-weight="600" text-anchor="start" fill="#fff4ea">48.7</text>
+<text x="2090" y="426" font-size="35" font-weight="600" text-anchor="end" fill="#c9bdd4">11.5×</text>
 <text x="56" y="566" font-size="32" font-weight="400" text-anchor="start" fill="#c9bdd4">Warm median in ms · Lower is better · Ratios vs Roka</text>
 <text x="2104" y="566" font-size="32" font-weight="400" text-anchor="end" fill="#c9bdd4">72 samples per engine · 3 Linux VMs</text>
 </svg>
