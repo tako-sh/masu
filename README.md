@@ -236,6 +236,8 @@ Roka keeps tagged images, other aliases, images held by running or stopped conta
 
 ## Development
 
+Read the [security policy](SECURITY.md) for private reporting and the isolation assumptions behind the runtime.
+
 Install [mise](https://mise.jdx.dev/) and Python 3. Linux also needs the [native build dependencies](systemd/README.md#prerequisites). Run these commands from the repo root to install Rust and the Git hooks, then check the whole repo.
 
 ```sh
