@@ -130,6 +130,13 @@ async fn exchange<T: serde::de::DeserializeOwned>(
 }
 
 async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, String> {
+    call_at(&run_dir().join("control.sock"), request).await
+}
+
+async fn call_at<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    request: Request,
+) -> Result<T, String> {
     let timeout = match &request {
         Request::Pull(..) | Request::Push(..) => 1800,
         Request::Load(_)
@@ -142,8 +149,7 @@ async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Str
         Request::CheckRuntimeWithTcp | Request::RuntimeInfo | Request::ProbeTcp { .. } => 5,
         _ => 60,
     };
-    let path = run_dir().join("control.sock");
-    let operation = exchange(&path, &request);
+    let operation = exchange(path, &request);
     tokio::time::timeout(Duration::from_secs(timeout), operation)
         .await
         .map_err(|_| {
@@ -165,7 +171,11 @@ pub async fn runtime_backend() -> Result<String, String> {
 
 /// Require the CLI launch protocol, even when the package version is unchanged.
 pub async fn runtime_info() -> Result<RuntimeInfo, String> {
-    let info: RuntimeInfo = call(Request::RuntimeInfo).await.map_err(|e| {
+    runtime_info_at(&run_dir().join("control.sock")).await
+}
+
+async fn runtime_info_at(path: &Path) -> Result<RuntimeInfo, String> {
+    let info: RuntimeInfo = call_at(path, Request::RuntimeInfo).await.map_err(|e| {
         format!("{e}. Check that roka-runtime.service is running and matches this installation")
     })?;
     if info.protocol != protocol::VERSION || info.backend != "roka-run" {
@@ -409,9 +419,15 @@ pub async fn copy_assets(image: &str, source: &str) -> Result<std::fs::File, Str
     Ok(file.into_std().await)
 }
 
+mod instance;
+pub use instance::Instance;
 pub(crate) mod logs;
 
 fn log_path(id: &str, stderr: bool) -> Result<std::path::PathBuf, String> {
+    log_path_at(&crate::data_dir(), id, stderr)
+}
+
+fn log_path_at(data: &Path, id: &str, stderr: bool) -> Result<std::path::PathBuf, String> {
     if id.len() != 64
         || !id
             .bytes()
@@ -419,11 +435,10 @@ fn log_path(id: &str, stderr: bool) -> Result<std::path::PathBuf, String> {
     {
         return Err("Invalid task ID".into());
     }
-    let path = crate::data_dir().join("logs").join(id).join(if stderr {
-        "stderr.log"
-    } else {
-        "stdout.log"
-    });
+    let path = data
+        .join("logs")
+        .join(id)
+        .join(if stderr { "stderr.log" } else { "stdout.log" });
     Ok(path)
 }
 

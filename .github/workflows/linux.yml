@@ -17,6 +17,7 @@ on:
       - benchmarks/setup.sh
       - benchmarks/probe.c
       - benchmarks/network.sh
+      - examples/embedded.rs
       - tests/runtime.sh
       - tests/registry.sh
       - tests/reliability.sh
@@ -60,7 +61,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libseccomp-dev apache2-utils
           rustup toolchain install stable --profile minimal
-          cargo +stable build --workspace --locked --release
+          cargo +stable build --workspace --locked --release --bins --example embedded
       - name: Package binaries and user services
         run: |
           version=$(cargo +stable metadata --no-deps --locked --format-version 1 |
@@ -84,6 +85,10 @@ jobs:
           bash benchmarks/setup.sh --runtime-only
       - name: Exercise lifecycle, output and supervisor recovery
         run: bash tests/runtime.sh
+      - name: Build and run a recorded job from a separate Rust application
+        run: |
+          target/release/examples/embedded "$XDG_RUNTIME_DIR/roka-oci/control.sock" \
+            "$HOME/.local/share/roka-runtime" "$RUNNER_TEMP/embedded-builder" "$(command -v busybox)"
       - name: Push and pull a private image by digest
         run: bash tests/registry.sh
       - name: Verify user installation, upgrade and rollback with a live task
