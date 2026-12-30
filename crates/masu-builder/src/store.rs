@@ -85,6 +85,28 @@ impl Layer {
         validate_digest(&self.diff_id)
     }
 
+    pub(crate) fn matches_file(&self, path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() != self.size {
+            return false;
+        }
+        let Ok(mut file) = File::open(path) else {
+            return false;
+        };
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buffer[..n]),
+                Err(_) => return false,
+            }
+        }
+        format!("sha256:{}", hex::encode(hasher.finalize())) == self.digest
+    }
+
     pub fn is_gzip(&self) -> bool {
         matches!(
             self.media_type.as_str(),
@@ -192,25 +214,7 @@ impl Store {
             return false;
         };
         let path = self.blobs_dir().join(hex);
-        let Ok(meta) = fs::metadata(&path) else {
-            return false;
-        };
-        if !meta.is_file() || meta.len() != lead.size {
-            return false;
-        }
-        let Ok(mut file) = File::open(&path) else {
-            return false;
-        };
-        let mut hasher = Sha256::new();
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            match file.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(n) => hasher.update(&buffer[..n]),
-                Err(_) => return false,
-            }
-        }
-        format!("sha256:{}", hex::encode(hasher.finalize())) == lead.digest
+        lead.matches_file(&path)
     }
 
     pub fn put_blob_bytes(&self, bytes: &[u8]) -> Result<(String, u64)> {

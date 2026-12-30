@@ -1,5 +1,6 @@
 use std::fs::{self, File};
-use std::io::{Cursor, Read};
+use std::io::{self, BufReader, Cursor, Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -8,6 +9,7 @@ use crate::builder::BuiltImage;
 use crate::store::{
     MEDIA_DOCKER_TAR, MEDIA_DOCKER_TAR_GZIP, MEDIA_TAR, MEDIA_TAR_GZIP, MEDIA_TAR_ZSTD, sha256_hex,
 };
+use crate::tarwrite::HashingWriter;
 use crate::{BuildError, Result};
 
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -39,13 +41,38 @@ impl BuiltImage {
     }
 }
 
+// Readers may still be using the previous index while a new export is being
+// prepared. Never truncate a published file, even when repairing a bad blob.
+fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    let mut temp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o666))
+        .tempfile_in(path.parent().ok_or("missing OCI layout directory")?)?;
+    write(temp.as_file_mut())?;
+    temp.as_file().sync_data()?;
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 fn write_layout(image: &BuiltImage, destination: &Path, tag: &str, link: bool) -> Result<String> {
     let blobs = destination.join("blobs/sha256");
     fs::create_dir_all(&blobs)?;
-    let config_hex = image.config_hex()?.to_string();
-    fs::write(blobs.join(&config_hex), &image.config_bytes)?;
+    let write = |path: PathBuf, data: &[u8]| -> Result<()> {
+        if link {
+            // The runtime layout is private until the entire export succeeds.
+            fs::write(path, data)?;
+            Ok(())
+        } else {
+            publish(&path, |out| Ok(out.write_all(data)?))
+        }
+    };
+    let config_hex = image.config_hex()?;
+    if sha256_hex(&image.config_bytes) != config_hex {
+        return Err(BuildError::new("image config failed digest verification"));
+    }
+    write(blobs.join(config_hex), &image.config_bytes)?;
     let mut layer_descriptors = Vec::new();
     for layer in &image.layers {
+        let hex = layer.digest_hex()?;
         let path = image.store.blob_path(&layer.digest);
         let meta = fs::metadata(&path)
             .map_err(|e| BuildError::new(format!("read layer {}: {e}", layer.digest)))?;
@@ -55,13 +82,26 @@ fn write_layout(image: &BuiltImage, destination: &Path, tag: &str, link: bool) -
                 layer.digest
             )));
         }
-        let hex = layer.digest_hex()?;
         let target = blobs.join(hex);
-        if !target.is_file() || fs::metadata(&target)?.len() != layer.size {
-            let _ = fs::remove_file(&target);
-            if !link || fs::hard_link(&path, &target).is_err() {
-                fs::copy(&path, &target)?;
-            }
+        let ready = if link {
+            fs::hard_link(&path, &target).is_ok()
+        } else {
+            target.symlink_metadata().is_ok_and(|m| m.nlink() == 1) && layer.matches_file(&target)
+        };
+        if !ready {
+            publish(&target, |out| {
+                let mut input = BufReader::with_capacity(128 * 1024, File::open(&path)?);
+                let mut writer = HashingWriter::new(out);
+                io::copy(&mut input, &mut writer)?;
+                let (_, digest, size) = writer.finish();
+                if size != layer.size || hex::encode(digest) != hex {
+                    return Err(BuildError::new(format!(
+                        "exported layer {} failed digest verification",
+                        layer.digest
+                    )));
+                }
+                Ok(())
+            })?;
         }
         layer_descriptors.push(json!({
             "mediaType": oci_layer_media_type(layer),
@@ -82,8 +122,8 @@ fn write_layout(image: &BuiltImage, destination: &Path, tag: &str, link: bool) -
     let manifest_bytes =
         serde_json::to_vec(&manifest).map_err(|e| BuildError::new(e.to_string()))?;
     let manifest_hex = sha256_hex(&manifest_bytes);
-    fs::write(blobs.join(&manifest_hex), &manifest_bytes)?;
-    fs::write(
+    write(blobs.join(&manifest_hex), &manifest_bytes)?;
+    write(
         destination.join("oci-layout"),
         br#"{"imageLayoutVersion":"1.0.0"}"#,
     )?;
@@ -99,9 +139,10 @@ fn write_layout(image: &BuiltImage, destination: &Path, tag: &str, link: bool) -
             },
         }],
     });
-    fs::write(
+    // The index is the commit point for the whole layout.
+    write(
         destination.join("index.json"),
-        serde_json::to_vec(&index).map_err(|e| BuildError::new(e.to_string()))?,
+        &serde_json::to_vec(&index).map_err(|e| BuildError::new(e.to_string()))?,
     )?;
     Ok(format!("sha256:{manifest_hex}"))
 }
@@ -247,6 +288,66 @@ mod tests {
         export_oci_layout(&image, &export, "test").unwrap();
         assert_ne!(inode, fs::metadata(export.join(path)).unwrap().ino());
         assert_eq!(1, fs::metadata(source).unwrap().nlink());
+    }
+
+    #[test]
+    fn repeated_export_repairs_bad_blobs_and_replaces_index_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = fake_image(&dir);
+        let layout = dir.path().join("layout");
+        let layer = &image.layers[0];
+        let target = layout
+            .join("blobs/sha256")
+            .join(layer.digest_hex().unwrap());
+        export_oci_layout(&image, &layout, "first").unwrap();
+        let index = layout.join("index.json");
+        let original = fs::read(&index).unwrap();
+        let old_index = File::open(&index).unwrap();
+        for bad in [vec![0; layer.size as usize], Vec::new()] {
+            fs::write(&target, bad).unwrap();
+            export_oci_layout(&image, &layout, "second").unwrap();
+            assert!(layer.matches_file(&target));
+        }
+        let mut previous = Vec::new();
+        (&old_index).read_to_end(&mut previous).unwrap();
+        assert_eq!(previous, original);
+        assert_ne!(fs::read(&index).unwrap(), original);
+        let verified = File::open(&target).unwrap();
+        export_oci_layout(&image, &layout, "second").unwrap();
+        assert_eq!(
+            verified.metadata().unwrap().ino(),
+            target.metadata().unwrap().ino()
+        );
+    }
+
+    #[test]
+    fn failed_export_never_publishes_partial_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut image = fake_image(&dir);
+        let layout = dir.path().join("layout");
+        export_oci_layout(&image, &layout, "good").unwrap();
+        let index = layout.join("index.json");
+        let original = fs::read(&index).unwrap();
+        // Simulate a failed write before the final rename.
+        assert!(
+            publish(&index, |out| {
+                out.write_all(b"{")?;
+                Err(io::Error::from(io::ErrorKind::StorageFull).into())
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&index).unwrap(), original);
+        let mut layer = image.layers[0].clone();
+        layer.digest = format!("sha256:{}", "0".repeat(64));
+        fs::write(image.blob_path(&layer.digest), vec![0; layer.size as usize]).unwrap();
+        let target = layout
+            .join("blobs/sha256")
+            .join(layer.digest_hex().unwrap());
+        image.layers.push(layer);
+        let err = export_oci_layout(&image, &layout, "bad").unwrap_err();
+        assert!(err.to_string().contains("digest verification"));
+        assert!(!target.exists());
+        assert_eq!(fs::read(index).unwrap(), original);
     }
 
     #[test]
