@@ -171,11 +171,13 @@ Roka pulls missing images on the first run. Ports bind to loopback. Try nginx on
 ```sh
 roka run -d --name web -p 8080:80 nginx:alpine
 roka ps
-roka logs web
+roka logs --tail 20 web
 roka exec web nginx -v
 roka stop web
 roka rm web
 ```
+
+Use `roka logs -f --tail 20 web` to follow output until the container exits. The line limit applies separately to stdout and stderr. Use `--tail 0` to watch new writes only.
 
 `roka pull IMAGE` refreshes a tag. Running containers keep their original image. See `roka --help` for the full command list.
 

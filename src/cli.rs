@@ -72,7 +72,17 @@ pub(crate) enum Command {
     /// Show the state of a container
     Inspect { container: String },
     /// Print the container's retained output
-    Logs { container: String },
+    Logs {
+        container: String,
+        /// Continue reading until the container exits
+        #[arg(short, long)]
+        #[serde(default)]
+        follow: bool,
+        /// Start with the last N lines of each stream
+        #[arg(long, value_name = "N")]
+        #[serde(default)]
+        tail: Option<usize>,
+    },
     /// Run a non-interactive command (15 s timeout, 64 KiB per output stream)
     Exec {
         container: String,

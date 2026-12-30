@@ -155,14 +155,25 @@ async fn dispatch(
                 .write_all(format!("{}\n", serde_json::to_string_pretty(&info)?).as_bytes())
                 .await?;
         }
-        Command::Logs { container } => {
-            container::logs(
-                &id(&container).await?,
-                tokio::sync::watch::channel(true).1,
-                &mut stdout,
-                &mut stderr,
-            )
-            .await?
+        Command::Logs {
+            container,
+            follow,
+            tail,
+        } => {
+            let id = id(&container).await?;
+            let (done, finished) = tokio::sync::watch::channel(!follow);
+            let wait = async {
+                if follow {
+                    client::wait(&id).await?;
+                    done.send_replace(true);
+                }
+                Ok::<_, String>(())
+            };
+            tokio::try_join!(
+                wait,
+                client::copy_log_tail(&id, false, &mut stdout, finished.clone(), tail),
+                client::copy_log_tail(&id, true, &mut stderr, finished, tail),
+            )?;
         }
         Command::Exec { container, command } => {
             let output = client::exec_container(container, command).await?;

@@ -189,10 +189,49 @@ pub(crate) async fn stream(path: &Path, follow: bool) -> Result<DuplexStream> {
     Ok(reader)
 }
 
+// Scan a fixed snapshot backwards, releasing the ring lock between
+// batches. Writers may retire a prefix during the scan. Never seek below
+// the new first byte, nor count concurrent appends against the tail.
+fn tail_start(file: &File, mut lines: usize) -> Result<u64> {
+    let mut end = None;
+    let mut last = true;
+    let mut buffer = Vec::new();
+    loop {
+        file.lock_shared()?;
+        let unlock = Unlock(file);
+        let cursor = Cursor::read(file)?;
+        let limit = end.unwrap_or(cursor.end);
+        if lines == 0 || cursor.first >= limit {
+            return Ok(limit.max(cursor.first));
+        }
+        let start = limit.saturating_sub(BATCH).max(cursor.first);
+        let size = (limit - start) as usize;
+        buffer.resize(size, 0);
+        let (at, split) = cursor.segments(start, size);
+        file.read_exact_at(&mut buffer[..split], at)?;
+        file.read_exact_at(&mut buffer[split..], HEADER)?;
+        drop(unlock);
+        for (offset, &byte) in buffer.iter().enumerate().rev() {
+            if byte == b'\n' && !last {
+                lines -= 1;
+                if lines == 0 {
+                    return Ok(start + offset as u64 + 1);
+                }
+            }
+            last = false;
+        }
+        if start == cursor.first {
+            return Ok(start);
+        }
+        end = Some(start);
+    }
+}
+
 pub(super) async fn copy_until(
     path: &Path,
     mut output: impl tokio::io::AsyncWrite + Unpin,
     mut done: tokio::sync::watch::Receiver<bool>,
+    tail: Option<usize>,
 ) -> Result<()> {
     let file = Arc::new(open(path, false)?);
     // Read immediately. A short command often exits during the first read.
@@ -200,7 +239,13 @@ pub(super) async fn copy_until(
     // so only subscribe when the command is still running after that burst.
     let subscribe_at = tokio::time::Instant::now() + std::time::Duration::from_millis(3);
     let mut subscription = None;
-    let mut cursor = 0;
+    let mut cursor = match tail {
+        Some(lines) => {
+            let source = file.clone();
+            tokio::task::spawn_blocking(move || tail_start(&source, lines)).await??
+        }
+        None => 0,
+    };
     loop {
         // Read the completion flag first so an exit racing the read always
         // gets a final pass. The runtime flushes both rings before reporting exit.
@@ -245,7 +290,7 @@ async fn foreground_copy_streams_before_exit_and_drains_the_final_write() {
     let file = create(&path, 1024).unwrap();
     let (send, done) = tokio::sync::watch::channel(false);
     let (mut reader, writer) = tokio::io::duplex(64);
-    let copy = copy_until(&path, writer, done);
+    let copy = copy_until(&path, writer, done, None);
     let app = async {
         let mut data = [0; 5];
         append(&file, b"first").unwrap();
@@ -281,8 +326,31 @@ async fn finished_copy_reads_more_than_one_batch_and_preserves_ring_order() {
     append(&file, &vec![2; BATCH as usize]).unwrap();
     let mut output = Vec::new();
     let (_, done) = tokio::sync::watch::channel(true);
-    copy_until(&path, &mut output, done).await.unwrap();
+    copy_until(&path, &mut output, done, None).await.unwrap();
     assert_eq!(output.len(), BATCH as usize + 10);
     assert_eq!(output[..10], [1; 10]);
     assert!(output[10..].iter().all(|byte| *byte == 2));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn tail_counts_lines_across_wraps_batches_and_missing_final_newlines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let file = create(&path, BATCH + 16).unwrap();
+    append(&file, &vec![b'x'; BATCH as usize + 8]).unwrap();
+    append(&file, b"\nfirst\nsecond\n\n").unwrap();
+    let tail = async |n| {
+        let mut data = vec![];
+        let (_, done) = tokio::sync::watch::channel(true);
+        copy_until(&path, &mut data, done, Some(n)).await.unwrap();
+        data
+    };
+    assert!(tail(0).await.is_empty());
+    assert_eq!(tail(1).await, b"\n");
+    assert_eq!(tail(2).await, b"second\n\n");
+    assert_eq!(tail(3).await, b"first\nsecond\n\n");
+    append(&file, &vec![0xff; BATCH as usize + 1]).unwrap();
+    assert_eq!(tail(1).await, vec![0xff; BATCH as usize + 1]);
+    assert_eq!(tail(usize::MAX).await.len(), BATCH as usize + 16);
 }

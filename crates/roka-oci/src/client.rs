@@ -429,7 +429,19 @@ pub async fn copy_log(
     output: impl tokio::io::AsyncWrite + Unpin,
     done: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    logs::copy_until(&log_path(id, stderr)?, output, done)
+    copy_log_tail(id, stderr, output, done, None).await
+}
+
+/// Copy the last N retained lines of one byte stream and follow until done.
+/// Pass zero for new writes only, or None for the entire retained ring.
+pub async fn copy_log_tail(
+    id: &str,
+    stderr: bool,
+    output: impl tokio::io::AsyncWrite + Unpin,
+    done: tokio::sync::watch::Receiver<bool>,
+    tail: Option<usize>,
+) -> Result<(), String> {
+    logs::copy_until(&log_path(id, stderr)?, output, done, tail)
         .await
         .map_err(error)
 }
