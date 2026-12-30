@@ -12,18 +12,18 @@ fn executable(path: &Path) -> bool {
 
 fn tools() -> Result<String, String> {
     let paths = env::var_os("PATH").unwrap_or_default();
-    let required = [
-        "newuidmap",
-        "newgidmap",
-        "unshare",
-        "slirp4netns",
-        "ip",
-        "nft",
-    ];
-    let mut missing: Vec<_> = required
+    let on_path = |name: &str| env::split_paths(&paths).any(|dir| executable(&dir.join(name)));
+    let mut missing: Vec<_> = ["newuidmap", "newgidmap", "unshare", "slirp4netns"]
         .into_iter()
-        .filter(|name| !env::split_paths(&paths).any(|dir| executable(&dir.join(name))))
+        .filter(|name| !on_path(name))
         .collect();
+    // Debian omits sbin from a regular login's PATH. The systemd network
+    // service uses these helpers and starts before the supervisor check.
+    for name in ["ip", "nft"] {
+        if !on_path(name) && !executable(&Path::new("/usr/sbin").join(name)) {
+            missing.push(name);
+        }
+    }
     if !["/usr/local/libexec/roka/userns/bwrap", "/usr/bin/bwrap"]
         .iter()
         .any(|path| executable(Path::new(path)))
