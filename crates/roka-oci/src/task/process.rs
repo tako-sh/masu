@@ -11,7 +11,7 @@ use rustix::{
 use std::{
     fs,
     io::{Error, Result},
-    os::fd::{AsFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, OwnedFd},
     path::Path,
 };
 use tokio::io::unix::AsyncFd;
@@ -19,6 +19,7 @@ use tokio::io::unix::AsyncFd;
 pub(super) struct Process {
     pub(super) pid: u32,
     fd: AsyncFd<OwnedFd>,
+    verified_scope: bool,
 }
 
 fn in_scope(groups: &str, id: &str) -> bool {
@@ -49,18 +50,25 @@ impl Process {
         let fd = pidfd_open(raw, PidfdFlags::empty())?;
         // SAFETY: AsyncFd exclusively owns this descriptor until deregistration.
         let fd = unsafe { AsyncFd::register(fd) }?;
-        Ok(Self { pid, fd })
+        Ok(Self {
+            pid,
+            fd,
+            verified_scope: false,
+        })
     }
 
     pub(super) fn open(pid: u32, id: &str) -> Result<Self> {
-        let process = Self::pin(pid)?;
+        let mut process = Self::pin(pid)?;
         let groups = fs::read_to_string(format!("/proc/{pid}/cgroup"));
         // A fast exit may already have dropped cgroup membership. An exited
         // pidfd can only be reaped and can never refer to a reused number.
-        if process.running()? && !in_scope(&groups?, id) {
-            return Err(Error::other(
-                "OCI process is outside the expected task scope",
-            ));
+        if process.running()? {
+            if !in_scope(&groups?, id) {
+                return Err(Error::other(
+                    "OCI process is outside the expected task scope",
+                ));
+            }
+            process.verified_scope = true;
         }
         Ok(process)
     }
@@ -89,7 +97,11 @@ impl Process {
             ready = self.fd.readable().await?;
         }
         let mut code = self.reap()?;
-        if launched {
+        if !launched && code == -1 && self.verified_scope {
+            // A new supervisor cannot waitid() someone else's child. Newer
+            // kernels retain the wait status on the pidfd after reaping.
+            code = self.pidfd_exit().unwrap_or(-1);
+        } else if launched {
             // A pidfd becoming readable can race with the task becoming
             // waitable. Give the kernel a brief bounded retry.
             for ms in [1, 2, 4, 8, 16, 32, 64] {
@@ -101,6 +113,28 @@ impl Process {
             }
         }
         Ok(code)
+    }
+
+    fn pidfd_exit(&self) -> Option<i32> {
+        // SAFETY: pidfd_info contains only integer fields. The matching
+        // read/write ioctl is given exclusive access to its full buffer.
+        let mut info: libc::pidfd_info = unsafe { std::mem::zeroed() };
+        let exit = u64::from(libc::PIDFD_INFO_EXIT);
+        info.mask = exit;
+        let fd = self.fd.get_ref().as_raw_fd();
+        // SAFETY: the pidfd and info both remain valid through the call.
+        if unsafe { libc::ioctl(fd, libc::PIDFD_GET_INFO, &mut info) } != 0 || info.mask & exit == 0
+        {
+            return None;
+        }
+        let status = info.exit_code;
+        if libc::WIFEXITED(status) {
+            Some(libc::WEXITSTATUS(status))
+        } else if libc::WIFSIGNALED(status) {
+            Some(128 + libc::WTERMSIG(status))
+        } else {
+            None
+        }
     }
 
     pub(super) fn reap(&self) -> Result<i32> {
@@ -189,5 +223,26 @@ mod tests {
         assert_eq!(proc.wait(true).await.unwrap(), 42);
         assert_eq!(proc.reap().unwrap(), -1);
         assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    }
+
+    #[tokio::test]
+    async fn adopted_exit_requires_a_verified_pidfd_and_kernel_status() {
+        let _fds = crate::TEST_FDS.read().await;
+        for (cmd, code) in [("exit 42", 42), ("kill -TERM $$", 143), ("exit 0", 0)] {
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", cmd])
+                .spawn()
+                .unwrap();
+            let mut process = Process::pin(child.id()).unwrap();
+            child.wait().unwrap();
+            assert_eq!(process.wait(false).await.unwrap(), -1);
+            process.verified_scope = true;
+            let expected = if process.pidfd_exit().is_some() {
+                code
+            } else {
+                -1
+            };
+            assert_eq!(process.wait(false).await.unwrap(), expected);
+        }
     }
 }

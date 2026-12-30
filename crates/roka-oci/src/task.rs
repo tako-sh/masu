@@ -208,8 +208,20 @@ impl Task {
     /// deletion if a pending handoff left the task scope occupied.
     pub(crate) async fn remove_stopped(&self) -> Response<()> {
         let _guard = self.inner.operations.lock().await;
-        if self.inspect().running {
+        let status = self.inspect();
+        if status.running {
             return Err("stop the container before removing it".into());
+        }
+        // A failed systemd-run acknowledgement can leave the independent
+        // unit running before it has published either a PID or a receipt.
+        // In particular, automatic launch rollback must not erase its claim.
+        if self.inner.job
+            && status.exit_code.is_none()
+            && jobs::claimed(&self.inner.bundle, &self.inner.id)
+                .map_err(message)?
+                .is_some()
+        {
+            return Err("stop the pending job before removing it".into());
         }
         self.inner.delete_stopped().await.map_err(message)
     }

@@ -1,4 +1,4 @@
-//! Migrations cannot be retried just because the supervisor lost parenthood.
+//! One-shot jobs cannot be retried just because the supervisor lost parenthood.
 //! A transient user service reaps the foreground launcher and publishes its outcome
 //! independently of the daemon. A durable claim precedes any dispatch.
 
@@ -16,7 +16,7 @@ use tokio::{io::unix::AsyncFd, process::Command, time::timeout};
 
 const CLAIM: &str = "job.claim";
 const RESULT: &str = "job.result";
-const UNKNOWN: &str = "release job outcome unknown; refusing to replay";
+const UNKNOWN: &str = "job outcome unknown; refusing to replay";
 
 fn publish(bundle: &Path, file: &str, bytes: &[u8]) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(bundle)?;
@@ -47,6 +47,9 @@ pub(super) fn claimed(bundle: &Path, id: &str) -> Result<Option<String>> {
 }
 
 fn exit_code(result: &str, kind: &str, status: &str) -> Option<i32> {
+    if !status.bytes().all(|c| c.is_ascii_digit()) || status.len() > 1 && status.starts_with('0') {
+        return None;
+    }
     match (result, kind, status.parse::<u8>().ok()?) {
         ("success", "exited", 0) => Some(0),
         ("exit-code", "exited", code) if code != 0 => Some(i32::from(code)),
@@ -189,7 +192,12 @@ pub(super) async fn live(attempt: &str) -> Result<bool> {
             .output(),
     )
     .await??;
-    Ok(state.status.success() && state.stdout == b"loaded\n")
+    // A failed user bus query does not establish that the unit is gone.
+    match state.stdout.as_slice() {
+        b"loaded\n" if state.status.success() => Ok(true),
+        b"not-found\n" => Ok(false),
+        _ => Err(Error::other("cannot verify transient job unit")),
+    }
 }
 
 pub(super) async fn wait(bundle: &Path, attempt: &str) -> Result<i32> {
@@ -235,12 +243,51 @@ mod tests {
         assert!(publish(dir.path(), RESULT, b"0").is_err());
     }
 
+    #[tokio::test]
+    async fn launch_rollback_keeps_pending_jobs_and_recovery_never_replays_them() {
+        use super::super::{Inner, Task, logs};
+        let _fds = crate::TEST_FDS.read().await;
+        for (kind, code) in [("exited", 42), ("killed", -1)] {
+            let bundle = tempfile::tempdir().unwrap();
+            let dir = bundle.path();
+            let id = "b".repeat(64);
+            let attempt = format!("{id}-{}", "2".repeat(32));
+            let task = Task {
+                inner: std::sync::Arc::new(Inner {
+                    bundle: dir.to_owned(),
+                    id,
+                    job: true,
+                    operations: Default::default(),
+                    state: std::sync::Mutex::new(super::super::State {
+                        status: Default::default(),
+                        live: None,
+                    }),
+                    output: logs::Output::open(&dir.join("logs"), dir, None).unwrap(),
+                }),
+                stop_signal: rustix::process::Signal::TERM,
+                logs: true,
+            };
+            publish(dir, CLAIM, attempt.as_bytes()).unwrap();
+            assert!(task.remove_stopped().await.is_err());
+            let receipt = json!({"attempt":attempt,"result":"exit-code","kind":kind,"status":"42"});
+            publish(dir, RESULT, &serde_json::to_vec(&receipt).unwrap()).unwrap();
+            assert_eq!(task.adopt().await.unwrap().exit_code, Some(code));
+            assert_eq!(task.start().await.unwrap().exit_code, Some(code));
+            assert_eq!(task.wait().await.unwrap(), code);
+            assert!(!dir.join("states").exists());
+            task.remove_stopped().await.unwrap();
+        }
+    }
+
     #[test]
-    fn ambiguous_termination_never_authorizes_release() {
+    fn ambiguous_termination_never_reports_success() {
         assert_eq!(exit_code("success", "exited", "0"), Some(0));
         assert_eq!(exit_code("exit-code", "exited", "255"), Some(255));
         assert_eq!(exit_code("signal", "killed", "KILL"), None);
         assert_eq!(exit_code("timeout", "exited", "0"), None);
         assert_eq!(exit_code("exit-code", "exited", "256"), None);
+        for malformed in ["", "00", "+0", "-0", " 0", "0\n"] {
+            assert_eq!(exit_code("success", "exited", malformed), None);
+        }
     }
 }
