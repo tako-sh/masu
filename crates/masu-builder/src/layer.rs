@@ -381,8 +381,13 @@ pub fn append_fs_entry<W: Write>(
 }
 
 fn validate_dest_path(dest: &str) -> Result<()> {
+    // A scratch COPY can be exported without first creating the paths on
+    // disk. Enforce Linux path limits even when extraction is deferred.
+    if dest.len() >= 4096 || dest.as_bytes().contains(&0) {
+        return Err(BuildError::new(format!("invalid image path '{dest}'")));
+    }
     for part in dest.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
+        if part.is_empty() || part.len() > 255 || part == "." || part == ".." {
             return Err(BuildError::new(format!("invalid image path '{dest}'")));
         }
         if part.starts_with(".wh.") {

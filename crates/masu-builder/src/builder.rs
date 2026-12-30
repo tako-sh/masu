@@ -1778,10 +1778,10 @@ impl<'a> Engine<'a> {
         // A recent edit to the source root suggests a miss. Stage those
         // copies immediately. This hint can miss nested changes or restored
         // timestamps, so always hash the full normalized tar before reuse.
+        let single_local =
+            !is_add && flags.from.is_none() && heredoc_temp.is_none() && file_sources.len() == 1;
         let probe = !self.opts.no_cache
-            && !is_add
-            && flags.from.is_none()
-            && heredoc_temp.is_none()
+            && single_local
             && stage.tree.is_none()
             && matches!((file_sources.as_slice(), last_used),
                 ([(root, rel, ..)], Some(used)) if fs::symlink_metadata(root.join(rel))
@@ -1813,7 +1813,11 @@ impl<'a> Engine<'a> {
         let validated = validation
             .as_ref()
             .is_some_and(|key| self.store.read_step(key) == Some(None));
-        if !validated {
+        // A single local tree has unique paths and cannot collide with a
+        // parent in an empty image. Keep the verified layer compressed.
+        // RUN, a later merge or COPY --from can materialize the chain on demand.
+        let empty_copy = single_local && stage.layers.is_empty();
+        if !validated && !empty_copy {
             self.materialize_stage(stage)?;
         }
         let data = scratch.materialize(&diff_id, || emit(false))?;
@@ -1851,6 +1855,14 @@ impl<'a> Engine<'a> {
             && let Some((None, used)) = self.store.read_step_with_usage(key)
         {
             return Ok((rel.to_owned(), Some(used)));
+        }
+        // join_image_path has already normalized the destination. In an
+        // empty image only / is a directory and there are no links to follow.
+        if stage.layers.is_empty() && stage.tree.is_none() {
+            if let Some(key) = &key {
+                self.store.write_step(key, None, CacheKind::Application)?;
+            }
+            return Ok((rel.to_owned(), None));
         }
         self.materialize_stage(stage)?;
         let root = &stage.tree.as_ref().expect("materialized").root;
@@ -3576,6 +3588,47 @@ fn mount_overlay(lower: &Path, upper: &Path, work: &Path, merged: &Path) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_copy_stays_compressed_until_an_instruction_needs_the_tree() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let context = dir.path().join("context");
+        fs::create_dir_all(context.join("src"))?;
+        let input = context.join("src/file");
+        let opts = BuildOptions::new(&context);
+        let plan = Plan::parse(
+            dockerfile::parse("FROM scratch\nCOPY src /app\nCMD [\"/app/file\"]\n")?,
+            &opts,
+        )?;
+        let store = Store::new(dir.path().join("store"))?.begin_build()?;
+        for byte in [1, 1, 2] {
+            // A first build, a hit and a same-size nested edit.
+            fs::write(&input, vec![byte; 256 * 1024])?;
+            let workspace = store.workdir()?;
+            let engine = Engine {
+                opts: &opts,
+                store: store.clone(),
+                workspace_path: workspace.path().to_path_buf(),
+                context: context.clone(),
+                ignore: IgnoreRules::default(),
+                ids: IdMap2::detect(),
+                overlay: false,
+                bases: HashMap::new(),
+                named_contexts: HashMap::new(),
+            };
+            let mut stage = engine.initial_stage(&plan.stages[0], &[])?;
+            for instruction in &plan.stages[0].instructions {
+                engine.execute_instruction(&mut stage, instruction, &mut [], &plan)?;
+            }
+            assert_eq!(stage.layers.len(), 1);
+            assert!(stage.tree.is_none());
+            assert_eq!(fs::read_dir(workspace.path())?.count(), 0);
+            engine.materialize_stage(&mut stage)?;
+            let tree = stage.tree.as_ref().unwrap();
+            assert_eq!(fs::read(tree.root.join("app/file"))?, fs::read(&input)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn failed_run_keeps_a_bounded_utf8_tail() {

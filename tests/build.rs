@@ -267,6 +267,31 @@ async fn copy_rejects_non_utf8_names_in_every_directory_walk() {
 }
 
 #[tokio::test]
+async fn scratch_copy_checks_paths_and_subsequent_merge_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("context");
+    fs::create_dir_all(context.join("src")).unwrap();
+    fs::write(context.join("src/file"), b"data").unwrap();
+    let recipe = context.join("Dockerfile");
+    let opts = options(&context, &dir.path().join("store"));
+    for dest in ["/.wh.foo".to_string(), format!("/{}", "a".repeat(256))] {
+        fs::write(&recipe, format!("FROM scratch\nCOPY src/ {dest}\n")).unwrap();
+        assert!(build(opts.clone()).await.is_err());
+    }
+    fs::write(
+        &recipe,
+        "FROM scratch\nCOPY src/ /tree/\nCOPY src/file /tree/file/child\n",
+    )
+    .unwrap();
+    for no_cache in [false, true] {
+        let mut opts = opts.clone();
+        opts.no_cache = no_cache;
+        let err = build(opts).await.unwrap_err().to_string();
+        assert!(err.contains("line 3"), "{err}");
+    }
+}
+
+#[tokio::test]
 async fn copy_tracks_hardlinks_and_overlapping_inputs() {
     use std::os::unix::fs::MetadataExt;
     let dir = tempfile::tempdir().unwrap();
