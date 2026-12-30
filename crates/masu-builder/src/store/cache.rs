@@ -17,6 +17,7 @@ use crate::Result;
 
 const RETIRED: &str = "retired-";
 const DEFAULT_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+const RESCAN_INTERVAL: Duration = Duration::from_secs(60);
 
 fn budget() -> u64 {
     std::env::var("MASU_BUILDER_CACHE_MAX_BYTES")
@@ -97,7 +98,9 @@ impl Drop for BuildLease {
         // Sweep only when the last holder finishes, including on errors.
         if !matches!(self.pins.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
             let _ = self.pins.unlock();
-            self.store.maybe_maintenance();
+            if let Err(error) = self.store.collect(budget(), true) {
+                tracing::warn!("Builder cache collection failed: {error}");
+            }
         }
     }
 }
@@ -130,7 +133,7 @@ impl Store {
 
     pub(crate) fn begin_build(self) -> Result<Self> {
         // Sweep before the first build following an idle period or low-space
-        // failure. The completion sweep runs even for rapid consecutive builds.
+        // failure. Every completion still collects leases and scratch space.
         if !self
             .root
             .join(".maintenance")
@@ -370,12 +373,41 @@ impl Store {
     }
 
     pub fn maintenance(&self, max_bytes: u64) -> Result<()> {
+        self.collect(max_bytes, false)
+    }
+
+    // Only defer work. Never use timestamps to authorize deletion or reuse.
+    // Publications replace a directory entry, including usage markers for
+    // writable mounts. Equal timestamps are ambiguous on coarse filesystems.
+    fn recently_collected(&self, max_bytes: u64) -> bool {
+        let marker = self.root.join(".maintenance");
+        let Ok(swept) = marker.metadata().and_then(|m| m.modified()) else {
+            return false;
+        };
+        swept.elapsed().is_ok_and(|age| age < RESCAN_INTERVAL)
+            && fs::read_to_string(marker).is_ok_and(|value| value == max_bytes.to_string())
+            && ["steps", "refs", "lower", "cache-mounts", "blobs/sha256"]
+                .iter()
+                .all(|dir| {
+                    self.root
+                        .join(dir)
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|changed| changed < swept)
+                })
+            && free_disk_bytes(&self.root).is_some_and(|n| n >= 2 * min_free_bytes())
+    }
+
+    fn collect(&self, max_bytes: u64, allow_defer: bool) -> Result<()> {
         let lock = Self::lock_file(&self.root.join(".lock"))?;
         lock.lock()?;
         let active = self.active_pins()?;
         let idle = active.is_none();
         let pins = active.unwrap_or_default();
         self.clean_scratch(idle, &pins)?;
+        if allow_defer && idle && self.recently_collected(max_bytes) {
+            return Ok(());
+        }
         let mut entries = self.entries(&pins)?;
         let mut owners = HashMap::<String, usize>::new();
         let mut total = 0u64;
@@ -407,8 +439,16 @@ impl Store {
                 total = total.saturating_add(size);
             }
         }
-        self.evict(&mut entries, owners, total, max_bytes);
-        fs::write(self.root.join(".maintenance"), b"")?;
+        let pressure = self.evict(&mut entries, owners, total, max_bytes);
+        // Never defer the next sweep if the current one retained pinned
+        // blobs or was under pressure. Empty markers from old versions
+        // also force a full sweep.
+        let marker = if idle && !pressure {
+            max_bytes.to_string()
+        } else {
+            String::new()
+        };
+        fs::write(self.root.join(".maintenance"), marker)?;
         Ok(())
     }
 
@@ -448,7 +488,7 @@ impl Store {
         mut owners: HashMap<String, usize>,
         mut total: u64,
         max_bytes: u64,
-    ) {
+    ) -> bool {
         let now = SystemTime::now();
         let expired = |entry: &Entry| {
             now.duration_since(entry.used).unwrap_or_default() >= entry.kind.lifetime()
@@ -456,7 +496,8 @@ impl Store {
         entries.sort_by_key(|entry| (!expired(entry), entry.kind, entry.used));
         let low_space =
             (2 * min_free_bytes()).saturating_sub(free_disk_bytes(&self.root).unwrap_or(u64::MAX));
-        let target = if total >= max_bytes.saturating_mul(4) / 5 || low_space > 0 {
+        let pressure = total >= max_bytes.saturating_mul(4) / 5 || low_space > 0;
+        let target = if pressure {
             (max_bytes.saturating_mul(3) / 5).min(total.saturating_sub(low_space))
         } else {
             total
@@ -482,6 +523,7 @@ impl Store {
                 }
             }
         }
+        pressure
     }
 
     fn entries(&self, pins: &HashSet<PathBuf>) -> Result<Vec<Entry>> {
@@ -631,6 +673,55 @@ mod tests {
             .map(|d| allocated(&store.blobs_dir().join(d).metadata().unwrap()))
             .sum();
         store.maintenance((records + blobs) * 5 / 4).unwrap();
+    }
+
+    #[test]
+    fn idle_collection_defers_only_unchanged_stores_and_always_cleans_scratch() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().into()).unwrap();
+        let marker = root.path().join(".maintenance");
+        store
+            .write_step("old", None, CacheKind::Application)
+            .unwrap();
+        store.maintenance(DEFAULT_LIMIT).unwrap();
+        // Make ordering deterministic even on a coarse filesystem.
+        for dir in ["steps", "refs", "lower", "cache-mounts", "blobs/sha256"] {
+            age(&root.path().join(dir), 1);
+        }
+        age(&store.step_path("old"), 2);
+        let tmp = root.path().join("tmp/abandoned");
+        fs::write(&tmp, "").unwrap();
+        assert!(!store.recently_collected(DEFAULT_LIMIT / 2));
+        assert!(store.recently_collected(DEFAULT_LIMIT));
+        store.collect(DEFAULT_LIMIT, true).unwrap();
+        assert!(!tmp.exists());
+        assert!(store.step_path("old").exists());
+        assert!(store.read_step("old").is_none());
+
+        // A publication must force collection even within the interval.
+        let orphan = layer(&store, 3);
+        assert!(!store.recently_collected(DEFAULT_LIMIT));
+        store.collect(DEFAULT_LIMIT, true).unwrap();
+        assert!(!store.blob_exists(&orphan));
+        assert!(!store.step_path("old").exists());
+        age(&marker, 1);
+        assert!(!store.recently_collected(DEFAULT_LIMIT));
+    }
+
+    #[test]
+    fn pressure_or_live_pins_force_another_full_sweep() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().into()).unwrap();
+        let marker = root.path().join(".maintenance");
+        store.maintenance(0).unwrap();
+        assert!(fs::read(&marker).unwrap().is_empty());
+        let other = store.clone().begin_build().unwrap();
+        let pinned = layer(&other, 1);
+        store.maintenance(DEFAULT_LIMIT).unwrap();
+        assert!(fs::read(&marker).unwrap().is_empty());
+        assert!(store.blob_exists(&pinned));
+        drop(other);
+        assert!(!store.blob_exists(&pinned));
     }
 
     #[test]
