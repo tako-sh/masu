@@ -268,8 +268,11 @@ pub(super) fn mounts(
         mounts.push(bind(&path, &format!("/etc/{name}"), true, true))
     }
     if let Some(scope) = spec.option("roka-install-cache") {
+        let target = spec
+            .option("roka-install-target")
+            .ok_or("Missing installation cache target")?;
         let path = super::install::cache(&crate::data_dir(), scope, user)?;
-        mounts.push(bind(&path, "/roka/cache", false, false));
+        mounts.push(bind(&path, target, false, false));
     }
     let root = std::env::var_os("ROKA_DATA_DIR")
         .map(PathBuf::from)

@@ -1,18 +1,18 @@
-//! Ordinary ports are confined to IPv4 loopback. Only the two private broker
-//! ports may bind a WireGuard ULA. The host helper never connects outbound.
+//! Ordinary ports are confined to IPv4 loopback. Both services must explicitly
+//! allow a port before binding a private IPv6 address.
 use rustix::io::retry_on_intr;
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, IoSlice, IoSliceMut, Read, Write},
     mem::MaybeUninit,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, TcpListener},
     os::{fd::AsFd, unix::net::UnixStream},
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::{
@@ -27,11 +27,60 @@ const MAX_FORWARDS: usize = 1024;
 
 type Reservations = HashMap<[u8; 32], HashMap<u16, TcpListener>>;
 
+pub(crate) struct PeerPorts(HashSet<u16>);
+
+impl PeerPorts {
+    // Capture the service environment at startup. Client requests and image
+    // metadata cannot grant additional ports on either side of the broker.
+    pub(crate) fn configured() -> Result<&'static Self, String> {
+        static PORTS: OnceLock<Result<PeerPorts, String>> = OnceLock::new();
+        PORTS
+            .get_or_init(|| match std::env::var("ROKA_PEER_PORTS") {
+                Ok(raw) => Self::parse(&raw),
+                Err(std::env::VarError::NotPresent) => Self::parse(""),
+                Err(_) => Err("Invalid ROKA_PEER_PORTS".into()),
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        let mut ports = HashSet::new();
+        if !raw.is_empty() {
+            for item in raw.split(',') {
+                let port = item
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&port| port >= 1024 && item.bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or(
+                        "ROKA_PEER_PORTS must list comma-separated TCP ports from 1024 to 65535",
+                    )?;
+                if !ports.insert(port) {
+                    return Err("Duplicate port in ROKA_PEER_PORTS".into());
+                }
+            }
+        }
+        Ok(Self(ports))
+    }
+
+    pub(crate) fn allows(&self, ip: Ipv6Addr, host: u16, target: u16) -> bool {
+        ip.is_unique_local() && host == target && self.0.contains(&host)
+    }
+}
+
 fn listener_ip(peer: Option<Ipv6Addr>, port: u16) -> io::Result<IpAddr> {
     match peer {
         None => Ok(Ipv4Addr::LOCALHOST.into()),
-        Some(ip) if ip.is_unique_local() && matches!(port, 9852 | 9853) => Ok(ip.into()),
-        _ => Err(io::Error::other("Invalid private system listener")),
+        Some(ip)
+            if PeerPorts::configured()
+                .map_err(io::Error::other)?
+                .allows(ip, port, port) =>
+        {
+            Ok(ip.into())
+        }
+        _ => Err(io::Error::other(
+            "Private listener address or port not allowed",
+        )),
     }
 }
 
@@ -343,13 +392,33 @@ mod tests {
 }
 
 #[test]
-fn private_listeners_are_never_wildcard_or_public() {
-    for ip in ["::", "::1", "::ffff:127.0.0.1", "2001:db8::1", "fe80::1"] {
-        assert!(listener_ip(Some(ip.parse().unwrap()), 9852).is_err());
+fn private_listeners_require_explicit_matching_ports_and_private_addresses() {
+    let private = "fd00::1".parse().unwrap();
+    assert!(!PeerPorts::parse("").unwrap().allows(private, 1024, 1024));
+    for bad in [
+        "0",
+        "1023",
+        "65536",
+        "1024,",
+        "1024,1024",
+        "+1024",
+        " 1024",
+        "*",
+    ] {
+        assert!(PeerPorts::parse(bad).is_err(), "{bad}");
     }
-    let private = Some("fd00::1".parse().unwrap());
-    assert!(listener_ip(private, 9852).is_ok());
-    assert!(listener_ip(private, 9853).is_ok());
-    assert!(listener_ip(private, 0).is_err());
-    assert!(listener_ip(private, 5432).is_err());
+    let policy = PeerPorts::parse("1024,23456,65535").unwrap();
+    for port in [1024, 23456, 65535] {
+        assert!(policy.allows(private, port, port));
+    }
+    assert!(!policy.allows(private, 1024, 23456));
+    assert!(!policy.allows(private, 0, 0));
+    assert!(!policy.allows(private, 8888, 8888));
+    for ip in ["::", "::1", "::ffff:127.0.0.1", "2001:db8::1", "fe80::1"] {
+        assert!(!policy.allows(ip.parse().unwrap(), 1024, 1024));
+    }
+    assert_eq!(
+        listener_ip(None, 1024).unwrap(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    );
 }

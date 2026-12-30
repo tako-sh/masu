@@ -50,6 +50,7 @@ pub(super) fn owner_netns(dir: &Path) -> io::Result<PathBuf> {
 }
 
 pub async fn serve_owner(path: &Path) -> Result<(), String> {
+    ports::PeerPorts::configured()?;
     run(path)
         .await
         .map_err(|e| format!("Starting rootless network owner: {e}"))

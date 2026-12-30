@@ -118,27 +118,42 @@ fn ula(ip: Ipv4Addr) -> Ipv6Addr {
     )
 }
 
+pub(crate) fn validate_networks(networks: &[Network]) -> Result<(), String> {
+    let mut names = HashSet::new();
+    let mut native = false;
+    for net in networks {
+        if !token(&net.name) || net.aliases.iter().any(|s| !token(s)) {
+            return Err("Invalid network name or alias".into());
+        }
+        if !names.insert(&net.name) {
+            return Err("Duplicate network attachment".into());
+        }
+        if !net.dns && !net.aliases.is_empty() {
+            return Err("Network aliases require service DNS".into());
+        }
+        if let Some(id) = &net.native_id {
+            native_gateway(id)?;
+            if native {
+                return Err("Multiple native gateways".into());
+            }
+            if !net.internal || net.dns || net.ipv6 {
+                return Err("Invalid native service network".into());
+            }
+            native = true;
+        }
+    }
+    if native && networks.len() == 1 {
+        return Err("A task must have a private app network".into());
+    }
+    Ok(())
+}
+
 fn allocate(net: &Network, occupied: &[&Attachment]) -> Result<Attachment, String> {
     let digest = Sha256::digest(net.name.as_bytes());
     let existing = occupied.iter().find(|a| a.bridge.name == net.name);
     let (interface, gateway) = if let Some(id) = &net.native_id {
-        let gateway = native_gateway(id)?;
-        if net.name != format!("roka-svc-{}", &id[..12])
-            || !net.internal
-            || net.dns
-            || net.ipv6
-            || !net.aliases.is_empty()
-        {
-            return Err("Invalid native service network".into());
-        }
-        (format!("tks{}", &id[..12]), gateway)
+        (super::native_bridge_name(id)?, native_gateway(id)?)
     } else {
-        if !token(&net.name)
-            || net.name.starts_with("roka-svc-")
-            || net.aliases.iter().any(|s| !token(s))
-        {
-            return Err("Invalid project network or alias".into());
-        }
         let interface = format!("tkb{}", hex::encode(&digest[..6]));
         let gateway = if let Some(link) = existing {
             link.bridge.gateway
@@ -240,11 +255,8 @@ pub(super) fn build(
         });
     }
     let specs = &spec.networks;
-    let mut seen = HashSet::new();
+    validate_networks(specs)?;
     for (idx, net) in specs.iter().enumerate() {
-        if !seen.insert(&net.name) {
-            return Err("Duplicate network attachment".into());
-        }
         let occupied: Vec<_> = leases
             .values()
             .flat_map(|l| &l.links)
@@ -253,9 +265,16 @@ pub(super) fn build(
         let link = allocate(net, &occupied)?;
         let b = &link.bridge;
         if let Some(ident) = &net.native_id {
-            if native.replace(ident.clone()).is_some() {
-                return Err("Multiple native gateways".into());
+            // Interfaces use only the first 12 hex digits. Even two IDs
+            // deriving the same gateway and name must never share a relay.
+            if leases
+                .values()
+                .filter_map(|l| l.native.as_ref())
+                .any(|other| other != ident && other.starts_with(&ident[..12]))
+            {
+                return Err("Conflicting native network identity".into());
             }
+            native = Some(ident.clone());
             native_ip = Some(b.gateway);
         } else if b.dns {
             nameservers.push(b.gateway.to_string());
@@ -285,7 +304,8 @@ pub(super) fn build(
         .or_else(|| {
             links
                 .iter()
-                .find(|link| link.bridge.interface.starts_with("tkb"))
+                .zip(specs)
+                .find_map(|(link, net)| net.native_id.is_none().then_some(link))
         })
         .ok_or("A task must have a private app network")?;
     let upstreams = if let Some(ip) = native_ip {
@@ -443,9 +463,9 @@ mod tests {
     }
 
     #[test]
-    fn managed_gateway_forwards_compose_dns_but_never_registers_shared_aliases() {
+    fn managed_gateway_forwards_project_dns_but_never_registers_shared_aliases() {
         let native = Network {
-            name: "roka-svc-001122334455".into(),
+            name: "services".into(),
             native_id: Some("00112233445566778899aabbccddeeff".into()),
             internal: true,
             ..Default::default()
@@ -468,6 +488,56 @@ mod tests {
         assert_eq!(worker.state.resolv_conf, "nameserver 10.70.119.1\n");
         spec.networks[0].aliases.push("spoof".into());
         assert!(plan(3, &spec, &HashMap::new()).is_err());
+    }
+
+    #[test]
+    fn native_leases_bind_the_full_identity_to_one_bridge() {
+        let id = "00112233445566778899aabbccddeeff";
+        let gateway = Network {
+            name: "services".into(),
+            native_id: Some(id.into()),
+            internal: true,
+            ..Default::default()
+        };
+        let mut spec = NetworkSpec {
+            networks: vec![project("backend"), gateway],
+            ..Default::default()
+        };
+        let first = plan(1, &spec, &HashMap::new()).unwrap();
+        let leases = HashMap::from([("first".into(), first.clone())]);
+        let replica = plan(2, &spec, &leases).unwrap();
+        assert_eq!(replica.links[1].bridge, first.links[1].bridge);
+        assert_ne!(replica.links[1].ip, first.links[1].ip);
+        assert_eq!(replica.native.as_deref(), Some(id));
+        assert_eq!(
+            replica.links[1].bridge.interface,
+            crate::network::native_bridge_name(id).unwrap()
+        );
+        assert_eq!(
+            replica.links[1].bridge.gateway,
+            crate::network::native_gateway(id).unwrap()
+        );
+        assert_eq!(
+            crate::network::native_relay_name(id).unwrap(),
+            format!("roka-private-{id}")
+        );
+        assert_eq!(
+            replica.request["network_info"]["services"]["options"]["isolate"],
+            "true"
+        );
+        assert_eq!(
+            replica.request["network_info"]["services"]["dns_enabled"],
+            false
+        );
+        assert_eq!(replica.state.ip, replica.links[0].ip);
+        // Same interface and gateway, distinct full relay identity.
+        spec.networks[1].native_id = Some("00112233445566778899aabbccddee00".into());
+        assert!(plan(2, &spec, &leases).is_err());
+        spec.networks[1].native_id = Some(id.into());
+        spec.networks[1].name = "other".into();
+        assert!(plan(2, &spec, &leases).is_err());
+        spec.networks[1] = project("services");
+        assert!(plan(2, &spec, &leases).is_err());
     }
 
     #[test]

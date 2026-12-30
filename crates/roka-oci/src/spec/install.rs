@@ -5,7 +5,7 @@ use super::{
     Spec,
     files::{directory, private_dir, unmount},
 };
-use crate::{install_scope, valid_id};
+use crate::valid_id;
 use rustix::fs::{self as sys, Mode, OFlags, RenameFlags};
 use serde_json::Value;
 use std::{
@@ -63,12 +63,11 @@ pub(super) fn lower(root: &Path, spec: &Spec, image: &str) -> Result<Option<Path
     let Some(key) = spec.option("roka-prepared") else {
         return Ok(None);
     };
-    let data = spec
-        .labels
-        .get("sh.roka.data")
-        .ok_or("Missing application identity")?;
-    if !present(root, key, image, &install_scope(data))? {
-        return Err("Missing installation for this application and image".into());
+    let scope = spec
+        .option("roka-install-scope")
+        .ok_or("Missing installation scope")?;
+    if !present(root, key, image, scope)? {
+        return Err("Missing installation for this scope and image".into());
     }
     Ok(Some(root.join("prepared").join(key).join("upper")))
 }
@@ -223,6 +222,7 @@ impl Pins {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::install_scope;
     use serde_json::json;
 
     fn storage() -> tempfile::TempDir {
@@ -233,11 +233,13 @@ mod tests {
         dir
     }
 
-    fn consumer(id: &str, data: &str) -> Spec {
-        let mut spec = Spec::default();
-        spec.options.insert("roka-prepared".into(), id.into());
-        spec.labels.insert("sh.roka.data".into(), data.into());
-        spec
+    fn consumer(id: &str, identity: &str) -> Spec {
+        let mut service = crate::service::Service::new("img", Some("task"));
+        service.installation = Some(crate::service::Installation::Prepared {
+            key: id.into(),
+            scope: install_scope(identity),
+        });
+        Spec::try_from(service).unwrap()
     }
 
     #[test]
@@ -262,6 +264,9 @@ mod tests {
         assert!(!task.exists());
         assert!(lower(root, &spec, "wrong").is_err());
         assert!(lower(root, &consumer(&id, "/other/data"), "img").is_err());
+        let mut missing = consumer(&id, "/app/data");
+        missing.options.remove("roka-install-scope");
+        assert!(lower(root, &missing, "img").is_err());
         assert!(present(root, "../app", "img", &scope).is_err());
         stage();
         assert!(publish(root, &task, &id, "img", &scope).is_err());

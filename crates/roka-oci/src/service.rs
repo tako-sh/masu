@@ -17,6 +17,10 @@ pub struct Network {
     pub aliases: Vec<String>,
     pub internal: bool,
     pub ipv6: bool,
+    /// Register aliases and resolve services on this bridge.
+    pub dns: bool,
+    /// A 32-character lowercase hex identity for a private service gateway.
+    pub native_id: Option<String>,
 }
 
 impl Network {
@@ -26,6 +30,19 @@ impl Network {
             aliases: vec![],
             internal: false,
             ipv6: false,
+            dns: true,
+            native_id: None,
+        }
+    }
+
+    /// Attach an internal IPv4 gateway alongside a private project network.
+    /// The gateway receives DNS queries directly or via the project's resolver.
+    pub fn native(name: String, id: String) -> Self {
+        Self {
+            internal: true,
+            dns: false,
+            native_id: Some(id),
+            ..Self::named(name)
         }
     }
 }
@@ -117,8 +134,11 @@ pub struct Secret {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub enum Installation {
-    Install { cache: String },
-    Prepared { key: String },
+    /// Mount a private download cache at the absolute container target.
+    /// The cache ID is the scope returned by [`crate::install_scope`].
+    Install { cache: String, target: String },
+    /// Use a completed job's layer only within its original install scope.
+    Prepared { key: String, scope: String },
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -135,8 +155,13 @@ pub struct Service {
     pub extra_hosts: Vec<String>,
     pub hostname: Option<String>,
     pub ports: Vec<PublishedPort>,
-    /// Only system replicas may request a listener on the WireGuard network.
+    /// Bind a private IPv6 address on ports authorized by both runtime services.
+    /// Host and target ports must match. Omit for ordinary loopback forwarding.
     pub peer_address: Option<std::net::Ipv6Addr>,
+    /// Required for named volumes. The first underscore in `<project>_<volume>`
+    /// separates the project ID from the volume name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_project: Option<String>,
     pub mounts: Vec<Mount>,
     pub user: Option<String>,
     pub limits: Limits,

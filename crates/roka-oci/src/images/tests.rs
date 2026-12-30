@@ -296,9 +296,7 @@ async fn roka_run_lifecycle() {
     use crate::service::{Limits, Mount, Secret, Service};
     let mut service = Service::new("fixture", Some("fixture"));
     service.hostname = Some("managed".into());
-    service
-        .labels
-        .push(("sh.roka.compose.project".into(), "app".into()));
+    service.volume_project = Some("app".into());
     service.mounts = vec![
         Mount::Volume {
             source: "app_cache".into(),

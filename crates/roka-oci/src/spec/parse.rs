@@ -31,6 +31,7 @@ fn check_targets(spec: &Spec) -> Result<(), String> {
         .iter()
         .map(|m| (m.target.as_str(), m.kind == "tmpfs"))
         .chain(spec.secrets.iter().map(|s| (s.target.as_str(), false)))
+        .chain(spec.option("roka-install-target").map(|path| (path, false)))
     {
         let path = Path::new(target);
         if target.contains('\0')
@@ -255,16 +256,16 @@ impl TryFrom<service::Service> for Spec {
                 return Err("Invalid or duplicate runtime label".into());
             }
         }
-        if let Some(ip) = service.peer_address
-            && (!ip.is_unique_local()
-                || spec.labels.get("sh.roka.kind").map(String::as_str) != Some("system")
-                || spec.labels.get("sh.roka.service").map(String::as_str) != Some("broker")
-                || !service
-                    .ports
-                    .iter()
-                    .all(|p| matches!(p.target, 9852 | 9853) && p.host == Some(p.target)))
-        {
-            return Err("Invalid private system listener".into());
+        if let Some(ip) = service.peer_address {
+            let policy = crate::network::PeerPorts::configured()?;
+            if service.ports.is_empty()
+                || !service.ports.iter().all(|port| {
+                    port.host
+                        .is_some_and(|host| policy.allows(ip, host, port.target))
+                })
+            {
+                return Err("Invalid private listener mapping".into());
+            }
         }
         let mut host_ports = HashSet::new();
         for port in service.ports {
@@ -297,33 +298,16 @@ impl TryFrom<service::Service> for Spec {
         spec.network.dns_options = service.dns_options;
         spec.network.extra_hosts = service.extra_hosts;
         for n in service.networks {
-            if !identifier(&n.name) || !n.aliases.iter().all(|s| identifier(s)) {
-                return Err("Invalid network name or alias".into());
-            }
-            let mut network = Network {
-                dns: !n.name.starts_with("roka-app-"),
+            spec.network.networks.push(Network {
+                dns: n.dns,
                 name: n.name,
                 aliases: n.aliases,
                 internal: n.internal,
                 ipv6: n.ipv6,
-                native_id: None,
-            };
-            if let Some(suffix) = network.name.strip_prefix("roka-svc-") {
-                let id = spec
-                    .labels
-                    .get("sh.roka.network")
-                    .ok_or("Missing native network ID")?;
-                crate::network::native_gateway(id)?;
-                if suffix != &id[..12] {
-                    return Err("Native network ID mismatch".into());
-                }
-                network.native_id = Some(id.clone());
-                network.internal = true;
-                network.dns = false;
-            }
-
-            spec.network.networks.push(network);
+                native_id: n.native_id,
+            });
         }
+        crate::network::validate_networks(&spec.network.networks)?;
         for cap in service.cap_drop {
             if !identifier(&cap) {
                 return Err("Invalid capability".into());
@@ -333,7 +317,7 @@ impl TryFrom<service::Service> for Spec {
         let limits = service.limits;
         if let Some(installation) = service.installation {
             let (option, key) = match installation {
-                service::Installation::Install { cache } => {
+                service::Installation::Install { cache, target } => {
                     if !service.job
                         || !spec.mounts.is_empty()
                         || !spec.secrets.is_empty()
@@ -345,9 +329,16 @@ impl TryFrom<service::Service> for Spec {
                                 .into(),
                         );
                     }
+                    spec.options.insert("roka-install-target".into(), target);
                     ("roka-install-cache", cache)
                 }
-                service::Installation::Prepared { key } => ("roka-prepared", key),
+                service::Installation::Prepared { key, scope } => {
+                    if !crate::valid_id(&scope) {
+                        return Err("Invalid installation scope".into());
+                    }
+                    spec.options.insert("roka-install-scope".into(), scope);
+                    ("roka-prepared", key)
+                }
             };
             if !crate::valid_id(&key) {
                 return Err("Invalid installation key".into());
@@ -433,28 +424,18 @@ impl TryFrom<service::Service> for Spec {
                 spec.options.insert(key.into(), value);
             }
         }
-        let reserved =
-            |name: &str| name.starts_with("roka-pg-") || name.starts_with("roka-broker-");
+        // The on-disk directory is a single qualified name. Reserve the
+        // first underscore so two projects cannot claim the same directory.
+        let project = service.volume_project.as_deref();
+        if project.is_some_and(|id| !identifier(id) || id.contains('_')) {
+            return Err("Invalid volume project".into());
+        }
         for volume in spec.mounts.iter().filter(|m| m.kind == "volume") {
-            let project = if spec
-                .labels
-                .get("sh.roka.kind")
-                .is_some_and(|kind| kind == "system")
-            {
-                spec.labels
-                    .get("sh.roka.system.instance")
-                    .filter(|name| reserved(name))
-            } else {
-                spec.labels
-                    .get("sh.roka.compose.project")
-                    .filter(|name| !reserved(name))
-            }
-            .ok_or("Missing or reserved volume project")?;
-            if !identifier(project)
-                || !volume
-                    .source
-                    .strip_prefix(&format!("{project}_"))
-                    .is_some_and(identifier)
+            let project = project.ok_or("Missing volume project")?;
+            if !volume
+                .source
+                .split_once('_')
+                .is_some_and(|(id, name)| id == project && identifier(name))
             {
                 return Err("Named volume is outside the service project".into());
             }

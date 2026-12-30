@@ -66,8 +66,7 @@ fn approved(source: &Path, dest: &str, ro: bool, cache_owner: Option<(u32, u32)>
             return false;
         };
         let mut parts = suffix.iter().filter_map(|part| part.to_str());
-        return dest == "/roka/cache"
-            && !ro
+        return !ro
             && parts.next().is_some_and(crate::managed::valid_id)
             && parts
                 .next()

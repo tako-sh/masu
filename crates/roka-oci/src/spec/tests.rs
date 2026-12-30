@@ -13,14 +13,13 @@ fn request() -> Service {
 #[test]
 fn service_boundaries_and_limits() {
     let mut app = request();
-    app.labels.push((
-        "sh.roka.network".into(),
+    let mut private = service::Network::named("private".into());
+    private.dns = false;
+    app.networks.push(private);
+    app.networks.push(service::Network::native(
+        "gateway".into(),
         "00112233445566778899aabbccddeeff".into(),
     ));
-    app.networks
-        .push(service::Network::named("roka-app-abc123".into()));
-    app.networks
-        .push(service::Network::named("roka-svc-001122334455".into()));
     app.dns.push("10.64.1.1".into());
     app.ports.push(service::PublishedPort {
         host: None,
@@ -60,7 +59,9 @@ fn service_boundaries_and_limits() {
     assert_eq!(spec.env.len(), 1);
     assert_eq!(spec.network.ports[0].host, 0);
     assert_eq!(spec.network.ports[0].target, 80);
+    assert!(!spec.network.networks[0].dns);
     assert!(spec.network.networks[1].internal);
+    assert!(!spec.network.networks[1].dns);
     assert!(spec.network.networks[1].native_id.is_some());
     assert_eq!(
         limits::resources(&spec).unwrap(),
@@ -79,15 +80,14 @@ fn service_boundaries_and_limits() {
 }
 
 #[test]
-fn compose_uses_explicit_entrypoint_and_image_account() {
+fn service_uses_explicit_entrypoint_and_image_account() {
     let mut app = request();
-    app.labels
-        .push(("sh.roka.compose.project".into(), "roka-project".into()));
+    app.volume_project = Some("roka-project".into());
     app.networks.push(service::Network {
-        name: "roka-project_private".into(),
         aliases: vec!["database".into(), "db".into()],
         internal: true,
         ipv6: true,
+        ..service::Network::named("roka-project_private".into())
     });
     app.mounts.push(service::Mount::Volume {
         source: "roka-project_data".into(),
@@ -167,10 +167,7 @@ fn malformed_or_untrusted_options_are_rejected() {
     reject(|s| s.stop_signal = Some("SIGUNKNOWN".into()));
     reject(|s| s.limits.cpus = Some("NaN".into()));
     reject(|s| s.cap_drop.push("SETUUD".into()));
-    reject(|s| {
-        s.networks
-            .push(service::Network::named("roka-svc-001122334455".into()))
-    });
+    reject(|s| s.networks.push(service::Network::named("bad/name".into())));
     reject(|s| {
         s.ports.push(service::PublishedPort {
             host: Some(0),
@@ -210,17 +207,43 @@ fn malformed_or_untrusted_options_are_rejected() {
         });
         assert!(Spec::try_from(app).is_err(), "{target}");
     }
-    for source in ["../shared", "theirs_db", "mine_../outside"] {
+}
+
+#[test]
+fn named_volumes_require_an_unambiguous_project() {
+    let volume = |project: Option<&str>, source: &str| {
         let mut app = request();
-        app.labels
-            .push(("sh.roka.compose.project".into(), "mine".into()));
+        app.volume_project = project.map(str::to_owned);
         app.mounts.push(service::Mount::Volume {
             source: source.into(),
             target: "/data".into(),
             read_only: false,
             nocopy: false,
         });
-        assert!(Spec::try_from(app).is_err(), "{source}");
+        Spec::try_from(app)
+    };
+    let spec = volume(Some("team-blue"), "team-blue_cache_data").unwrap();
+    assert_eq!(spec.mounts[0].source, "team-blue_cache_data");
+    // An underscore in the project would give this same directory two owners.
+    assert!(volume(Some("team-blue_cache"), "team-blue_cache_data").is_err());
+    for project in [
+        None,
+        Some(""),
+        Some(".."),
+        Some("mine/other"),
+        Some("-mine"),
+    ] {
+        assert!(volume(project, "mine_db").is_err(), "{project:?}");
+    }
+    for source in [
+        "../shared",
+        "theirs_db",
+        "mine2_db",
+        "mine_../outside",
+        "mine_",
+        "mine_.hidden",
+    ] {
+        assert!(volume(Some("mine"), source).is_err(), "{source}");
     }
 }
 
@@ -339,31 +362,61 @@ fn secret_files_never_overwrite_an_existing_path() {
 fn installer_requires_a_private_cache_and_no_data_mounts() {
     use service::Installation::{Install, Prepared};
     let key = "a".repeat(64);
+    let scope = crate::install_scope("project-release");
+    let install = |target: &str| Install {
+        cache: scope.clone(),
+        target: target.into(),
+    };
     let mut installer = request();
-    installer.installation = Some(Install { cache: key.clone() });
+    installer.installation = Some(install("/work/cache"));
     assert!(Spec::try_from(installer.clone()).is_err());
     installer.job = true;
-    assert_eq!(
-        Spec::try_from(installer.clone())
-            .unwrap()
-            .option("roka-install-cache"),
-        Some(key.as_str())
-    );
+    let spec = Spec::try_from(installer.clone()).unwrap();
+    assert_eq!(spec.option("roka-install-cache"), Some(scope.as_str()));
+    assert_eq!(spec.option("roka-install-target"), Some("/work/cache"));
+    for target in [
+        "",
+        "/",
+        "relative",
+        "/cache/../etc",
+        "/work//cache",
+        "/proc",
+        "/dev/x",
+        "/sys",
+        "/etc",
+        "/etc/hosts",
+        "/etc/hostname",
+        "/etc/resolv.conf/sub",
+    ] {
+        let mut bad = installer.clone();
+        bad.installation = Some(install(target));
+        assert!(Spec::try_from(bad).is_err(), "{target}");
+    }
     let mut app = request();
-    app.installation = Some(Prepared { key: key.clone() });
-    assert_eq!(
-        Spec::try_from(app).unwrap().option("roka-prepared"),
-        Some(key.as_str())
-    );
+    app.installation = Some(Prepared {
+        key: key.clone(),
+        scope: scope.clone(),
+    });
+    let spec = Spec::try_from(app).unwrap();
+    assert_eq!(spec.option("roka-prepared"), Some(key.as_str()));
+    assert_eq!(spec.option("roka-install-scope"), Some(scope.as_str()));
+    assert!(spec.option("roka-install-cache").is_none());
     for invalid in [
         Install {
             cache: "../other".into(),
+            target: "/cache".into(),
         },
         Prepared {
             key: "deadbeef".into(),
+            scope: scope.clone(),
         },
         Prepared {
             key: key.to_uppercase(),
+            scope: scope.clone(),
+        },
+        Prepared {
+            key: key.clone(),
+            scope: "../other".into(),
         },
     ] {
         let mut bad = installer.clone();
@@ -496,19 +549,48 @@ fn mount_target_overlap_respects_component_boundaries() {
 }
 
 #[test]
-fn projects_cannot_request_peer_listeners() {
+fn peer_listeners_require_explicit_matching_host_and_target() {
     let mut service = request();
     service.peer_address = Some("fd00::ab".parse().unwrap());
+    assert!(Spec::try_from(service.clone()).is_err());
     service.ports.push(service::PublishedPort {
-        host: Some(9852),
-        target: 9852,
+        host: None,
+        target: 23456,
     });
     assert!(Spec::try_from(service.clone()).is_err());
-    service.labels.extend([
-        ("sh.roka.kind".into(), "system".into()),
-        ("sh.roka.service".into(), "broker".into()),
-    ]);
-    assert!(Spec::try_from(service.clone()).is_ok());
-    service.ports[0].target = 8080;
+    service.ports[0].host = Some(23457);
+    assert!(Spec::try_from(service.clone()).is_err());
+    service.ports[0].host = Some(23456);
+    service.peer_address = Some("::1".parse().unwrap());
+    assert!(Spec::try_from(service).is_err());
+}
+
+#[test]
+fn private_gateways_require_valid_identity_and_a_separate_project_network() {
+    let project = service::Network::named("app".into());
+    let gateway =
+        service::Network::native("gateway".into(), "00112233445566778899aabbccddeeff".into());
+    let mut service = request();
+    service.networks = vec![gateway.clone()];
+    assert!(Spec::try_from(service.clone()).is_err());
+    service.networks.push(project);
+    let spec = Spec::try_from(service.clone()).unwrap();
+    assert!(spec.network.networks[1].dns);
+    assert!(spec.network.networks[1].native_id.is_none());
+    let reject = |change: fn(&mut service::Network)| {
+        let mut candidate = service.clone();
+        change(&mut candidate.networks[0]);
+        assert!(Spec::try_from(candidate).is_err());
+    };
+    reject(|n| n.native_id = Some("bad".into()));
+    reject(|n| n.native_id = Some("F".repeat(32)));
+    reject(|n| n.internal = false);
+    reject(|n| n.dns = true);
+    reject(|n| n.ipv6 = true);
+    reject(|n| n.aliases.push("alias".into()));
+    reject(|n| n.name = "app".into());
+    let mut second = gateway;
+    second.name = "another".into();
+    service.networks.push(second);
     assert!(Spec::try_from(service).is_err());
 }

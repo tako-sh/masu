@@ -94,7 +94,7 @@ fn no_dns_entry(dir: PathBuf, id: &str) -> Result<bool, String> {
 
 fn relay(lease: &Lease) -> Result<(), String> {
     if let Some(id) = &lease.native {
-        let addr = SocketAddr::from_abstract_name(format!("roka-private-{id}")).map_err(err)?;
+        let addr = SocketAddr::from_abstract_name(super::native_relay_name(id)?).map_err(err)?;
         UnixDatagram::unbound()
             .and_then(|s| s.connect_addr(&addr))
             .map_err(|e| format!("Private service relay unavailable: {e}"))?;
@@ -163,6 +163,7 @@ fn netavark(root: &Path, action: &str, lease: &Lease) -> Result<(), String> {
 
 impl NetworkManager {
     pub fn new(root: PathBuf) -> Result<Self, String> {
+        ports::PeerPorts::configured()?;
         owner::private_dir(&root).map_err(err)?;
         if owner::owner_netns(&root).map_err(err)?
             != fs::read_link("/proc/self/ns/net").map_err(err)?
@@ -276,6 +277,11 @@ fn reserve(root: &Path, id: &str, state: &mut NetworkState) -> Result<Vec<ports:
     for (slot, port) in state.ports.iter_mut().enumerate() {
         if port.target == 0 {
             return Err("Invalid task HTTP port".into());
+        }
+        if let Some(ip) = port.peer_address
+            && !ports::PeerPorts::configured()?.allows(ip, port.host, port.target)
+        {
+            return Err("Invalid private listener mapping".into());
         }
         let socket = ports::reserve_at(
             root,

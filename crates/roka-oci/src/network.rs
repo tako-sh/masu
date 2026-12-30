@@ -32,15 +32,32 @@ pub struct PublishedPort {
     pub target: u16,
 }
 
-/// Host and runtime must agree on this address even before any task exists.
-pub fn native_gateway(id: &str) -> Result<Ipv4Addr, String> {
+fn validate_native_id(id: &str) -> Result<(), String> {
     if id.len() != 32 || !id.bytes().all(|b| matches!(b,b'0'..=b'9' | b'a'..=b'f')) {
         return Err("native network ID must be 32 lowercase hex characters".into());
     }
+    Ok(())
+}
+
+/// Host and runtime must agree on this address even before any task exists.
+pub fn native_gateway(id: &str) -> Result<Ipv4Addr, String> {
+    validate_native_id(id)?;
     let bytes = hex::decode(id).map_err(|e| e.to_string())?;
     let octet = 64 + bytes[6] % 32;
     let octet = if octet >= 88 { octet - 32 } else { octet };
     Ok(Ipv4Addr::new(10, octet, bytes[7], 1))
+}
+
+/// Bridge interface in the network owner's namespace.
+pub fn native_bridge_name(id: &str) -> Result<String, String> {
+    validate_native_id(id)?;
+    Ok(format!("tks{}", &id[..12]))
+}
+
+/// Abstract Unix datagram socket name the private gateway relay must bind.
+pub fn native_relay_name(id: &str) -> Result<String, String> {
+    validate_native_id(id)?;
+    Ok(format!("roka-private-{id}"))
 }
 
 #[cfg(target_os = "linux")]
@@ -59,3 +76,7 @@ pub use manager::NetworkManager;
 pub use owner::serve_owner;
 #[cfg(target_os = "linux")]
 pub use plan::NetworkState;
+#[cfg(target_os = "linux")]
+pub(crate) use plan::validate_networks;
+#[cfg(target_os = "linux")]
+pub(crate) use ports::PeerPorts;

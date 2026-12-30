@@ -31,10 +31,11 @@ pub fn data_dir() -> PathBuf {
         .join(".local/share/roka-runtime")
 }
 
-/// Shared across installs for one app and environment on this server.
-pub fn install_scope(data_path: &str) -> String {
+/// Derive a stable cache scope from an identity chosen by the caller.
+/// Use the same scope for an installer and consumers of its prepared layer.
+pub fn install_scope(identity: &str) -> String {
     use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(data_path.as_bytes()))
+    hex::encode(Sha256::digest(identity.as_bytes()))
 }
 
 #[cfg(target_os = "linux")]

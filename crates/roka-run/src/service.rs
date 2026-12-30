@@ -381,7 +381,7 @@ mod tests {
         let scope = "a".repeat(64);
         let mut value = plan();
         value["mounts"].as_array_mut().unwrap().push(json!({
-            "type":"bind", "destination":"/roka/cache",
+            "type":"bind", "destination":"/work/cache",
             "source": caches.join(&scope).join("1000-1000"),
             "options":["bind","nosuid","nodev","rw"]
         }));
@@ -393,7 +393,9 @@ mod tests {
             ("source", json!(caches.join("other/1000-1000"))),
             ("source", json!(caches.join(&scope).join("0-0"))),
             ("source", json!(caches.join(&scope).join("1000-1000/npm"))),
-            ("destination", json!("/app/node_modules")),
+            ("destination", json!("/proc/cache")),
+            ("destination", json!("/etc")),
+            ("destination", json!("relative")),
             ("options", json!(["bind", "nosuid", "nodev", "ro"])),
         ] {
             let mut bad = value.clone();

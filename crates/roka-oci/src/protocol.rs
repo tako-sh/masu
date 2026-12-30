@@ -8,7 +8,7 @@ use tokio::{
 
 // Increment when the CLI and supervisor would disagree on launch semantics.
 // The package version and on-disk task format evolve independently.
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct RuntimeInfo {
