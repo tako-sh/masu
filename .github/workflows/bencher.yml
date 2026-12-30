@@ -45,7 +45,7 @@ jobs:
           curl -fsSL --retry 3 https://github.com/bencherdev/bencher/releases/download/v0.6.24/bencher-v0.6.24-linux-x86-64 -o "$RUNNER_TEMP/bencher"
           echo "115cedcb1f1591c9e39fa7b723ffd5036a97a58ecf69993be19fb99888a26c7d  $RUNNER_TEMP/bencher" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/bencher"
-      - name: Run on Bencher hardware
+      - name: Submit the benchmark to Bencher
         env:
           BENCHER_API_KEY: ${{ secrets.BENCHER_API_KEY }}
           DOCKER_CONFIG: ${{ runner.temp }}/bencher-docker
@@ -53,7 +53,9 @@ jobs:
           : "${BENCHER_API_KEY:?Set the Bencher project key in the benchmarks environment}"
           echo "$BENCHER_API_KEY" | docker login registry.bencher.dev -u roka --password-stdin
           docker push "$IMAGE"
-          "$RUNNER_TEMP/bencher" run --project roka --branch master --hash "$GITHUB_SHA" \
+          "$RUNNER_TEMP/bencher" run --detach --format json --project roka --branch master --hash "$GITHUB_SHA" \
             --testbed bencher-linux-amd64 --image "$IMAGE" --job-timeout 300 --adapter json \
             --threshold-measure latency --threshold-metric median --threshold-test percentage \
-            --threshold-max-sample-size 1 --threshold-upper-boundary 0.20
+            --threshold-max-sample-size 1 --threshold-upper-boundary 0.20 > report.json
+          id=$(jq -er '.uuid' report.json)
+          echo "[View the queued job and results on Bencher](https://bencher.dev/console/projects/roka/reports/$id)" >> "$GITHUB_STEP_SUMMARY"
