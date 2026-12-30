@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, Cursor, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -53,6 +53,32 @@ fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<(
     Ok(())
 }
 
+// A repeated export can reuse the config, manifest, layout marker and index.
+// Compare the actual bytes on a single descriptor. Keep the read bounded even
+// if a concurrent writer grows the file, and never follow a link or wait on a FIFO.
+fn same_metadata(path: &Path, expected: &[u8]) -> bool {
+    let Ok(mut file) = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+    else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|meta| {
+        meta.is_file() && meta.nlink() == 1 && meta.len() == expected.len() as u64
+    }) {
+        return false;
+    }
+    let mut buffer = [0; 8192];
+    for chunk in expected.chunks(buffer.len()) {
+        let bytes = &mut buffer[..chunk.len()];
+        if file.read_exact(bytes).is_err() || bytes != chunk {
+            return false;
+        }
+    }
+    matches!(file.read(&mut buffer[..1]), Ok(0))
+}
+
 fn write_layout(image: &BuiltImage, destination: &Path, tag: &str, link: bool) -> Result<String> {
     let blobs = destination.join("blobs/sha256");
     fs::create_dir_all(&blobs)?;
@@ -60,6 +86,8 @@ fn write_layout(image: &BuiltImage, destination: &Path, tag: &str, link: bool) -
         if link {
             // The runtime layout is private until the entire export succeeds.
             fs::write(path, data)?;
+            Ok(())
+        } else if same_metadata(&path, data) {
             Ok(())
         } else {
             publish(&path, |out| Ok(out.write_all(data)?))
@@ -288,6 +316,65 @@ mod tests {
         export_oci_layout(&image, &export, "test").unwrap();
         assert_ne!(inode, fs::metadata(export.join(path)).unwrap().ino());
         assert_eq!(1, fs::metadata(source).unwrap().nlink());
+    }
+
+    #[test]
+    fn cached_exports_reuse_identical_metadata_and_replace_links() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let image = fake_image(&dir);
+        let layout = dir.path().join("layout");
+        let export = || export_oci_layout(&image, &layout, "same").unwrap();
+        export();
+        let index = layout.join("index.json");
+        let blobs = layout.join("blobs/sha256");
+        let idx: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        let manifest = idx["manifests"][0]["digest"].as_str().unwrap();
+        let paths = [
+            blobs.join(image.config_hex().unwrap()),
+            blobs.join(&manifest[7..]),
+            layout.join("oci-layout"),
+            index,
+        ];
+        let originals = paths.each_ref().map(|path| fs::read(path).unwrap());
+        let opened = paths.each_ref().map(|path| File::open(path).unwrap());
+        export();
+        for (path, file) in paths.iter().zip(&opened) {
+            assert_eq!(
+                path.metadata().unwrap().ino(),
+                file.metadata().unwrap().ino()
+            );
+        }
+
+        // Repair same-length corruption, truncation and links whose bytes
+        // already match. Do not change the linked files outside the layout.
+        fs::write(&paths[0], vec![0; originals[0].len()]).unwrap();
+        fs::write(&paths[1], b"").unwrap();
+        let marker = dir.path().join("marker");
+        fs::rename(&paths[2], &marker).unwrap();
+        symlink(&marker, &paths[2]).unwrap();
+        let alias = dir.path().join("alias");
+        fs::hard_link(&paths[3], &alias).unwrap();
+        export();
+        for (path, expected) in paths.iter().zip(&originals) {
+            let meta = path.symlink_metadata().unwrap();
+            assert!(meta.is_file() && meta.nlink() == 1);
+            assert_eq!(&fs::read(path).unwrap(), expected);
+        }
+        assert_eq!(fs::read(marker).unwrap(), originals[2]);
+        assert_eq!(fs::read(alias).unwrap(), originals[3]);
+    }
+
+    #[test]
+    fn metadata_match_checks_the_last_partial_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let mut config = vec![b'a'; 16_385];
+        fs::write(&path, &config).unwrap();
+        assert!(same_metadata(&path, &config));
+        *config.last_mut().unwrap() = b'b';
+        assert!(!same_metadata(&path, &config));
     }
 
     #[test]
