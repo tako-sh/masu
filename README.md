@@ -80,7 +80,7 @@ You can also use `--docker-tar FILE` or `--push REGISTRY/NAME:TAG`. Add `--load`
 
 Roka compresses new layers with zstd by default. For consumers that require gzip, use `--compression gzip` and choose a compatible base image. Roka preserves the original encoding of inherited layers. Both formats share the same uncompressed layer IDs and have separate cache entries.
 
-Use UTF-8 filenames in the build context. A COPY walk reports an unsupported name with its raw bytes escaped. Keep inputs stable during the build. For a local directory COPY, Roka can rebuild an edited layer in one source pass by recovering the unchanged beginning of the tar from the previous layer. It verifies those bytes against the current input. If it needs a second read, both reads must agree.
+Use UTF-8 filenames in the build context. A COPY walk reports an unsupported name with its raw bytes escaped. Keep inputs stable during the build. For a directory, wildcard or multiple local sources, Roka can rebuild an edited layer in one source pass by recovering the unchanged beginning of the tar from the previous layer. It verifies those bytes against the current input. If it needs a second read, both reads must agree.
 
 ### Dockerfile support
 
@@ -88,7 +88,21 @@ Roka supports multi-stage builds with `FROM`, `ARG`, `ENV`, `WORKDIR`, `RUN`, `C
 
 - Use one literal source for `COPY --from` or a `RUN` mount's `from=` option. To parameterize a base, expand an argument in `FROM`, name the stage and copy from that name.
 - When several inputs write the same file in one instruction, the last source wins. This includes repeated inputs and local tar archives expanded by `ADD`.
-- Remote `ADD`, SSH mounts and `COPY --parents` or `--exclude` are unsupported.
+- Use repeatable `--exclude` flags on `COPY` and local `ADD` to filter each source tree independently. For example, `COPY --exclude=**/*.log --exclude=tmp src/ /app/` skips logs and the top-level `tmp` under `src`. The flags apply only to that instruction. They cannot restore files excluded by `.dockerignore`.
+- Remote `ADD`, SSH mounts and `COPY --parents` are unsupported. Inline sources and tar archives expanded by `ADD` cannot use `--exclude`.
+
+### Registry credentials
+
+For base images and pushes, the builder reads `$DOCKER_CONFIG/config.json` or `~/.docker/config.json`. It uses the registry's `credHelpers` entry if present, otherwise the default `credsStore`, with saved `auths` as a fallback. Install the corresponding `docker-credential-*` executable on the builder's `PATH`.
+
+| Registry | Example image reference | Credential setup |
+| --- | --- | --- |
+| Amazon ECR | `123456789012.dkr.ecr.us-east-1.amazonaws.com/team/app:v1` | Configure the `ecr-login` helper for the account and region. |
+| GitHub Container Registry | `ghcr.io/org/app:v1` | Use a login for `ghcr.io` with package access. |
+| Docker Hub | `docker.io/team/app:v1` | A saved Docker Hub login works with the default registry and its legacy index URL. |
+| Google Artifact Registry | `gcr.io/project/app:v1` | Configure the `gcloud` or `gcr` helper for the exact `gcr.io` or regional `*.pkg.dev` host. |
+
+Roka shares authentication across parallel transfers for the same registry and repository permissions. A fresh authentication challenge can refresh expired credentials. The builder retries a transient read once and honors short `Retry-After` delays of up to five seconds.
 
 ### Push an image
 
@@ -164,6 +178,8 @@ roka rm web
 
 Container records last for the current boot. After a reboot, Roka can reclaim a container's writable layer and logs. Keep important data elsewhere. Local images and the builder cache live separately. For short diagnostics, `roka exec` accepts non-interactive commands with a 15-second timeout and a 64 KiB limit per output stream. It displays output as UTF-8 text.
 
+If the supervisor restarts, a foreground wait can reconnect for up to a minute per outage. Interrupted status queries such as `roka ps` and `roka inspect` retry for up to three seconds. Roka never automatically repeats a command that changes container state after a lost reply.
+
 If a foreground client disconnects, a `--rm` command can still complete. The supervisor [collects the container after exit](systemd/README.md#start-the-services). If Roka reports an unknown outcome, check the command's effects before retrying.
 
 ### Reclaim local image space
@@ -184,6 +200,8 @@ mise exec -- hk check --all
 When you stage Rust or build changes, hk runs rustfmt, Clippy and Rust tests in order. Clippy and tests cover the full workspace on Linux and the native CLI on macOS. Changes to the macOS benchmark or its tests trigger the Python unit tests, which run without a VM.
 
 Use `mise run fmt` to format the workspace. On Linux, `mise run build` builds release binaries and `mise run ci` runs the Rust checks and a crates.io dry run.
+
+Run `cargo test --locked --test registries -- --ignored` on Linux to test public pulls from ECR Public, GHCR, Docker Hub and GCR. Each test uses an empty Docker config and a temporary store. These checks only read from the registries.
 
 CI also checks that the optimized seccomp filter matches libseccomp for every input. To run it locally, install `z3` and run `cargo test -p roka-run --test filter_equivalence -- --ignored`.
 
