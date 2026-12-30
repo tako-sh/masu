@@ -76,7 +76,8 @@ unset APPLE_NOTARY_KEY_P8_BASE64
 # if the job times out. JSON output from submit --wait is buffered until exit.
 notary=(--key "$work/AuthKey.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID")
 submission=$(xcrun notarytool submit "$work/host.zip" "${notary[@]}" --output-format json |
-  jq -ser 'select(length == 1) | .[0].id | select(type == "string" and length > 0)')
+  jq -sr 'select(length == 1) | .[0].id | strings')
+: "${submission:?Apple returned no notarization submission ID}"
 echo "Apple notarization submission $submission"
 status=$(xcrun notarytool wait "$submission" "${notary[@]}" --timeout 30m --output-format json |
   jq -ser 'select(length == 1) | .[0].status')
