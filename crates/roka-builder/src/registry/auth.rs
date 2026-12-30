@@ -194,7 +194,7 @@ impl RegistryClient {
             let response = body.apply(request).await?.send().await.map_err(|e| {
                 BuildError::new(format!(
                     "registry {method} request failed: {}",
-                    e.without_url()
+                    request_failure(e)
                 ))
             })?;
             if !retried
@@ -278,7 +278,7 @@ impl RegistryClient {
         let response = request.send().await.map_err(|e| {
             BuildError::new(format!(
                 "registry token request failed: {}",
-                e.without_url()
+                request_failure(e)
             ))
         })?;
         if response.status() != StatusCode::OK {
@@ -296,6 +296,50 @@ impl RegistryClient {
             .find(|token| !token.is_empty())
             .map(str::to_string)
             .ok_or_else(|| BuildError::new("registry token response has no token"))
+    }
+}
+
+// Only return fixed categories. Redirects and token requests can contain
+// signed URLs, and the error chain may include server-controlled text.
+pub(super) fn request_failure(error: reqwest::Error) -> &'static str {
+    use std::error::Error;
+    use std::io::ErrorKind;
+
+    if error.is_timeout() {
+        return "network timeout";
+    }
+    if error.is_redirect() {
+        return "registry redirect failed";
+    }
+    let mut cause = error.source();
+    while let Some(err) = cause {
+        if err.to_string() == "dns error" {
+            return "DNS lookup failed";
+        }
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            // hyper-rustls wraps the handshake I/O error in io::Error::other.
+            let io = io
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<std::io::Error>())
+                .unwrap_or(io);
+            match io.kind() {
+                ErrorKind::ConnectionRefused => return "connection refused",
+                ErrorKind::ConnectionReset => return "connection reset",
+                ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => {
+                    return "network unreachable";
+                }
+                ErrorKind::InvalidData if error.is_connect() => {
+                    return "TLS handshake failed (check certificate trust and system time)";
+                }
+                _ => {}
+            }
+        }
+        cause = err.source();
+    }
+    if error.is_connect() {
+        "could not connect to registry"
+    } else {
+        "error sending request"
     }
 }
 
@@ -424,6 +468,48 @@ fn parse_challenge(header: &str) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn connection_failures_identify_the_cause_without_exposing_the_url() {
+        struct Offline;
+        impl reqwest::dns::Resolve for Offline {
+            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(async { Err("private resolver text".into()) })
+            }
+        }
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(Offline))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let dns = client
+            .get("https://registry.invalid/?token=secret")
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(request_failure(dns), "DNS lookup failed");
+        let url = format!("https://{addr}/private?token=secret");
+        let send = client.get(&url).send();
+        let invalid_tls = async {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut hello = [0; 4096];
+            tokio::io::AsyncReadExt::read(&mut socket, &mut hello)
+                .await
+                .unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        };
+        let (result, ()) = tokio::join!(send, invalid_tls);
+        let reason = request_failure(result.unwrap_err());
+        assert!(reason.starts_with("TLS handshake failed"), "{reason}");
+        assert!(!reason.contains("secret"));
+
+        drop(server);
+        let refused = client.get(url).send().await.unwrap_err();
+        assert_eq!(request_failure(refused), "connection refused");
+    }
 
     #[test]
     fn parses_bearer_challenges_with_quoted_values() {

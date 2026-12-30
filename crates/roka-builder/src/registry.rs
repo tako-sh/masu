@@ -992,7 +992,7 @@ impl RegistryClient {
             body.apply(put).await?.send().await.map_err(|e| {
                 BuildError::new(format!(
                     "registry storage upload failed: {}",
-                    e.without_url()
+                    auth::request_failure(e)
                 ))
             })?
         };
