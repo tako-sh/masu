@@ -443,3 +443,113 @@ pub(super) async fn serve() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Cli;
+    use clap::Parser;
+
+    #[test]
+    fn shares_only_the_build_context() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("a project");
+        fs::create_dir(&project).unwrap();
+        let file = project.join("Release");
+        fs::write(&file, "FROM scratch").unwrap();
+        let mut command = Cli::try_parse_from([
+            "masu",
+            "build",
+            project.to_str().unwrap(),
+            "-f",
+            file.to_str().unwrap(),
+        ])
+        .unwrap()
+        .command;
+        local_args(&mut command).unwrap();
+        let Command::Build(ref mut args) = command else {
+            panic!()
+        };
+        assert_eq!(args.file.as_deref(), Some(Path::new("Release")));
+        assert_eq!(args.context, project.canonicalize().unwrap());
+        fs::write(root.path().join("private"), "never shared").unwrap();
+        std::os::unix::fs::symlink("../private", project.join("outside")).unwrap();
+        args.file = Some("outside".into());
+        assert!(local_args(&mut command).is_err());
+    }
+
+    #[tokio::test]
+    async fn command_and_output_preserve_argv_channels_and_exit_status() {
+        let mut cmd = Cli::try_parse_from([
+            "masu",
+            "run",
+            "-e",
+            "PATH",
+            "-e",
+            "KEY=a=b",
+            "demo",
+            "echo",
+            "$KEY",
+            ";",
+            "text with spaces",
+        ])
+        .unwrap()
+        .command;
+        local_args(&mut cmd).unwrap();
+        let mut wire = vec![];
+        send(&mut wire, &Request::Execute(Box::new(cmd)))
+            .await
+            .unwrap();
+        let Request::Execute(cmd) = receive(&mut &wire[..]).await.unwrap() else {
+            panic!()
+        };
+        let Command::Run(run) = *cmd else { panic!() };
+        assert_eq!(run.command, ["echo", "$KEY", ";", "text with spaces"]);
+        assert_eq!(
+            run.env,
+            [
+                format!("PATH={}", env::var("PATH").unwrap()),
+                "KEY=a=b".into()
+            ]
+        );
+        let mut response = vec![];
+        frame(&mut response, STDOUT, &[0, 255]).await.unwrap();
+        frame(&mut response, STDERR, b"diagnostic").await.unwrap();
+        frame(&mut response, EXIT, &[23]).await.unwrap();
+        let (mut out, mut err) = (vec![], vec![]);
+        let result = display(&mut &response[..], &mut out, &mut err)
+            .await
+            .unwrap();
+        assert_eq!(result, ExitCode::from(23));
+        assert_eq!(out, [0, 255]);
+        assert_eq!(err, b"diagnostic");
+        response.pop();
+        assert!(
+            display(&mut &response[..], &mut out, &mut err)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn port_reservations_are_atomic_and_prune_only_unowned_ports() {
+        let mut ports = Ports::default();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(ports.reserve(&[port]).await.is_err());
+        drop(listener);
+        assert!(ports.reserve(&[port, port]).await.is_err());
+        assert!(ports.active.is_empty());
+        ports.reserve(&[port]).await.unwrap();
+        ports.reconcile(&State::default());
+        assert!(ports.active.contains_key(&port));
+        ports.pending.remove(&port);
+        ports.reconcile(&State {
+            containers: 1,
+            ports: vec![port],
+        });
+        assert!(ports.active.contains_key(&port));
+        ports.reconcile(&State::default());
+        assert!(ports.active.is_empty());
+    }
+}

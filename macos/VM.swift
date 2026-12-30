@@ -175,6 +175,10 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
     }
 }
 
+if CommandLine.arguments.dropFirst().first == "--check" {
+    print("Virtualization.framework supported: \(VZVirtualMachine.isSupported)")
+    exit(0)
+}
 signal(SIGPIPE, SIG_IGN)
 signal(SIGTERM, SIG_IGN)
 if !VZVirtualMachine.isSupported { fail("hardware virtualization is unavailable") }
