@@ -281,14 +281,32 @@ fn serve(anchor: &Anchor) -> Result<()> {
     Ok(())
 }
 
-fn exec(anchor: &Anchor, id: &str, pid: &str, dir: &str) -> Result<()> {
-    if !dir
-        .strip_prefix(".exec-")
+fn exec_dir(dir: &str) -> bool {
+    dir.strip_prefix(".exec-")
         .is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric()))
-    {
+}
+
+#[test]
+fn stream_subtrees_are_distinct_from_the_task_and_diagnostic_leaf() {
+    assert!(exec_dir(".exec-A9b"));
+    for invalid in [
+        "",
+        ".",
+        "exec",
+        ".exec-",
+        ".exec-x/..",
+        ".exec-x/exec",
+        "../.exec-x",
+    ] {
+        assert!(!exec_dir(invalid));
+    }
+}
+
+fn exec(anchor: &Anchor, id: &str, pid: &str, dir: &str, mode: &str) -> Result<()> {
+    if !exec_dir(dir) {
         return Err(Error::other("invalid exec directory"));
     }
-    let (_guard, group) = enter(anchor, id)?;
+    let (guard, group) = enter(anchor, id)?;
     let meta = fs::symlink_metadata(dir)?;
     if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o077 != 0 {
         return Err(Error::other("unsafe exec directory"));
@@ -296,19 +314,30 @@ fn exec(anchor: &Anchor, id: &str, pid: &str, dir: &str) -> Result<()> {
     let plan = service::read(id, Some(dir), false)?;
     let init = lifecycle::join(&group, pid.parse().map_err(Error::other)?, &network(id))?;
     let owner = process::pidfd_open(process::getpid(), process::PidfdFlags::empty())?;
-    // The bundle lock serializes exec with recovery. Keep the whole
-    // command tree under the task limits, separately killable from PID 1.
-    let subtree = group.join("exec");
-    cleanup_exec(&subtree)?;
+    // Diagnostics still use the serialized leaf. Interactive commands need
+    // their own leaf so that stopping one cannot interrupt another or PID 1.
+    let stream = mode != "task-exec";
+    let mut guard = Some(guard);
+    let subtree = group.join(if stream { dir } else { "exec" });
+    if !stream {
+        cleanup_exec(&subtree)?;
+    }
     fs::create_dir(&subtree)?;
     let result = (|| {
         let (child, fd) = anchor.start(
             &File::open(&subtree)?,
             &plan,
-            init::Context::Exec(&init, &owner),
+            init::Context::Exec(&init, &owner, mode == "task-tty"),
             false,
         )?;
-        writeln!(File::create_new(Path::new(dir).join("pid"))?, "{child}")?;
+        let dir = Path::new(dir);
+        writeln!(File::create_new(dir.join(".pid"))?, "{child}")?;
+        fs::rename(dir.join(".pid"), dir.join("pid"))?;
+        // A session may stay open indefinitely. Serialize only the handoff,
+        // leaving stop, deletion and subsequent exec requests independent.
+        if stream {
+            guard.take();
+        }
         lifecycle::wait(&fd)
     })();
     cleanup_exec(&subtree)?;
@@ -325,14 +354,32 @@ fn populated(group: &Path) -> Result<bool> {
     }
 }
 
-// Only invoked with the exclusive bundle lock. An existing subtree at
-// adoption or before exec belongs to an interrupted helper.
+// During adoption and deletion the bundle lock excludes any new handoff.
+// Reclaim descendants of helpers interrupted by supervisor replacement.
+fn cleanup_execs(group: &Path) -> Result<()> {
+    cleanup_exec(&group.join("exec"))?;
+    let entries = match fs::read_dir(group) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(exec_dir) {
+            cleanup_exec(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn cleanup_exec(subtree: &Path) -> Result<()> {
     if !subtree.try_exists()? {
         return Ok(());
     }
-    if populated(subtree)? {
-        fs::write(subtree.join("cgroup.kill"), "1")?;
+    if populated(subtree)?
+        && let Err(e) = fs::write(subtree.join("cgroup.kill"), "1")
+        && (e.kind() != io::ErrorKind::NotFound || subtree.try_exists()?)
+    {
+        return Err(e);
     }
     remove_empty(subtree)
 }
@@ -369,7 +416,7 @@ fn kill_exec(id: &str) -> Result<()> {
 
 fn delete(anchor: &Anchor, id: &str) -> Result<()> {
     let (_guard, group) = enter(anchor, id)?;
-    cleanup_exec(&group.join("exec"))?;
+    cleanup_execs(&group)?;
     if populated(&group)? {
         return Err(Error::other("refusing to remove an occupied task"));
     }
@@ -398,7 +445,7 @@ pub fn dispatch() -> Result<()> {
         [cmd] if cmd == "serve-tasks" => serve(&anchor()?),
         [cmd, id] if cmd == "task-state" => {
             let (_guard, group) = enter(&anchor()?, id)?;
-            cleanup_exec(&group.join("exec"))?;
+            cleanup_execs(&group)?;
             if populated(&group)? {
                 let (pid, _fd) = lifecycle::identify(&group, &network(id))?;
                 println!("{pid}");
@@ -407,8 +454,13 @@ pub fn dispatch() -> Result<()> {
             }
             Ok(())
         }
-        [cmd, id, pid, dir] if cmd == "task-exec" => exec(&anchor()?, id, pid, dir),
+        [cmd, id, pid, dir] if matches!(cmd.as_str(), "task-exec" | "task-stream" | "task-tty") => {
+            exec(&anchor()?, id, pid, dir, cmd)
+        }
         [cmd, id] if cmd == "task-exec-kill" => kill_exec(id),
+        [cmd, id, dir] if cmd == "task-stream-kill" && valid_id(id) && exec_dir(dir) => {
+            cleanup_exec(&anchor()?.parent.join(format!("roka-{id}.scope")).join(dir))
+        }
         [cmd, path, mode] if cmd == "task-job" && matches!(mode.as_str(), "logs" | "quiet") => {
             let bundle = Path::new(path);
             let id = bundle

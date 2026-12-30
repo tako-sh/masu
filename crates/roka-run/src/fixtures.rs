@@ -59,7 +59,12 @@ impl Anchor {
         let leaf = File::open(&group)?;
         let init = lifecycle::join(&group, pid, Path::new("net"))?;
         let owner = process::pidfd_open(process::getpid(), process::PidfdFlags::empty())?;
-        let (_, pidfd) = self.start(&leaf, &plan, init::Context::Exec(&init, &owner), false)?;
+        let (_, pidfd) = self.start(
+            &leaf,
+            &plan,
+            init::Context::Exec(&init, &owner, false),
+            false,
+        )?;
         std::process::exit(lifecycle::wait(&pidfd)?)
     }
 }

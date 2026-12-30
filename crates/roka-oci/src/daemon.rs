@@ -933,7 +933,8 @@ impl Runtime {
             Request::ExecContainer(key, args) => {
                 return self.exec(&self.resolve(&key)?, &args, Vec::new()).await;
             }
-            Request::Assets(..)
+            Request::ExecStream { .. }
+            | Request::Assets(..)
             | Request::Save(_)
             | Request::GcInstalls(_)
             | Request::ForwardPort(_) => {
@@ -1019,6 +1020,14 @@ impl Runtime {
             protocol::receive::<Request>(&mut stream),
         )
         .await??;
+        if let Request::ExecStream { key, args, tty } = request {
+            return match self.resolve(&key).and_then(|id| self.task(&id)) {
+                Ok(item) => item.task.exec_stream(&args, tty, stream).await,
+                Err(message) => {
+                    protocol::write_frame(&mut stream, protocol::ERROR, message.as_bytes()).await
+                }
+            };
+        }
         if let Request::ForwardPort(port) = request {
             return self.forward(&mut stream, port).await;
         }

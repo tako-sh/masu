@@ -110,6 +110,11 @@ pub(crate) enum Request {
     Assets(String, String),
     Exec(String, Vec<String>, Vec<u8>),
     ExecContainer(String, Vec<String>),
+    ExecStream {
+        key: String,
+        args: Vec<String>,
+        tty: Option<(u16, u16)>,
+    },
 }
 
 pub(crate) type Reply = Result<serde_json::Value, String>;
@@ -202,5 +207,49 @@ fn installer_probe_requires_task_tcp_probes() {
     );
     for old in [r#""RuntimeBackend""#, r#""CheckRuntime""#] {
         assert!(serde_json::from_str::<Request>(old).is_err());
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use frames::*;
+#[cfg(target_os = "linux")]
+mod frames {
+    use std::io;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    pub(crate) const STDIN: u8 = 0;
+    pub(crate) const STDOUT: u8 = 1;
+    pub(crate) const STDERR: u8 = 2;
+    pub(crate) const EXIT: u8 = 3;
+    pub(crate) const EOF: u8 = 4;
+    pub(crate) const RESIZE: u8 = 5;
+    pub(crate) const INTERRUPT: u8 = 6;
+    pub(crate) const ERROR: u8 = 7;
+    const MAX_FRAME: usize = 65536;
+
+    pub(crate) async fn read_frame(
+        reader: &mut (impl AsyncRead + Unpin),
+    ) -> io::Result<(u8, Vec<u8>)> {
+        let kind = reader.read_u8().await?;
+        let length = reader.read_u32().await? as usize;
+        if length > MAX_FRAME {
+            return Err(io::Error::other("exec frame too large"));
+        }
+        let mut payload = vec![0; length];
+        reader.read_exact(&mut payload).await?;
+        Ok((kind, payload))
+    }
+
+    pub(crate) async fn write_frame(
+        writer: &mut (impl AsyncWrite + Unpin),
+        kind: u8,
+        data: &[u8],
+    ) -> io::Result<()> {
+        if data.len() > MAX_FRAME {
+            return Err(io::Error::other("exec frame too large"));
+        }
+        writer.write_u8(kind).await?;
+        writer.write_u32(data.len() as u32).await?;
+        writer.write_all(data).await
     }
 }

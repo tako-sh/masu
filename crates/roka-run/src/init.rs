@@ -74,7 +74,7 @@ pub struct Setup {
 
 pub enum Context<'a> {
     Init(&'a Setup),
-    Exec(&'a std::os::fd::OwnedFd, &'a std::os::fd::OwnedFd),
+    Exec(&'a std::os::fd::OwnedFd, &'a std::os::fd::OwnedFd, bool),
 }
 
 pub fn exec(
@@ -114,7 +114,10 @@ pub fn exec(
             system::sethostname(plan.hostname.as_bytes())?;
             crate::mounts::prepare(plan)?;
         }
-        Context::Exec(pidfd, _) => {
+        Context::Exec(pidfd, _, tty) => {
+            if tty {
+                process::ioctl_tiocsctty(stdio::stdin())?;
+            }
             // Join the cgroup namespace only after CLONE_INTO_CGROUP. Joining
             // earlier would hide the source cgroup from the kernel's move check.
             use thread::ThreadNameSpaceType as Ns;
@@ -132,7 +135,7 @@ pub fn exec(
     process::umask(rustix::fs::Mode::from_bits_retain(plan.umask));
     confine(last_cap, plan, filter)?;
     let owner = match setup {
-        Context::Exec(_, owner) => Some(owner),
+        Context::Exec(_, owner, _) => Some(owner),
         Context::Init(setup) => setup.owner.as_ref(),
     };
     if let Some(owner) = owner {

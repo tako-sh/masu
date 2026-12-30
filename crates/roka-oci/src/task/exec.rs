@@ -1,6 +1,8 @@
 //! Bounded health probes and diagnostics inside an existing task. Reuse its
 //! approved OCI process identity and capability restrictions for every exec.
 
+mod stream;
+
 use super::{Response, Task, message, process::Process};
 use rustix::process::Signal;
 use std::{
@@ -18,6 +20,13 @@ use tokio::{
 };
 
 const LIMIT: usize = 64 * 1024;
+
+fn valid_args(args: &[String]) -> bool {
+    args.first().is_some_and(|arg| !arg.is_empty())
+        && args.len() <= 1024
+        && !args.iter().any(|arg| arg.contains('\0'))
+        && args.iter().map(String::len).sum::<usize>() <= LIMIT
+}
 
 async fn capture(stream: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
     let mut data = Vec::new();
@@ -47,12 +56,7 @@ impl Task {
         input: Vec<u8>,
         deadline: Duration,
     ) -> Response<Output> {
-        if args.first().is_none_or(|arg| arg.is_empty())
-            || args.len() > 1024
-            || args.iter().any(|arg| arg.contains('\0'))
-            || args.iter().map(String::len).sum::<usize>() > LIMIT
-            || input.len() > LIMIT
-        {
+        if !valid_args(args) || input.len() > LIMIT {
             return Err("invalid or oversized task exec request".into());
         }
         // The health observer may be aborted at any await point. Keep the
@@ -83,6 +87,29 @@ impl Task {
         deadline: Duration,
         reply: &mut oneshot::Sender<Result<Output>>,
     ) -> Result<Output> {
+        let (mut command, dir, init) = self.prepare_exec(args, "task-exec")?;
+        let child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        supervise(
+            child,
+            input,
+            deadline,
+            reply,
+            &dir.path().join("pid"),
+            &self.inner.id,
+            init,
+        )
+        .await
+    }
+
+    fn prepare_exec(
+        &self,
+        args: &[String],
+        mode: &str,
+    ) -> Result<(tokio::process::Command, tempfile::TempDir, u32)> {
         let task = &self.inner;
         let live = task.live().ok_or(Error::other("task is not running"))?;
         if !live.process.running()? {
@@ -94,7 +121,6 @@ impl Task {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(&task.bundle)?;
         let process = dir.path().join("process.json");
-        let pid = dir.path().join("pid");
         let mut file = fs::File::options()
             .write(true)
             .create_new(true)
@@ -105,7 +131,7 @@ impl Task {
         drop(file);
         let mut command = super::runtime::command()?;
         command
-            .arg("task-exec")
+            .arg(mode)
             .arg(&task.id)
             .arg(live.process.pid.to_string())
             .arg(
@@ -113,21 +139,7 @@ impl Task {
                     .file_name()
                     .ok_or(Error::other("invalid exec path"))?,
             );
-        let child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        supervise(
-            child,
-            input,
-            deadline,
-            reply,
-            &pid,
-            &task.id,
-            live.process.pid,
-        )
-        .await
+        Ok((command, dir, live.process.pid))
     }
 }
 

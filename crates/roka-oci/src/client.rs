@@ -396,6 +396,16 @@ pub async fn exec_container(key: String, args: Vec<String>) -> Result<Value, Str
     call(Request::ExecContainer(key, args)).await
 }
 
+/// Private transport for the matching CLI and guest relay.
+#[doc(hidden)]
+pub async fn exec_stream(
+    key: String,
+    args: Vec<String>,
+    tty: Option<(u16, u16)>,
+) -> io::Result<UnixStream> {
+    connect(&Request::ExecStream { key, args, tty }).await
+}
+
 pub async fn copy_assets(image: &str, source: &str) -> Result<std::fs::File, String> {
     let mut socket = connect(&Request::Assets(image.into(), source.into()))
         .await
