@@ -111,6 +111,12 @@ pub async fn probe_tcp(id: &str, host_port: u16) -> Result<bool, String> {
 pub async fn list(labels: &[String]) -> Result<Vec<Value>, String> {
     call(Request::List(labels.to_vec())).await
 }
+
+/// Resolve an unambiguous container name or ID prefix without inspecting every task.
+pub async fn resolve_task(key: &str) -> Result<String, String> {
+    call(Request::ResolveTask(key.into())).await
+}
+
 /// Minimal state for the VM controller. Never serialize the task inventory.
 pub async fn machine_state() -> Result<(usize, Vec<u16>), String> {
     call(Request::MachineState).await

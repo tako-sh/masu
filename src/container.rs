@@ -5,7 +5,6 @@ use masu_oci::{
     client,
     service::{PublishedPort, Service},
 };
-use serde_json::Value;
 use std::{fmt::Write, io::Read};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
@@ -132,22 +131,8 @@ pub async fn logs(
     Ok(())
 }
 
-fn resolve(tasks: &[Value], key: &str) -> Result<String> {
-    let mut matches = tasks.iter().filter_map(|v| {
-        let id = v["id"].as_str()?;
-        (v["name"] == key || id.starts_with(key)).then_some(id)
-    });
-    let Some(id) = matches.next() else {
-        return Err(format!("no such container: {key}").into());
-    };
-    if key.is_empty() || matches.next().is_some() {
-        return Err(format!("ambiguous container: {key}").into());
-    }
-    Ok(id.to_owned())
-}
-
 pub async fn id(key: &str) -> Result<String> {
-    resolve(&client::list(&[]).await?, key)
+    Ok(client::resolve_task(key).await?)
 }
 
 pub async fn list(all: bool) -> Result<String> {
@@ -185,21 +170,4 @@ pub async fn list(all: bool) -> Result<String> {
         )?;
     }
     Ok(output)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    #[test]
-    fn names_and_short_ids_must_resolve_unambiguously() {
-        let tasks = [
-            json!({"id":"123ab","name":"web"}),
-            json!({"id":"123cd","name":"worker"}),
-        ];
-        assert_eq!(resolve(&tasks, "web").unwrap(), "123ab");
-        assert_eq!(resolve(&tasks, "123c").unwrap(), "123cd");
-        assert!(resolve(&tasks, "123").is_err());
-        assert!(resolve(&tasks, "missing").is_err());
-    }
 }

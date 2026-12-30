@@ -44,6 +44,30 @@ struct Inventory {
     quarantine: std::collections::HashSet<String>,
 }
 
+// Reserved names may outlive an instance during recovery or cleanup.
+// An exact name that also prefixes a different ID remains ambiguous.
+fn resolve_task<T>(
+    tasks: &HashMap<String, T>,
+    names: &HashMap<String, String>,
+    key: &str,
+) -> Result<String> {
+    let mut found = names.get(key).filter(|id| tasks.contains_key(*id));
+    if key.is_empty() {
+        return Err("ambiguous container: ".to_owned());
+    }
+    if key.len() <= 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        for id in tasks.keys().filter(|id| id.starts_with(key)) {
+            if found.is_some_and(|name| name != id) {
+                return Err(format!("ambiguous container: {key}"));
+            }
+            found = Some(id);
+        }
+    }
+    found
+        .cloned()
+        .ok_or_else(|| format!("no such container: {key}"))
+}
+
 impl Inventory {
     fn register(&mut self, item: Arc<Instance>) {
         for port in &item.ports {
@@ -611,6 +635,10 @@ impl Runtime {
                     inv.published.keys().collect::<Vec<_>>()
                 )));
             }
+            Request::ResolveTask(key) => {
+                let inv = self.inventory.lock().unwrap();
+                return resolve_task(&inv.tasks, &inv.names, &key).map(Value::String);
+            }
             Request::List(labels) => {
                 return Ok(Value::Array(
                     self.snapshot()
@@ -805,10 +833,33 @@ pub async fn serve() -> Result<()> {
 }
 
 #[cfg(test)]
-mod tcp_readiness_tests {
+mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn names_and_short_ids_must_resolve_unambiguously() {
+        let tasks = HashMap::from([("123ab".into(), ()), ("123cd".into(), ())]);
+        let names = HashMap::from([
+            ("web".into(), "123ab".into()),
+            ("worker".into(), "123cd".into()),
+            ("reserved".into(), "99999".into()),
+        ]);
+        let resolve = |key: &str| resolve_task(&tasks, &names, key);
+        assert_eq!(resolve("web").unwrap(), "123ab");
+        assert_eq!(resolve("123c").unwrap(), "123cd");
+        assert!(resolve("123").is_err());
+        assert!(resolve("").is_err());
+        assert!(resolve("missing").is_err());
+        assert!(resolve("reserved").is_err());
+        let collisions = HashMap::from([
+            ("123a".into(), "123cd".into()),
+            ("123c".into(), "123cd".into()),
+        ]);
+        assert!(resolve_task(&tasks, &collisions, "123a").is_err());
+        assert_eq!(resolve_task(&tasks, &collisions, "123c").unwrap(), "123cd");
+    }
 
     #[tokio::test]
     async fn readiness_tracks_the_task_even_while_the_host_listener_stays_open() {
