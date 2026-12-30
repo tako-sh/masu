@@ -59,11 +59,17 @@ def measure(root, timer, binaries, args, files):
     rng = random.Random(124)
     previous = None
     samples = []
-    for mode in ["warm", "edited"]:
+    modes = ["warm", "edited"]
+    if files and args.revisit:
+        modes.append("revisit")
+    recent = []
+    for mode in modes:
         for trial in range(-2, args.rounds):
-            if mode == "edited":
+            if mode != "warm":
+                # The edit warmups guarantee two versions even for one round.
+                revision = recent[trial % 2][0] if mode == "revisit" else trial + 3
                 with target.open("r+b") as f:
-                    f.write((trial + 3).to_bytes(8, "little"))
+                    f.write(revision.to_bytes(8, "little"))
             rng.shuffle(order)
             expected = None
             for index in order:
@@ -85,10 +91,14 @@ def measure(root, timer, binaries, args, files):
                                         manifest=digest))
             if previous is not None and (previous == expected) != (mode == "warm"):
                 raise ValueError(f"Unexpected cache result on {mode} trial {trial}")
+            if mode == "edited":
+                recent = recent[-1:] + [(revision, expected)]
+            elif mode == "revisit" and expected != recent[trial % 2][1]:
+                raise ValueError(f"Restoring revision {revision} changed its manifest")
             previous = expected
     medians = []
     for index in sorted(order):
-        for mode in ["warm", "edited"]:
+        for mode in modes:
             group = [s for s in samples if s["mode"] == mode and s["binary"] == index]
             stats = {k: statistics.median(s[k] for s in group)
                      for k in ("ms", "rss_mib", "disk_mib")}
@@ -103,6 +113,8 @@ if __name__ == "__main__":
     parser.add_argument("--mib", type=int, default=4)
     parser.add_argument("--rounds", type=int, default=11)
     parser.add_argument("--seed-steps", type=int, default=0)
+    parser.add_argument("--revisit", action="store_true",
+                        help="also alternate between the last two directory revisions")
     args = parser.parse_args()
     if min(args.files, args.mib, args.rounds) < 1 or args.seed_steps < 0:
         parser.error("Use positive sizes and rounds, and a nonnegative step count")

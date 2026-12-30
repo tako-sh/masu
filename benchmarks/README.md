@@ -42,7 +42,9 @@ The script builds a tree of small files and a single seeded file from scratch. E
 
 - `ms` covers CLI startup through exit, including export and cache maintenance. Fixture creation and descriptor checks are outside the timer.
 - `rss_mib` records Linux `wait4` peak RSS for a build. It measures the largest process, so simultaneous worker peaks are not additive. `disk_mib` converts the kernel's block output count to MiB.
-- Try `--files 16384 --mib 64` for large inputs. A single local COPY into an empty stage can stream directly into compression. Merges that require a seekable tar spill to disk above 8 MiB. Eligible warm copies hash the normalized stream and stop staging at 128 KiB. A changed directory can require a second walk. Compare edited and unchanged medians separately.
+- Try `--files 16384 --mib 64` for large inputs. A single local COPY into an empty stage can stream directly into compression. Merges that require a seekable tar spill to disk above 8 MiB. A warm local directory COPY hashes the normalized stream and keeps up to 128 KiB of tar data while checking for edits. On a hit it can skip both decompression and compression. On a miss it can recover an unchanged prefix from the previous layer and verify its SHA-256. Compare edited and unchanged medians separately.
+- Masu keeps prefix hints for up to 16 recent revisions per destination, with a 64 KiB budget for checkpoint values. Very old revisions may start compression before the final lookup. A missing or mismatched prefix, or an edit beyond the first 1 GiB of tar data, can require a second checked walk.
+- Add `--revisit` to alternate between the last two directory edits. The script checks that each restored revision produces its original manifest. Compare these timings with the unchanged builds to catch unnecessary compression on cache hits.
 - Add `--seed-steps 10000` to populate each private store with synthetic empty step receipts. Read-only builds can defer a full scan for up to 60 seconds after an idle sweep. The builder still checks active leases, scratch cleanup, cache mutations, budget changes and available disk space.
 
 ## macOS
