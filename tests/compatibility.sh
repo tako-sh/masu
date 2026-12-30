@@ -47,8 +47,10 @@ cleanup() {
     roka rm "$name"
 }
 trap cleanup EXIT
-body=$(curl --noproxy '*' -fsS --retry 10 --retry-delay 1 --retry-connrefused \
-    --max-time 5 "http://127.0.0.1:$host_port/")
+# The forwarding socket can accept and reset a connection while the app is
+# starting. Retry this idempotent GET until the application answers.
+body=$(curl --noproxy '*' -fsS --retry 10 --retry-delay 1 --retry-all-errors \
+    --retry-max-time 15 --max-time 5 "http://127.0.0.1:$host_port/")
 if [[ $body != "$expected" ]]; then
     echo "Unexpected $app response: $body" >&2
     exit 1

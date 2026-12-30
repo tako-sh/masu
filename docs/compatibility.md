@@ -16,7 +16,7 @@ These checks cover the specific Dockerfiles in the table. They do not cover arbi
 
 ## Reproduce locally
 
-Set up the [Linux runtime](../systemd/README.md#install) and install Bash and curl. From the repository root, run all fixtures or choose one by directory name.
+Set up the [Linux runtime](../systemd/README.md#install) and install Bash and curl 7.71 or later. From the repository root, run all fixtures or choose one by directory name.
 
 ```sh
 bash tests/compatibility.sh
