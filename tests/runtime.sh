@@ -25,6 +25,9 @@ masu exec held /probe | grep -Eq '^[0-9]+$'
 masu stop -t 1 held
 masu rm held
 
+# This test requires a clean network inventory to detect orphaned links.
+bash benchmarks/network.sh
+
 # Kill the client while the app is live. Recovery must retain auto-removal
 # even when Stop cancels the normal restart monitor.
 masu run --rm --name abandoned "$probe" /probe hold &
@@ -42,8 +45,8 @@ masu stop -t 1 abandoned
 if masu start abandoned 2>"$work/error"; then exit 1; fi
 grep -q 'cannot restart an auto-remove container' "$work/error"
 
-# Also restarts the supervisor with the exited task awaiting collection.
-bash benchmarks/network.sh
+# Replace the supervisor again with the exited task awaiting collection.
+systemctl --user restart masu-runtime.service
 for _ in {1..90}; do
     if [[ ! -d "$XDG_RUNTIME_DIR/masu-oci/tasks/$id" ]]; then break; fi
     sleep 1
