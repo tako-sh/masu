@@ -1,30 +1,22 @@
 use super::*;
 use std::{
-    net::Ipv4Addr,
-    os::fd::{AsFd, FromRawFd, IntoRawFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     process::Stdio,
     time::Duration,
 };
 use tokio::{
-    net::{TcpStream, UnixStream},
+    io::unix::AsyncFd,
+    net::UnixStream,
     process::Child,
+    task::{JoinSet, LocalSet},
     time::timeout,
 };
 
 async fn state() -> io::Result<State> {
-    let list = masu_oci::client::list(&[]).await.map_err(Error::other)?;
-    let mut state = State {
-        containers: list.len(),
-        ..State::default()
-    };
-    for task in list {
-        for port in task["ports"].as_array().into_iter().flatten() {
-            if let Some(n) = port["host"].as_u64().and_then(|v| u16::try_from(v).ok()) {
-                state.ports.push(n);
-            }
-        }
-    }
-    Ok(state)
+    let (containers, ports) = masu_oci::client::machine_state()
+        .await
+        .map_err(Error::other)?;
+    Ok(State { containers, ports })
 }
 
 async fn output(stream: &mut UnixStream, child: &mut Child) -> io::Result<()> {
@@ -63,7 +55,7 @@ fn interrupt(child: &Child) {
     }
 }
 
-async fn execute(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
+async fn build(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
     let mut child = tokio::process::Command::new(std::env::current_exe()?)
         .arg("__masu-child")
         .process_group(0)
@@ -86,33 +78,175 @@ async fn execute(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
     result
 }
 
-pub(super) async fn serve() -> io::Result<()> {
-    // Accept=yes supplies one connected vsock on stdin. Check the actual
-    // peer before decoding anything, including local connections in Linux.
-    let mut peer: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of_val(&peer) as libc::socklen_t;
-    // SAFETY: peer and len are writable for the supplied length.
-    let ok = unsafe { libc::getpeername(0, (&raw mut peer).cast(), &mut len) };
-    if ok != 0 || peer.svm_family as i32 != libc::AF_VSOCK || peer.svm_cid != libc::VMADDR_CID_HOST
-    {
-        return Err(Error::other("expected a host vsock peer"));
+// CLI code writes to bounded streams, never to the agent's own stdout.
+// Only builds need a separate process for their inherited stdio and helpers.
+async fn execute(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
+    if matches!(cmd, Command::Build(_)) {
+        return build(stream, cmd).await;
     }
-    let fd = io::stdin().as_fd().try_clone_to_owned()?;
-    // SAFETY: an owned connected stream socket. Only use stream I/O.
-    let raw = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd.into_raw_fd()) };
-    raw.set_nonblocking(true)?;
-    let mut stream = UnixStream::from_std(raw)?;
-    let request = timeout(Duration::from_secs(15), receive(&mut stream)).await??;
-    match request {
+    let foreground = matches!(&cmd, Command::Run(args) if !args.detach);
+    let (mut stdout, out) = tokio::io::duplex(16384);
+    let (mut stderr, err) = tokio::io::duplex(16384);
+    let (interrupt, stop) = tokio::sync::oneshot::channel();
+    let mut interrupt = Some(interrupt);
+    let command = crate::dispatch(cmd, out, err, async {
+        let _ = stop.await;
+        Ok(())
+    });
+    tokio::pin!(command);
+    let mut response = None;
+    let (mut a, mut b) = (true, true);
+    let (mut buf, mut errors) = ([0; 16384], [0; 16384]);
+    while a || b || response.is_none() {
+        tokio::select! {
+            result = &mut command, if response.is_none() => response = Some(result),
+            n = stdout.read(&mut buf), if a => {
+                let n = n?;
+                a = n != 0;
+                if a { frame(&mut stream, STDOUT, &buf[..n]).await?; }
+            }
+            n = stderr.read(&mut errors), if b => {
+                let n = n?;
+                b = n != 0;
+                if b { frame(&mut stream, STDERR, &errors[..n]).await?; }
+            }
+            signal = stream.read_u8(), if interrupt.is_some() => {
+                if let Some(sender) = interrupt.take() {
+                    let _ = sender.send(());
+                }
+                if !matches!(signal, Ok(3)) {
+                    // Let a foreground run stop and remove its container.
+                    if foreground && response.is_none() {
+                        drop((stdout, stderr));
+                        let _ = timeout(Duration::from_secs(15), &mut command).await;
+                    }
+                    return Err(Error::other("host disconnected"));
+                }
+                if !foreground {
+                    return frame(&mut stream, EXIT, &[130]).await;
+                }
+            }
+        }
+    }
+    let code = match response.unwrap() {
+        Ok(code) => code,
+        Err(e) => {
+            frame(&mut stream, STDERR, format!("masu: {e}\n").as_bytes()).await?;
+            1
+        }
+    };
+    frame(&mut stream, EXIT, &[code]).await
+}
+
+async fn handle(mut stream: UnixStream) -> io::Result<()> {
+    match timeout(Duration::from_secs(15), receive(&mut stream)).await?? {
         Request::Execute(command) => execute(stream, *command).await,
         Request::State => send(&mut stream, &state().await?).await,
         Request::Forward(port) => {
-            if port < 1024 || !state().await?.ports.contains(&port) {
-                return Err(Error::other("port is not published"));
-            }
-            let mut tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
-            tokio::io::copy_bidirectional(&mut stream, &mut tcp).await?;
+            let mut proxy = masu_oci::client::forward_port(port)
+                .await
+                .map_err(Error::other)?;
+            tokio::io::copy_bidirectional(&mut stream, &mut proxy).await?;
             Ok(())
         }
+    }
+}
+
+fn listener() -> io::Result<AsyncFd<OwnedFd>> {
+    // Accept=no provides a single systemd activation descriptor on fd 3.
+    if std::env::var("LISTEN_PID").ok().as_deref() != Some(&std::process::id().to_string())
+        || std::env::var("LISTEN_FDS").as_deref() != Ok("1")
+    {
+        return Err(Error::other("expected socket activation"));
+    }
+    // SAFETY: fd 3 is systemd's inherited listener. Check the actual address
+    // and set close-on-exec before accepting requests or spawning builders.
+    unsafe {
+        let mut addr: libc::sockaddr_vm = std::mem::zeroed();
+        let mut len = std::mem::size_of_val(&addr) as libc::socklen_t;
+        if libc::getsockname(3, (&raw mut addr).cast(), &mut len) != 0
+            || len as usize != std::mem::size_of_val(&addr)
+            || addr.svm_family as i32 != libc::AF_VSOCK
+            || addr.svm_port != 4050
+        {
+            return Err(Error::other("expected the Masu vsock listener"));
+        }
+        if libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) < 0
+            || libc::fcntl(3, libc::F_SETFL, libc::O_NONBLOCK) < 0
+        {
+            return Err(Error::last_os_error());
+        }
+        Ok(AsyncFd::register(OwnedFd::from_raw_fd(3))?)
+    }
+}
+
+fn accept(listener: &OwnedFd) -> io::Result<Option<UnixStream>> {
+    // SAFETY: accept4 initializes the peer and returns a new owned descriptor.
+    let (fd, peer, len) = unsafe {
+        let mut peer: libc::sockaddr_vm = std::mem::zeroed();
+        let mut len = std::mem::size_of_val(&peer) as libc::socklen_t;
+        let fd = libc::accept4(
+            listener.as_raw_fd(),
+            (&raw mut peer).cast(),
+            &mut len,
+            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+        );
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        (std::os::unix::net::UnixStream::from_raw_fd(fd), peer, len)
+    };
+    if len as usize != std::mem::size_of_val(&peer)
+        || peer.svm_family as i32 != libc::AF_VSOCK
+        || peer.svm_cid != libc::VMADDR_CID_HOST
+    {
+        return Ok(None);
+    }
+    // Only byte-stream I/O is used on the connected vsock.
+    UnixStream::from_std(fd).map(Some)
+}
+
+pub(super) async fn serve() -> io::Result<()> {
+    let listener = listener()?;
+    let mut clients = JoinSet::new();
+    LocalSet::new().run_until(async {
+        loop {
+            tokio::select! {
+                Some(_) = clients.join_next(), if !clients.is_empty() => {},
+                ready = listener.readable(), if clients.len() < 256 => {
+                    match ready?.try_io(|fd| accept(fd.get_ref())) {
+                        Ok(Ok(Some(stream))) => { clients.spawn_local(handle(stream)); }
+                        Ok(Ok(None)) | Err(_) => {}
+                        Ok(Err(e)) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {}
+                        Ok(Err(e)) => return Err(e),
+                    }
+                }
+            }
+        }
+    }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn agent_replies_to_failed_commands_and_keeps_stderr_separate() {
+        let (server, mut host) = UnixStream::pair().unwrap();
+        let request = Command::Pull {
+            image: "INVALID IMAGE".into(),
+        };
+        let read = async {
+            assert_eq!(host.read_u8().await.unwrap(), STDERR);
+            assert!(read_bytes(&mut host).await.unwrap().starts_with(b"masu: "));
+            assert_eq!(host.read_u8().await.unwrap(), EXIT);
+            assert_eq!(read_bytes(&mut host).await.unwrap(), vec![1]);
+        };
+        timeout(Duration::from_secs(3), async {
+            let (result, ()) = tokio::join!(execute(server, request), read);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

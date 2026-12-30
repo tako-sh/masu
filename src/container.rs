@@ -6,7 +6,8 @@ use masu_oci::{
     service::{PublishedPort, Service},
 };
 use serde_json::Value;
-use std::{io::Read, process::ExitCode};
+use std::{fmt::Write, io::Read};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 
 fn is_id(s: &str) -> bool {
@@ -45,7 +46,12 @@ fn default_name() -> Result<String> {
     Ok(format!("masu-{}", hex::encode(bytes)))
 }
 
-pub async fn run(args: RunArgs) -> Result<ExitCode> {
+pub async fn run(
+    args: RunArgs,
+    mut stdout: impl AsyncWrite + Unpin,
+    stderr: impl AsyncWrite + Unpin,
+    interrupt: impl Future<Output = std::io::Result<()>>,
+) -> Result<u8> {
     let name = match args.name {
         Some(name) => name,
         None => default_name()?,
@@ -87,14 +93,15 @@ pub async fn run(args: RunArgs) -> Result<ExitCode> {
         return Err(format!("starting {name} ({id}): {err}").into());
     }
     if args.detach {
-        println!("{id}");
-        return Ok(ExitCode::SUCCESS);
+        stdout.write_all(format!("{id}\n").as_bytes()).await?;
+        stdout.flush().await?;
+        return Ok(0);
     }
     let (done, finished) = watch::channel(false);
     let wait = async {
         let exit = tokio::select! {
             status=client::wait(&id)=>status,
-            signal=tokio::signal::ctrl_c()=>async {
+            signal=interrupt=>async {
                 signal.map_err(|e|e.to_string())?;
                 client::stop(&id,10).await?;
                 client::wait(&id).await
@@ -103,19 +110,24 @@ pub async fn run(args: RunArgs) -> Result<ExitCode> {
         done.send_replace(true);
         exit
     };
-    let (exit, printed) = tokio::join!(wait, logs(&id, finished));
+    let (exit, printed) = tokio::join!(wait, logs(&id, finished, stdout, stderr));
     let exit = exit?;
     if args.rm {
         client::remove(&id).await?;
     }
     printed?;
-    Ok(ExitCode::from(u8::try_from(exit).unwrap_or(1)))
+    Ok(u8::try_from(exit).unwrap_or(1))
 }
 
-pub async fn logs(id: &str, finished: watch::Receiver<bool>) -> Result<()> {
+pub async fn logs(
+    id: &str,
+    finished: watch::Receiver<bool>,
+    stdout: impl AsyncWrite + Unpin,
+    stderr: impl AsyncWrite + Unpin,
+) -> Result<()> {
     tokio::try_join!(
-        client::copy_log(id, false, tokio::io::stdout(), finished.clone()),
-        client::copy_log(id, true, tokio::io::stderr(), finished)
+        client::copy_log(id, false, stdout, finished.clone()),
+        client::copy_log(id, true, stderr, finished)
     )?;
     Ok(())
 }
@@ -138,13 +150,15 @@ pub async fn id(key: &str) -> Result<String> {
     resolve(&client::list(&[]).await?, key)
 }
 
-pub async fn list(all: bool) -> Result<()> {
+pub async fn list(all: bool) -> Result<String> {
+    let mut output = String::new();
     let mut tasks = client::list(&[]).await?;
     tasks.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    println!(
+    writeln!(
+        output,
         "{:<12}  {:<20}  {:<12}  {:<24}  PORTS",
         "ID", "NAME", "STATE", "IMAGE"
-    );
+    )?;
     for task in tasks {
         if !all && task["running"] != true {
             continue;
@@ -160,16 +174,17 @@ pub async fn list(all: bool) -> Result<()> {
             .as_str()
             .or_else(|| task["image"].as_str())
             .unwrap_or("-");
-        println!(
+        writeln!(
+            output,
             "{:<12.12}  {:<20}  {:<12}  {:<24}  {}",
             task["id"].as_str().unwrap_or_default(),
             task["name"].as_str().unwrap_or_default(),
             task["state"].as_str().unwrap_or_default(),
             image,
             ports
-        );
+        )?;
     }
-    Ok(())
+    Ok(output)
 }
 
 #[cfg(test)]

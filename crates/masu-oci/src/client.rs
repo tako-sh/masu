@@ -111,6 +111,20 @@ pub async fn probe_tcp(id: &str, host_port: u16) -> Result<bool, String> {
 pub async fn list(labels: &[String]) -> Result<Vec<Value>, String> {
     call(Request::List(labels.to_vec())).await
 }
+/// Minimal state for the VM controller. Never serialize the task inventory.
+pub async fn machine_state() -> Result<(usize, Vec<u16>), String> {
+    call(Request::MachineState).await
+}
+
+/// Open a stream to a published loopback port through its current lease.
+pub async fn forward_port(port: u16) -> Result<UnixStream, String> {
+    let mut socket = connect(&Request::ForwardPort(port)).await?;
+    protocol::receive::<Reply>(&mut socket)
+        .await
+        .map_err(error)??;
+    Ok(socket)
+}
+
 pub async fn inspect_image(reference: &str) -> Result<Value, String> {
     call(Request::Image(reference.into())).await
 }

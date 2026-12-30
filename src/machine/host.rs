@@ -88,7 +88,7 @@ async fn connect(dir: &Path) -> io::Result<UnixStream> {
                     "machine failed to boot, see ~/.masu/machine.log",
                 ));
             }
-            sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(15)).await;
         }
     })
     .await
@@ -428,7 +428,7 @@ pub(super) async fn serve() -> io::Result<()> {
     let ready = async {
         timeout(BOOT, async {
             while state().await.is_err() {
-                sleep(Duration::from_millis(200)).await;
+                sleep(Duration::from_millis(35)).await;
             }
         })
         .await?;

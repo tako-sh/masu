@@ -1,4 +1,5 @@
 """Exercise the same guest vsock endpoint used by Virtualization.framework."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import socket
 import struct
@@ -55,4 +56,30 @@ except RuntimeError as error:
         raise
 else:
     sys.exit("Expected missing container to fail")
+# A slow first frame cannot block other clients of the long-lived agent.
+with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as slow:
+    slow.connect((73, 4050))
+    slow.sendall(b"\0")
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        replies = list(pool.map(command, [{"Ps": {"all": False}}] * 12))
+        assert all(b"PORTS" in reply for reply in replies)
+
+# Test a live port end-to-end, including removal of the forwarding lease.
+web = dict(run, detach=True, rm=False, name="web", publish=[[18081, 8080]],
+           command=["/probe", "ready"])
+assert len(command({"Run": web}).strip()) == 64
+with connect("State") as sock, sock.makefile("rb") as reader:
+    assert json.loads(payload(reader)) == {"containers": 1, "ports": [18081]}
+with connect({"Forward": 18081}) as sock, sock.makefile("rb") as reader:
+    sock.sendall(b"GET / HTTP/1.0\r\n\r\n")
+    assert reader.read().endswith(b"ready")
+command({"Stop": {"container": "web", "time": 1}})
+command({"Rm": {"container": "web"}})
+with connect("State") as sock, sock.makefile("rb") as reader:
+    assert json.loads(payload(reader)) == {"containers": 0, "ports": []}
+with connect({"Forward": 18081}) as sock:
+    try:
+        assert sock.recv(1) == b""
+    except ConnectionResetError:
+        pass
 print("Guest bridge verified")

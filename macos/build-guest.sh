@@ -34,6 +34,11 @@ unshare --mount --propagation private bash -ec '
     mount --bind /dev "$root/dev"
     chroot "$root" apt-get update -qq
     chroot "$root" apt-get install --no-install-recommends -y "$@"
+    # Only the Virtio disk and ext4 are needed to reach the root filesystem.
+    # Keep the distribution kernel and its other modules on disk.
+    echo MODULES=list >"$root/etc/initramfs-tools/conf.d/masu"
+    printf "%s\n" virtio_pci virtio_mmio virtio_blk ext4 >>"$root/etc/initramfs-tools/modules"
+    chroot "$root" update-initramfs -u -k all
 ' guest "$root" "${packages[@]}"
 rm "$root/usr/sbin/policy-rc.d"
 curl -fLSs --retry 3 https://github.com/opencontainers/umoci/releases/download/v0.6.0/umoci.linux.arm64 -o "$temp/umoci"

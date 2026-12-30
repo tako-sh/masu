@@ -38,9 +38,34 @@ fn error(e: io::Error) -> String {
 struct Inventory {
     tasks: HashMap<String, Arc<Instance>>,
     names: HashMap<String, String>,
+    published: HashMap<u16, (String, u16)>,
     // Do not recycle a task slot or collect any image while its ownership
     // is uncertain. Other verified tasks can still be inspected and stopped.
     quarantine: std::collections::HashSet<String>,
+}
+
+impl Inventory {
+    fn register(&mut self, item: Arc<Instance>) {
+        for port in &item.ports {
+            if port.peer_address.is_none() && port.host >= 1024 {
+                self.published
+                    .insert(port.host, (item.id.clone(), port.target));
+            }
+        }
+        self.tasks.insert(item.id.clone(), item);
+    }
+
+    fn unpublish(&mut self, item: &Instance) {
+        for port in &item.ports {
+            if self
+                .published
+                .get(&port.host)
+                .is_some_and(|(owner, _)| owner == &item.id)
+            {
+                self.published.remove(&port.host);
+            }
+        }
+    }
 }
 
 struct Runtime {
@@ -283,6 +308,7 @@ impl Runtime {
         if record.exists() {
             fs::remove_file(record).map_err(error)?;
         }
+        self.inventory.lock().unwrap().unpublish(&item);
         if let Err(error) = self.clean(id, &item.bundle).await {
             self.quarantine(id, &item.bundle, Some(&item.record.spec.name));
             return Err(error);
@@ -413,11 +439,7 @@ impl Runtime {
             })
             .await
             .map_err(|_| "OCI preparation failed")??;
-            self.inventory
-                .lock()
-                .unwrap()
-                .tasks
-                .insert(id.clone(), item);
+            self.inventory.lock().unwrap().register(item);
             Ok(id.clone())
         }
         .await;
@@ -464,11 +486,7 @@ impl Runtime {
         let status = item.task.adopt().await?;
         item.recover_monitor(&status)?;
 
-        self.inventory
-            .lock()
-            .unwrap()
-            .tasks
-            .insert(id.to_owned(), item);
+        self.inventory.lock().unwrap().register(item);
         Ok(())
     }
 
@@ -581,6 +599,18 @@ impl Runtime {
                         && status.pid == pid,
                 ));
             }
+            Request::MachineState => {
+                let inv = self.inventory.lock().unwrap();
+                return Ok(json!((
+                    inv.tasks.len()
+                        + inv
+                            .quarantine
+                            .iter()
+                            .filter(|id| !inv.tasks.contains_key(*id))
+                            .count(),
+                    inv.published.keys().collect::<Vec<_>>()
+                )));
+            }
             Request::List(labels) => {
                 return Ok(Value::Array(
                     self.snapshot()
@@ -623,7 +653,9 @@ impl Runtime {
                     json!({"exit_code":result.status.code().unwrap_or(-1),"stdout":String::from_utf8_lossy(&result.stdout),"stderr":String::from_utf8_lossy(&result.stderr)}),
                 );
             }
-            Request::Assets(..) | Request::GcInstalls(_) => unreachable!(),
+            Request::Assets(..) | Request::GcInstalls(_) | Request::ForwardPort(_) => {
+                unreachable!()
+            }
         }
         Ok(Value::Null)
     }
@@ -635,6 +667,44 @@ impl Runtime {
             .collect()
     }
 
+    // The VM guest can only target a loopback port published by a live task.
+    // Resolve targets in the owner namespace, bypassing a second TCP proxy.
+    async fn forward(&self, stream: &mut UnixStream, port: u16) -> io::Result<()> {
+        let published = || {
+            let inventory = self.inventory.lock().unwrap();
+            let (id, target) = inventory.published.get(&port)?;
+            Some((inventory.tasks.get(id)?.clone(), *target))
+        };
+        let unavailable = Reply::Err("port is not published".into());
+        let Some((item, target)) = published() else {
+            return protocol::send(stream, &unavailable).await;
+        };
+        let mut lifecycle = {
+            let _guard = item.control.lock().await;
+            if !item.task.inspect().running
+                || !published().is_some_and(|(current, _)| Arc::ptr_eq(&current, &item))
+            {
+                return protocol::send(stream, &unavailable).await;
+            }
+            item.lifecycle.subscribe()
+        };
+        tokio::select! {
+            biased;
+            _ = lifecycle.changed() => Ok(()),
+            result = async {
+                let Ok(Ok(mut upstream)) = tokio::time::timeout(
+                    Duration::from_secs(5), tokio::net::TcpStream::connect((item.ip,target))
+                ).await else {
+                    return protocol::send(stream,&unavailable).await;
+                };
+                upstream.set_nodelay(true)?;
+                protocol::send(stream,&Reply::Ok(Value::Null)).await?;
+                tokio::io::copy_bidirectional(stream,&mut upstream).await?;
+                Ok(())
+            } => result
+        }
+    }
+
     async fn connection(&self, mut stream: UnixStream) -> io::Result<()> {
         protocol::check_peer(&stream)?;
         let request = tokio::time::timeout(
@@ -642,6 +712,9 @@ impl Runtime {
             protocol::receive::<Request>(&mut stream),
         )
         .await??;
+        if let Request::ForwardPort(port) = request {
+            return self.forward(&mut stream, port).await;
+        }
         if let Request::GcInstalls(pins) = request {
             let trash = match self.gc_installs(pins).await {
                 Ok(trash) => trash,

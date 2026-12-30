@@ -50,29 +50,64 @@ fn finish(result: Result<ExitCode>) -> ExitCode {
 
 #[cfg(target_os = "linux")]
 async fn run(command: Command) -> Result<ExitCode> {
+    use tokio::io;
+    let status = dispatch(command, io::stdout(), io::stderr(), tokio::signal::ctrl_c()).await?;
+    Ok(status.into())
+}
+
+// The guest bridge supplies per-request output streams and cancellation.
+// Normal Linux invocations use the exact same command handlers.
+#[cfg(target_os = "linux")]
+async fn dispatch(
+    command: Command,
+    mut stdout: impl tokio::io::AsyncWrite + Unpin,
+    mut stderr: impl tokio::io::AsyncWrite + Unpin,
+    interrupt: impl Future<Output = std::io::Result<()>>,
+) -> Result<u8> {
     use container::id;
+    use tokio::io::AsyncWriteExt;
     match command {
         Command::Build(args) => build::run(args).await?,
-        Command::Pull { image } => println!("{}", container::pull(&image).await?),
-        Command::Run(args) => return container::run(args).await,
-        Command::Ps { all } => container::list(all).await?,
+        Command::Pull { image } => {
+            stdout
+                .write_all(format!("{}\n", container::pull(&image).await?).as_bytes())
+                .await?
+        }
+        Command::Run(args) => return container::run(args, stdout, stderr, interrupt).await,
+        Command::Ps { all } => {
+            stdout
+                .write_all(container::list(all).await?.as_bytes())
+                .await?
+        }
         Command::Inspect { container } => {
             let info = client::inspect(&id(&container).await?).await?;
-            println!("{}", serde_json::to_string_pretty(&info)?);
+            stdout
+                .write_all(format!("{}\n", serde_json::to_string_pretty(&info)?).as_bytes())
+                .await?;
         }
         Command::Logs { container } => {
-            container::logs(&id(&container).await?, tokio::sync::watch::channel(true).1).await?
+            container::logs(
+                &id(&container).await?,
+                tokio::sync::watch::channel(true).1,
+                &mut stdout,
+                &mut stderr,
+            )
+            .await?
         }
         Command::Exec { container, command } => {
             let output = client::exec(&id(&container).await?, &command, vec![]).await?;
-            print!("{}", output["stdout"].as_str().unwrap_or_default());
-            eprint!("{}", output["stderr"].as_str().unwrap_or_default());
-            return Ok(ExitCode::from(
-                output["exit_code"]
-                    .as_u64()
-                    .and_then(|v| v.try_into().ok())
-                    .unwrap_or(1),
-            ));
+            stdout
+                .write_all(output["stdout"].as_str().unwrap_or_default().as_bytes())
+                .await?;
+            stdout.flush().await?;
+            stderr
+                .write_all(output["stderr"].as_str().unwrap_or_default().as_bytes())
+                .await?;
+            stderr.flush().await?;
+            return Ok(output["exit_code"]
+                .as_u64()
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or(1));
         }
         Command::Start { container } => client::start(&id(&container).await?).await?,
         Command::Stop { container, time } => client::stop(&id(&container).await?, time).await?,
@@ -85,5 +120,6 @@ async fn run(command: Command) -> Result<ExitCode> {
             client::remove(&id).await?;
         }
     }
-    Ok(ExitCode::SUCCESS)
+    stdout.flush().await?;
+    Ok(0)
 }

@@ -73,8 +73,8 @@ pub(crate) fn internal() -> Option<crate::Result<std::process::ExitCode>> {
     let arg = std::env::args_os().nth(1)?;
     #[cfg(target_os = "linux")]
     if arg == "__masu-child" {
-        // A separate process lets the guest frame stdout and stderr without
-        // buffering a build or merging binary logs. No secrets on argv.
+        // The build helper can stream its inherited stdout and stderr without
+        // redirecting the shared agent’s descriptors. No secrets on argv.
         return Some(
             serde_json::from_reader(std::io::stdin().take(MAX_FRAME as u64))
                 .map_err(Into::into)

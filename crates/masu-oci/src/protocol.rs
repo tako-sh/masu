@@ -22,6 +22,8 @@ pub(crate) enum Request {
         host_port: u16,
     },
     List(Vec<String>),
+    MachineState,
+    ForwardPort(u16),
     Import(PathBuf, String),
     Pull(String, Option<String>),
     Tag(String, String),
