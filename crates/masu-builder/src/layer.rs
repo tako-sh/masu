@@ -6,7 +6,7 @@ use std::io::Write;
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::tarwrite::{Entry, EntryKind, HashingWriter, TarWriter};
 use crate::unpack::IdMap2;
@@ -112,7 +112,6 @@ fn scan_dir(root: &Path, rel: &str, out: &mut Snapshot, depth: u32) -> Result<()
 
 pub struct TarBuilder {
     writer: TarWriter<HashingWriter<File>>,
-    path: PathBuf,
 }
 
 impl TarBuilder {
@@ -127,7 +126,6 @@ impl TarBuilder {
             .open(path)?;
         Ok(Self {
             writer: TarWriter::new(HashingWriter::new(file)),
-            path: path.to_path_buf(),
         })
     }
 
@@ -135,14 +133,17 @@ impl TarBuilder {
         &mut self.writer
     }
 
+    /// Finalize the stream for a cache lookup. Sync the file before consuming
+    /// its contents, or discard it when the stored layer already matches.
+    pub fn finish_scratch(self) -> Result<(String, File, u64)> {
+        let (file, digest, length) = self.writer.finish()?.finish();
+        Ok((format!("sha256:{}", hex::encode(digest)), file, length))
+    }
+
     pub fn finish(self) -> Result<String> {
-        let hashing = self.writer.finish()?;
-        let (mut file, digest, _length) = hashing.finish();
-        file.flush()?;
+        let (id, file, _) = self.finish_scratch()?;
         file.sync_data()?;
-        drop(file);
-        let _ = self.path;
-        Ok(format!("sha256:{}", hex::encode(digest)))
+        Ok(id)
     }
 }
 

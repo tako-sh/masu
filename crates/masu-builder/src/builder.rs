@@ -1718,15 +1718,13 @@ impl<'a> Engine<'a> {
                 "COPY failed: no source files were copied (sources may be excluded by .dockerignore)",
             ));
         }
-        let diff_id = builder.finish()?;
+        let (diff_id, scratch, length) = builder.finish_scratch()?;
         // A new tar can conflict with existing paths even if the COPY
         // destination hasn't changed. Only defer a previously validated merge.
         // Local COPY always walks the current context. A content receipt
         // covers the normalized tar (including paths, ownership and modes)
         // and its exact parents. Avoid keeping blobs for tiny file edits.
-        let reuse = !self.opts.no_cache
-            && copy_key.is_none()
-            && fs::metadata(&tar_path)?.len() >= 128 * 1024;
+        let reuse = !self.opts.no_cache && copy_key.is_none() && length >= 128 * 1024;
         let compressed =
             reuse.then(|| self.filesystem_key(stage, json!(["copy-content-v1", diff_id])));
         if let Some(key) = &compressed
@@ -1735,10 +1733,12 @@ impl<'a> Engine<'a> {
             && layer.is_zstd()
             && self.store.verify_blob(&layer)
         {
-            self.append_layer(stage, layer, false, Some(&tar_path))?;
+            self.append_layer(stage, layer, false, None)?;
             self.record_history(stage, if is_add { "add" } else { "copy" }, true);
             return Ok(());
         }
+        scratch.sync_data()?;
+        drop(scratch);
         let validation =
             (!self.opts.no_cache && stage.base_count > 0 && copy_key.is_none() && !reuse)
                 .then(|| self.filesystem_key(stage, json!(["copy-merge-v0", diff_id])));
