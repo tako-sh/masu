@@ -1,0 +1,59 @@
+name: Bencher COPY
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency: bencher-copy
+
+jobs:
+  copy:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    environment: benchmarks
+    timeout-minutes: 20
+    env:
+      IMAGE: registry.bencher.dev/roka:copy-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Retrieve the tested Linux binary for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh run list --workflow ci.yml --branch master --commit "$GITHUB_SHA" --status success \
+            --json databaseId,event --jq 'map(select(.event == "push" or .event == "workflow_dispatch"))[0].databaseId // empty')
+          test -n "$run" || { echo "::error::Run master CI for this commit first"; exit 1; }
+          gh run download "$run" -n linux-amd64 -D dist
+          (cd dist && sha256sum -c *.tar.gz.sha256)
+          mkdir bench
+          tar -xzf dist/*.tar.gz --strip-components=1 -C bench --wildcards '*/roka'
+      - name: Package the offline benchmark
+        run: |
+          cc -O2 benchmarks/build-time.c -o bench/timer
+          cp benchmarks/builder.py bench/
+          docker build --provenance=false -t "$IMAGE" -f - bench <<'EOF'
+          FROM python:3.12-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+          COPY builder.py timer roka /bench/
+          ENTRYPOINT ["python3", "/bench/builder.py", "--timer", "/bench/timer", "--bencher", "/bench/roka"]
+          EOF
+      - name: Install Bencher CLI
+        run: |
+          curl -fsSL --retry 3 https://github.com/bencherdev/bencher/releases/download/v0.6.24/bencher-v0.6.24-linux-x86-64 -o "$RUNNER_TEMP/bencher"
+          echo "115cedcb1f1591c9e39fa7b723ffd5036a97a58ecf69993be19fb99888a26c7d  $RUNNER_TEMP/bencher" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bencher"
+      - name: Run on Bencher hardware
+        env:
+          BENCHER_API_KEY: ${{ secrets.BENCHER_API_KEY }}
+          DOCKER_CONFIG: ${{ runner.temp }}/bencher-docker
+        run: |
+          : "${BENCHER_API_KEY:?Set the Bencher project key in the benchmarks environment}"
+          echo "$BENCHER_API_KEY" | docker login registry.bencher.dev -u roka --password-stdin
+          docker push "$IMAGE"
+          "$RUNNER_TEMP/bencher" run --project roka --branch master --hash "$GITHUB_SHA" \
+            --testbed bencher-linux-amd64 --image "$IMAGE" --job-timeout 300 --adapter json \
+            --threshold-measure latency --threshold-metric median --threshold-test percentage \
+            --threshold-max-sample-size 1 --threshold-upper-boundary 0.20

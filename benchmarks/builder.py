@@ -129,6 +129,21 @@ def measure(root, timer, binaries, args, files):
     return {"medians": medians, "samples": samples}
 
 
+def bencher(output):
+    """BMF v1 uses nanoseconds for latency and bytes for peak memory."""
+    results = {}
+    for name, size in (("tree", "files"), ("file", "mib")):
+        results[f"copy-{name}"] = [{
+            "parameters": {size: output[size], "mode": row["mode"], "multi": output["multi"],
+                           "seed_steps": output["seed_steps"]},
+            "measures": {
+                "latency": {"median": round(row["ms"] * 1_000_000)},
+                "peak-memory": {"median": round(row["rss_mib"] * 1024 ** 2)},
+            },
+        } for row in output[name]["medians"]]
+    return results
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", nargs="+", type=Path)
@@ -142,16 +157,21 @@ if __name__ == "__main__":
                         help="also measure warm hits with a second build lease held")
     parser.add_argument("--revisit", action="store_true",
                         help="also alternate between the last two directory revisions")
+    parser.add_argument("--timer", help="precompiled build-time.c for hosts without a compiler")
+    parser.add_argument("--bencher", action="store_true", help="emit BMF v1 for a single binary")
     args = parser.parse_args()
+    if args.bencher and len(args.binaries) != 1:
+        parser.error("--bencher requires exactly one binary")
     if min(args.files, args.mib, args.rounds) < 1 or args.seed_steps < 0:
         parser.error("Use positive sizes and rounds, and a nonnegative step count")
     binaries = [str(p.resolve(strict=True)) for p in args.binaries]
     output = dict(vars(args), binaries=binaries)
     with tempfile.TemporaryDirectory(prefix="roka-copy-") as scratch:
         directory = Path(scratch)
-        timer = directory / "timer"
-        subprocess.run(["cc", "-O2", Path(__file__).with_name("build-time.c"), "-o", timer],
-                       check=True)
+        timer = args.timer or directory / "timer"
+        if not args.timer:
+            subprocess.run(["cc", "-O2", Path(__file__).with_name("build-time.c"), "-o", timer],
+                           check=True)
         output["tree"] = measure(directory / "tree", timer, binaries, args, args.files)
         output["file"] = measure(directory / "file", timer, binaries, args, 0)
-    print(json.dumps(output, indent=2))
+    print(json.dumps(bencher(output) if args.bencher else output, indent=2))

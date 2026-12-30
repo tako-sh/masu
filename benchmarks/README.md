@@ -1,5 +1,13 @@
 # Benchmarks
 
+## Bencher COPY
+
+After CI passes on master, [run Bencher COPY](https://github.com/tako-sh/roka/actions/workflows/bencher.yml) manually or use `gh workflow run bencher.yml --ref master`. GitHub packages that commit’s tested Linux binary and authenticates with the `BENCHER_API_KEY` project key in the `benchmarks` environment. Rerun CI if the artifact has expired.
+
+[Bencher](https://bencher.dev/perf/roka) runs the offline COPY trials on its x86-64 hardware. It tracks median latency and peak RSS over 11 trials after two warmups for each case (warm and edited, 8,192 files and one 4 MiB file). A median latency increase over 20% from the previous run flags a regression for review.
+
+## Linux comparison
+
 Choose a branch or tag in [Run workflow](https://github.com/tako-sh/roka/actions/workflows/benchmarks.yml) and select `timing`, `memory` or `all`. The workflow builds that exact revision once in release mode. It never runs on a push or PR.
 
 ```sh
