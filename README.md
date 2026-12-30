@@ -4,7 +4,7 @@
 
 Masu is a fast, lightweight container engine written in Rust. Build OCI images from Dockerfiles and run rootless containers without Docker or Podman.
 
-It's still experimental. Masu currently runs on Linux (amd64 and arm64) and supports a subset of Dockerfile instructions.
+Masu is experimental. Releases run on Linux (amd64 and arm64). There’s also an [Apple Silicon preview](macos). The builder supports a subset of Dockerfile instructions.
 
 [Get started](#install) · [Runtime setup](systemd/README.md) · [Releases](https://github.com/tako-sh/masu/releases)
 
