@@ -4,5 +4,8 @@ Wants=roka-runtime.service
 After=roka-runtime.service
 
 [Service]
+# vsock can accept the first command before DHCP configures the VM.
+# Bound the wait and allow local images to work offline.
+ExecStartPre=-/usr/lib/systemd/systemd-networkd-wait-online --any --ipv4 --operational-state=routable --timeout=3
 ExecStart=/usr/local/bin/roka __roka-guest
 Restart=on-failure

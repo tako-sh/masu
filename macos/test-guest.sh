@@ -19,6 +19,7 @@ findmnt -t virtiofs /mnt/roka
 test -f /mnt/roka/project/probe
 findmnt /home
 as_user systemctl --user is-active roka-bridge.socket
+as_user systemctl --user start roka-bridge.service
 boot=$(cat /proc/sys/kernel/random/boot_id)
 if grep -qw roka.restore /proc/cmdline; then
     # The OS disk is fresh. Only /home survives the first boot.
@@ -35,6 +36,11 @@ if grep -qw roka.restore /proc/cmdline; then
     echo "Verified guest boot $previous -> $boot"
     echo ROKA_RESTORE_OK
 else
+    # A scratch-only build cannot detect missing DHCP, DNS or CA certificates.
+    ip -4 route show default | grep -q '^default '
+    grep -q '^nameserver ' /etc/resolv.conf
+    as_user timeout 90 roka build /mnt/roka/alpine -t registry-probe
+    as_user roka run --rm registry-probe cat /hello | grep -Fx 'hello from the Mac'
     as_user roka build /mnt/roka/project -t probe > /home/roka/image-id
     as_user roka run --rm probe | grep -E '^[0-9]+$'
     echo ROKA_SMOKE_OK
@@ -61,7 +67,9 @@ ExecStart=/bin/bash /smoke
 StandardOutput=journal+console
 StandardError=journal+console
 UNIT
-mkdir -p share/project
+mkdir -p share/project share/alpine
+printf 'FROM alpine:latest\nCOPY hello /hello\n' >share/alpine/Dockerfile
+echo 'hello from the Mac' >share/alpine/hello
 gcc -Os -static -s -o share/project/probe ../benchmarks/probe.c
 cp "$(command -v busybox)" share/project/busybox
 printf 'FROM scratch\nCOPY probe /probe\nCOPY busybox /busybox\nCMD ["/probe"]\n' >share/project/Dockerfile
