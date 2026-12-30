@@ -11,20 +11,20 @@ python3 benchmarks/readme.py target/bench/benchmarks.json
 
 The job summary shows medians. `benchmarks.json` includes the commit, versions, per-VM samples, `timing_ms` and `engine_pss_mib`. The last command refreshes the Performance section and all four SVG charts from a complete run. Review the changes before committing. The setup script installs system software on disposable GitHub-hosted runners.
 
-## Timing
+## Linux timing
 
 Three Ubuntu x86-64 VMs each preload the same local static probe. Masu and Podman run rootless. Docker and nerdctl run as root. Each round shuffles engine order. The first two trials are warmups, with trial -2 also reported separately for startup and run-rm. Warm medians and nearest-rank p95 pool the remaining samples across machines.
 
 - Startup measures CLI spawn to the first monotonic clock read inside the container. Run-rm includes the foreground CLI returning after exit. Engine startup and image loading are excluded. Masu service startup is measured separately.
 - HTTP checks a unique loopback response from a new container. Burst runs four concurrent run-rm calls. Exec runs inside an existing container.
-- Cached and rebuild time a tagged build with a BusyBox SHA-256 step over 4 MiB of deterministic input. Rebuild uses `--no-cache`. Each block ends by verifying the digest. Standalone nerdctl has no integrated builder.
+- Cached and rebuild time a tagged build with a BusyBox SHA-256 step over 4 MiB of deterministic input. Rebuild uses `--no-cache`. Each block ends by verifying the digest. The tree test builds 8,192 files and five uncached steps that edit, remove, link and move files. It verifies the final output. Standalone nerdctl has no integrated builder.
 
 After measuring, the first VM runs concurrent short commands twice with the same names and checks each exit code, stdout and stderr. It also checks isolation, DNS, port forwarding across a supervisor restart and immediate port reuse. A final test holds a network namespace open past removal, verifies that its link is down and checks that Linux reclaims the pair when the holder exits. These checks are outside the timed samples.
 
 The [Apple Silicon preview](../macos#measure-on-your-mac) has a separate benchmark that measures VM boot and end-to-end command latency from the Mac.
 
-## Memory
+## Linux memory
 
 Each engine gets three separate VMs. After a warmup, measure at 0, 1, 10 and 50 sleeping containers. Wait five seconds at each count, then collect five readings one second apart. Report the median of the three per-VM medians. Sum proportional resident memory from Linux smaps_rollup for daemons, shims and helpers. Record application probes separately. Kernel allocations and unmapped filesystem cache are excluded.
 
-The containers start sequentially. Concurrent starts and removals can keep up to four launch workers resident. These steady-state readings also exclude peak memory during builds. The builder stages up to 8 MiB of each `COPY` tar in memory and spills larger layers to disk.
+The containers start sequentially. A separate after-burst measurement keeps all 50 alive while four additional containers start and exit, then measures engine RAM again after five seconds. Concurrent starts and removals can keep up to four launch workers resident. These steady-state readings also exclude peak memory during builds. The builder stages up to 8 MiB of each `COPY` tar in memory and spills larger layers to disk.

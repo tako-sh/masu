@@ -20,7 +20,8 @@ ENGINES = {
     "Docker": ["docker"],
     "nerdctl": ["nerdctl"],
 }
-ROUNDS = {"run": 24, "http": 12, "burst": 8, "exec": 24, "cached": 10, "rebuild": 10}
+ROUNDS = {"run": 24, "http": 12, "burst": 8, "exec": 24, "cached": 10, "rebuild": 10, "tree": 3}
+BUILD_MODES = ("cached", "rebuild", "tree")
 clock = time.monotonic_ns
 
 
@@ -106,8 +107,9 @@ async def http_ready(engine, cli):
 
 
 def build(cli, mode):
-    flags = ["--no-cache"] if mode == "rebuild" else []
-    command = [*cli, "build", *flags, "--network", "none", "-t", BUILT, "context"]
+    flags = [] if mode == "cached" else ["--no-cache"]
+    context = "tree" if mode == "tree" else "context"
+    command = [*cli, "build", *flags, "--network", "none", "-t", BUILT, context]
     start = clock()
     finish(spawn(command), timeout=90)
     return {mode: clock() - start}
@@ -117,7 +119,7 @@ def measure(engine, mode):
     cli = ENGINES[engine]
     if mode == "http":
         return asyncio.run(http_ready(engine, cli))
-    if mode in ("cached", "rebuild"):
+    if mode in BUILD_MODES:
         return build(cli, mode)
     return run_probe(cli, mode)
 
@@ -148,6 +150,19 @@ def prepare_context():
         'RUN ["/bin/busybox","sh","-c","/bin/busybox sha256sum /data > /result"]\n'
         'CMD ["/bin/busybox","cat","/result"]\n'
     )
+    # Exercise successive filesystem changes with a large, mostly unchanged tree.
+    tree = Path("tree")
+    source = tree / "src"
+    source.mkdir(parents=True)
+    shutil.copy(root / "busybox", tree / "busybox")
+    for i in range(8192):
+        (source / str(i)).write_text(f"file-{i}\n")
+    steps = ["echo first > /result", "/bin/busybox rm /src/1",
+             "/bin/busybox ln /src/8191 /link", "/bin/busybox mv /src/2 /renamed",
+             "test ! -e /src/1 && test -f /renamed && /bin/busybox cat /link >> /result"]
+    (tree / "Dockerfile").write_text(
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY src/ /src/\n" +
+        "".join("RUN " + json.dumps(["/bin/busybox", "sh", "-c", s]) + "\n" for s in steps))
     return hashlib.sha256(data).hexdigest().encode()
 
 
@@ -157,7 +172,7 @@ def main():
     with open("results/samples.jsonl", "w", buffering=1) as f:
         for mode, count in ROUNDS.items():
             engines = list(ENGINES)
-            if mode in ("cached", "rebuild"):
+            if mode in BUILD_MODES:
                 # Docker covers BuildKit. Standalone containerd has no builder.
                 engines.remove("nerdctl")
             if mode == "exec":
@@ -177,10 +192,11 @@ def main():
                 for engine in engines:
                     control(engine, "stop", "-t", "2", "bench-hold")
                     control(engine, "rm", "bench-hold")
-            if mode in ("cached", "rebuild"):
+            if mode in BUILD_MODES:
                 for engine in engines:
                     output = control(engine, "run", "--rm", BUILT, "/bin/busybox", "cat", "/result")
-                    if output.split()[0] != expected:
+                    valid = output == b"first\nfile-8191" if mode == "tree" else output.split()[0] == expected
+                    if not valid:
                         raise ValueError(f"Incorrect result from {engine}: {output}")
 
 

@@ -1,4 +1,4 @@
-name: Benchmarks
+name: Linux benchmarks
 
 on:
   workflow_dispatch:

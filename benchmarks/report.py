@@ -6,7 +6,7 @@ from pathlib import Path
 from statistics import median
 import sys
 
-from compare import ENGINES, ROUNDS
+from compare import BUILD_MODES, ENGINES, ROUNDS
 from memory import COUNTS
 
 REPLICAS = range(1, 4)
@@ -25,7 +25,7 @@ def plan(suite):
 def timing_samples(rows, collected):
     expected = {(engine, mode, trial)
                 for engine in ENGINES for mode, count in ROUNDS.items()
-                if engine != "nerdctl" or mode not in ("cached", "rebuild")
+                if engine != "nerdctl" or mode not in BUILD_MODES
                 for trial in range(-2, count)}
     for row in rows:
         engine, mode, trial = row["engine"], row["mode"], row["trial"]
@@ -47,9 +47,12 @@ def timing_samples(rows, collected):
 
 
 def memory_samples(rows, collected, engine, replica):
-    readings = {count: {} for count in COUNTS}
+    readings = {str(count): {} for count in (*COUNTS, "after-burst")}
     for row in rows:
-        samples = readings[row["containers"]]
+        phase = row["phase"]
+        samples = readings[phase]
+        if row["containers"] != (COUNTS[-1] if phase == "after-burst" else int(phase)):
+            raise ValueError(row)
         if (row["engine"] != engine or row["replica"] != replica
                 or row["trial"] in samples
                 or sum(g["pss_kib"] for g in row["groups"].values()) != row["engine_kib"]):
@@ -88,7 +91,7 @@ def collect(suite, root):
         for engine, values in engines.items():
             engines[engine] = {"median": median(values), "vm_medians": values}
 
-    return {"commit": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
+    return {"platform": "linux-amd64", "commit": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
             "suite": suite, "timing_ms": timing, "engine_pss_mib": memory, "machines": machines}
 
 
@@ -96,7 +99,7 @@ def summary(report):
     for key, label in [("timing_ms", "Time in ms"), ("engine_pss_mib", "Engine PSS in MiB")]:
         if not report[key]:
             continue
-        print(f"### {label} (medians)\n")
+        print(f"### Linux · {label} (medians)\n")
         print("| Metric | " + " | ".join(ENGINES) + " |")
         print("|---|" + "---:|" * len(ENGINES))
         for metric, engines in report[key].items():

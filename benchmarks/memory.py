@@ -1,4 +1,5 @@
 """Measure engine processes on one disposable VM dedicated to one engine."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from collections import Counter
@@ -63,7 +64,14 @@ def main():
     running = 0
     summary = ["| Containers | Engine PSS (MiB) | Probe PSS (MiB) |", "|---:|---:|---:|"]
     with open("results/memory.jsonl", "w", buffering=1) as f:
-        for n in COUNTS:
+        for count in (*COUNTS, "after-burst"):
+            n = count
+            if count == "after-burst":
+                n = COUNTS[-1]
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    jobs = [pool.submit(run, "run", "--rm", IMAGE, "/probe") for _ in range(4)]
+                    if not all(job.result().isdigit() for job in jobs):
+                        raise RuntimeError("Burst probe failed")
             while running < n:
                 run("run", "-d", "--name", f"bench-{running}", IMAGE, "/probe", "hold")
                 running += 1
@@ -85,14 +93,14 @@ def main():
                     if groups.get(helper, {}).get("processes", 0) != n:
                         raise RuntimeError(f"Expected {n} instances of {helper} in {groups}")
                 total = sum(group["pss_kib"] for group in groups.values())
-                record = dict(engine=engine, replica=replica, containers=n, trial=trial,
+                record = dict(engine=engine, replica=replica, containers=n, phase=str(count), trial=trial,
                               engine_kib=total, app_kib=app["pss_kib"], groups=groups,
                               extra_processes=Counter(others) - Counter(before))
                 print(json.dumps(record), file=f)
                 print("MEMORY", json.dumps(record))
                 footprint.append(total / 1024)
                 payload.append(app["pss_kib"] / 1024)
-            summary.append(f"| {n} | {statistics.median(footprint):.3f} | {statistics.median(payload):.3f} |")
+            summary.append(f"| {count} | {statistics.median(footprint):.3f} | {statistics.median(payload):.3f} |")
     Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(summary) + "\n")
 
 
