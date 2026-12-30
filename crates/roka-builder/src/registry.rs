@@ -1,14 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use base64::Engine;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
+use reqwest::header::CONTENT_TYPE;
 use reqwest::{Client, Method, Response, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -56,163 +53,14 @@ impl From<&Layer> for Descriptor {
     }
 }
 
-#[derive(Clone, Debug)]
-struct Credentials {
-    auths: HashMap<String, (String, String)>,
-    cred_helpers: HashMap<String, String>,
-    creds_store: Option<String>,
-}
-
-impl Credentials {
-    fn load() -> Self {
-        let mut auths = HashMap::new();
-        let mut cred_helpers = HashMap::new();
-        let mut creds_store = None;
-        let path = std::env::var_os("DOCKER_CONFIG")
-            .filter(|v| !v.is_empty())
-            .map(|dir| std::path::PathBuf::from(dir).join("config.json"))
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|home| std::path::PathBuf::from(home).join(".docker/config.json"))
-            });
-        let Some(path) = path else {
-            return Self {
-                auths,
-                cred_helpers,
-                creds_store,
-            };
-        };
-        let Ok(bytes) = fs::read(&path) else {
-            return Self {
-                auths,
-                cred_helpers,
-                creds_store,
-            };
-        };
-        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-            return Self {
-                auths,
-                cred_helpers,
-                creds_store,
-            };
-        };
-        if let Some(entries) = value.get("auths").and_then(Value::as_object) {
-            for (key, entry) in entries {
-                let Some(auth) = entry.get("auth").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(auth) else {
-                    continue;
-                };
-                let Ok(text) = String::from_utf8(decoded) else {
-                    continue;
-                };
-                let Some((user, pass)) = text.split_once(':') else {
-                    continue;
-                };
-                auths.insert(
-                    normalize_auth_key(key),
-                    (user.to_string(), pass.to_string()),
-                );
-            }
-        }
-        if let Some(helpers) = value.get("credHelpers").and_then(Value::as_object) {
-            for (key, helper) in helpers {
-                if let Some(helper) = helper.as_str() {
-                    cred_helpers.insert(normalize_auth_key(key), helper.to_string());
-                }
-            }
-        }
-        creds_store = value
-            .get("credsStore")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        Self {
-            auths,
-            cred_helpers,
-            creds_store,
-        }
-    }
-
-    fn lookup(&self, registry: &str, endpoint: &str) -> Option<(String, String)> {
-        let candidates = [
-            registry.to_string(),
-            endpoint.to_string(),
-            format!("https://{registry}"),
-            format!("https://{endpoint}"),
-            if registry == "docker.io" || endpoint == "registry-1.docker.io" {
-                "https://index.docker.io/v1/".to_string()
-            } else {
-                String::new()
-            },
-            if registry == "docker.io" {
-                "index.docker.io".to_string()
-            } else {
-                String::new()
-            },
-        ];
-        for raw in candidates.iter().filter(|c| !c.is_empty()) {
-            let key = normalize_auth_key(raw);
-            if let Some(creds) = self.auths.get(&key) {
-                return Some(creds.clone());
-            }
-        }
-        let helper = candidates
-            .iter()
-            .filter(|c| !c.is_empty())
-            .find_map(|raw| self.cred_helpers.get(&normalize_auth_key(raw)))
-            .cloned()
-            .or_else(|| self.creds_store.clone())?;
-        let server = if registry == "docker.io" {
-            "https://index.docker.io/v1/"
-        } else {
-            registry
-        };
-        credential_helper(&helper, server)
-    }
-}
-
-fn normalize_auth_key(key: &str) -> String {
-    let trimmed = key.trim().trim_end_matches('/');
-    let without_scheme = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
-    if without_scheme.ends_with("/v1") {
-        without_scheme.trim_end_matches("/v1").to_string()
-    } else {
-        without_scheme.to_string()
-    }
-}
-
-fn credential_helper(helper: &str, server: &str) -> Option<(String, String)> {
-    let program = format!("docker-credential-{helper}");
-    let mut child = Command::new(program)
-        .arg("get")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(server.as_bytes());
-    }
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value: Value = serde_json::from_slice(&output.stdout).ok()?;
-    let username = value.get("Username")?.as_str()?.to_string();
-    let secret = value.get("Secret")?.as_str()?.to_string();
-    Some((username, secret))
-}
+mod auth;
+use auth::{AuthCache, Credentials};
 
 pub struct RegistryClient {
     client: Client,
     store: Store,
     credentials: Credentials,
-    tokens: Mutex<HashMap<String, String>>,
+    auth: AuthCache,
     downloads: tokio::sync::Semaphore,
     blobs: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -229,7 +77,7 @@ impl RegistryClient {
             client,
             store,
             credentials: Credentials::load(),
-            tokens: Mutex::new(HashMap::new()),
+            auth: AuthCache::default(),
             downloads: tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS),
             blobs: Mutex::default(),
         })
@@ -506,7 +354,16 @@ impl RegistryClient {
         accept: &str,
         scope: &str,
     ) -> Result<(Vec<u8>, String)> {
-        let response = self.get_auth(reference, url, Some(accept), scope).await?;
+        let response = self
+            .request(
+                reference,
+                Method::GET,
+                url,
+                &[("Accept", accept)],
+                &RequestBody::Empty,
+                scope,
+            )
+            .await?;
         let status = response.status();
         let content_type = header_string(&response, CONTENT_TYPE).unwrap_or_default();
         if status != StatusCode::OK {
@@ -609,7 +466,16 @@ impl RegistryClient {
             reference.repository,
             descriptor.digest
         );
-        let response = self.get_auth(reference, &url, None, &scope).await?;
+        let response = self
+            .request(
+                reference,
+                Method::GET,
+                &url,
+                &[],
+                &RequestBody::Empty,
+                &scope,
+            )
+            .await?;
         let status = response.status();
         if status != StatusCode::OK {
             return Err(BuildError::new(format!(
@@ -634,7 +500,11 @@ impl RegistryClient {
         use std::io::Write as _;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| {
-                BuildError::new(format!("download blob {}: {e}", descriptor.digest))
+                BuildError::new(format!(
+                    "download blob {}: {}",
+                    descriptor.digest,
+                    e.without_url()
+                ))
             })?;
             written = written.saturating_add(chunk.len() as u64);
             if written > descriptor.size {
@@ -664,140 +534,6 @@ impl RegistryClient {
         }
         self.store
             .install_blob_file(temp, &descriptor.digest, descriptor.size)
-    }
-
-    async fn get_auth(
-        &self,
-        reference: &ImageRef,
-        url: &str,
-        accept: Option<&str>,
-        scope: &str,
-    ) -> Result<Response> {
-        let token_key = format!("{}|{}", reference.api_endpoint(), scope);
-        let cached = self.tokens.lock().unwrap().get(&token_key).cloned();
-        if let Some(token) = cached {
-            let mut request = self
-                .client
-                .get(url)
-                .header(AUTHORIZATION, format!("Bearer {token}"));
-            if let Some(accept) = accept {
-                request = request.header(ACCEPT, accept);
-            }
-            let response = request
-                .send()
-                .await
-                .map_err(|e| BuildError::new(format!("registry request failed: {e}")))?;
-            if response.status() != StatusCode::UNAUTHORIZED {
-                return Ok(response);
-            }
-        }
-        let mut request = self.client.get(url);
-        if let Some(accept) = accept {
-            request = request.header(ACCEPT, accept);
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| BuildError::new(format!("registry request failed: {e}")))?;
-        if response.status() != StatusCode::UNAUTHORIZED {
-            return Ok(response);
-        }
-        let challenge = response
-            .headers()
-            .get(WWW_AUTHENTICATE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
-        let lower = challenge.to_ascii_lowercase();
-        if lower.starts_with("bearer ") {
-            let params = parse_challenge(&challenge);
-            let realm = params
-                .get("realm")
-                .ok_or_else(|| BuildError::new("registry did not provide a bearer realm"))?;
-            let service = params.get("service").cloned().unwrap_or_default();
-            let challenge_scope = params
-                .get("scope")
-                .cloned()
-                .unwrap_or_else(|| scope.to_string());
-            let token = self
-                .fetch_token(reference, realm, &service, &challenge_scope)
-                .await?;
-            self.tokens.lock().unwrap().insert(token_key, token.clone());
-            let mut retry = self
-                .client
-                .get(url)
-                .header(AUTHORIZATION, format!("Bearer {token}"));
-            if let Some(accept) = accept {
-                retry = retry.header(ACCEPT, accept);
-            }
-            return retry
-                .send()
-                .await
-                .map_err(|e| BuildError::new(format!("registry request failed: {e}")));
-        }
-        if lower.starts_with("basic")
-            && let Some((user, pass)) = self
-                .credentials
-                .lookup(&reference.registry, reference.api_endpoint())
-        {
-            let mut retry = self.client.get(url).basic_auth(user, Some(pass));
-            if let Some(accept) = accept {
-                retry = retry.header(ACCEPT, accept);
-            }
-            return retry
-                .send()
-                .await
-                .map_err(|e| BuildError::new(format!("registry request failed: {e}")));
-        }
-        Err(BuildError::new(format!(
-            "registry authentication required for {}",
-            reference.canonical_name()
-        )))
-    }
-
-    async fn fetch_token(
-        &self,
-        reference: &ImageRef,
-        realm: &str,
-        service: &str,
-        scope: &str,
-    ) -> Result<String> {
-        if !realm.starts_with("https://") {
-            return Err(BuildError::new("registry token endpoint must use HTTPS"));
-        }
-        let mut url = reqwest::Url::parse(realm)
-            .map_err(|_| BuildError::new("invalid registry token realm"))?;
-        url.query_pairs_mut().append_pair("service", service);
-        for item in scope.split_ascii_whitespace() {
-            url.query_pairs_mut().append_pair("scope", item);
-        }
-        let mut request = self.client.get(url);
-        if let Some((user, pass)) = self
-            .credentials
-            .lookup(&reference.registry, reference.api_endpoint())
-        {
-            request = request.basic_auth(user, Some(pass));
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| BuildError::new(format!("registry token request failed: {e}")))?;
-        if response.status() != StatusCode::OK {
-            return Err(BuildError::new(format!(
-                "registry authorization failed with HTTP {}",
-                response.status()
-            )));
-        }
-        let bytes = bounded_body(response, 1024 * 1024).await?;
-        let value: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| BuildError::new(format!("invalid registry token response: {e}")))?;
-        if let Some(token) = value.get("token").and_then(Value::as_str) {
-            return Ok(token.to_string());
-        }
-        if let Some(token) = value.get("access_token").and_then(Value::as_str) {
-            return Ok(token.to_string());
-        }
-        Err(BuildError::new("registry token response has no token"))
     }
 }
 
@@ -883,63 +619,14 @@ async fn bounded_body(response: Response, limit: u64) -> Result<Vec<u8>> {
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| BuildError::new(format!("read registry response: {e}")))?;
+        let chunk = chunk
+            .map_err(|e| BuildError::new(format!("read registry response: {}", e.without_url())))?;
         if bytes.len() as u64 + chunk.len() as u64 > limit {
             return Err(BuildError::new("registry response exceeded size limit"));
         }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
-}
-
-fn parse_challenge(header: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let rest = header
-        .split_once(' ')
-        .map(|(_, rest)| rest)
-        .unwrap_or(header);
-    let bytes = rest.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b',') {
-            i += 1;
-        }
-        let key_start = i;
-        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b',' && bytes[i] != b' ' {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            break;
-        }
-        let key = rest[key_start..i].trim().to_ascii_lowercase();
-        i += 1;
-        if i < bytes.len() && bytes[i] == b'"' {
-            i += 1;
-            let value_start = i;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    break;
-                }
-                i += 1;
-            }
-            let value = rest[value_start..i.min(rest.len())].replace("\\\"", "\"");
-            map.insert(key, value);
-            if i < bytes.len() {
-                i += 1;
-            }
-        } else {
-            let value_start = i;
-            while i < bytes.len() && bytes[i] != b',' {
-                i += 1;
-            }
-            map.insert(key, rest[value_start..i].trim().to_string());
-        }
-    }
-    map
 }
 
 fn registry_origin(endpoint: &str) -> String {
@@ -966,13 +653,13 @@ fn check_reported_digest(response: &Response, expected: &str) -> Result<()> {
     Ok(())
 }
 
-enum PushBody {
+enum RequestBody {
     Empty,
     Bytes(Vec<u8>),
     File(PathBuf, u64),
 }
 
-impl PushBody {
+impl RequestBody {
     async fn apply(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
         Ok(match self {
             Self::Empty => request,
@@ -1070,7 +757,7 @@ impl RegistryClient {
             uploads.push(self.upload_blob(
                 reference,
                 &image.config_id,
-                PushBody::Bytes(image.config_bytes.clone()),
+                RequestBody::Bytes(image.config_bytes.clone()),
                 &scope,
                 None,
             ));
@@ -1082,7 +769,7 @@ impl RegistryClient {
                     uploads.try_next().await?;
                 }
                 let source = sources.get(&layer.digest).map(|&base| (base, layer));
-                let body = PushBody::File(image.store.blob_path(&layer.digest), layer.size);
+                let body = RequestBody::File(image.store.blob_path(&layer.digest), layer.size);
                 uploads.push(self.upload_blob(reference, &layer.digest, body, &scope, source));
             }
             while uploads.try_next().await?.is_some() {}
@@ -1173,12 +860,12 @@ impl RegistryClient {
                 .append_pair("from", &source.repository);
             let scopes = format!("{scope} repository:{}:pull", source.repository);
             let response = self
-                .push_request(
+                .request(
                     reference,
                     Method::POST,
                     mount.as_str(),
                     &[],
-                    &PushBody::Empty,
+                    &RequestBody::Empty,
                     &scopes,
                 )
                 .await?;
@@ -1206,12 +893,12 @@ impl RegistryClient {
                 base.reference
             )));
         }
-        self.push_request(
+        self.request(
             reference,
             Method::POST,
             url.as_str(),
             &[],
-            &PushBody::Empty,
+            &RequestBody::Empty,
             scope,
         )
         .await
@@ -1221,19 +908,19 @@ impl RegistryClient {
         &self,
         reference: &ImageRef,
         digest: &str,
-        body: PushBody,
+        body: RequestBody,
         scope: &str,
         source: Option<(&RemoteBase, &Layer)>,
     ) -> Result<()> {
         let origin = registry_origin(reference.api_endpoint());
         let check_url = format!("{origin}/v2/{}/blobs/{digest}", reference.repository);
         let response = self
-            .push_request(
+            .request(
                 reference,
                 Method::HEAD,
                 &check_url,
                 &[],
-                &PushBody::Empty,
+                &RequestBody::Empty,
                 scope,
             )
             .await?;
@@ -1282,7 +969,7 @@ impl RegistryClient {
             self.prepare_upload_layer(&base.reference, layer).await?;
         }
         let response = if target.origin() == upload_url.origin() {
-            self.push_request(
+            self.request(
                 reference,
                 Method::PUT,
                 target.as_str(),
@@ -1331,9 +1018,9 @@ impl RegistryClient {
             "{origin}/v2/{}/manifests/{reference_or_digest}",
             reference.repository
         );
-        let body = PushBody::Bytes(bytes.to_vec());
+        let body = RequestBody::Bytes(bytes.to_vec());
         let response = self
-            .push_request(
+            .request(
                 reference,
                 Method::PUT,
                 &url,
@@ -1350,103 +1037,15 @@ impl RegistryClient {
         }
         check_reported_digest(&response, &format!("sha256:{}", sha256_hex(bytes)))
     }
-
-    async fn push_request(
-        &self,
-        reference: &ImageRef,
-        method: Method,
-        url: &str,
-        headers: &[(&str, &str)],
-        body: &PushBody,
-        scope: &str,
-    ) -> Result<Response> {
-        let token_key = format!("{}|{}", reference.api_endpoint(), scope);
-        let mut basic: Option<(String, String)> = None;
-        for attempt in 0..2 {
-            let mut request = self.client.request(method.clone(), url);
-            for (name, value) in headers {
-                request = request.header(*name, *value);
-            }
-            if let Some(token) = self.tokens.lock().unwrap().get(&token_key).cloned() {
-                request = request.header(AUTHORIZATION, format!("Bearer {token}"));
-            } else if let Some((user, pass)) = &basic {
-                request = request.basic_auth(user, Some(pass));
-            }
-            let response = body
-                .apply(request)
-                .await?
-                .send()
-                .await
-                .map_err(|e| BuildError::new(format!("registry push request failed: {e}")))?;
-            if response.status() != StatusCode::UNAUTHORIZED || attempt == 1 {
-                if response.status() == StatusCode::UNAUTHORIZED {
-                    return Err(BuildError::new(format!(
-                        "registry authentication required for {}",
-                        reference.canonical_name()
-                    )));
-                }
-                return Ok(response);
-            }
-            let challenge = response
-                .headers()
-                .get(WWW_AUTHENTICATE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_string();
-            let lower = challenge.to_ascii_lowercase();
-            if lower.starts_with("bearer ") {
-                let params = parse_challenge(&challenge);
-                let realm = params
-                    .get("realm")
-                    .ok_or_else(|| BuildError::new("registry did not provide a bearer realm"))?;
-                let service = params.get("service").cloned().unwrap_or_default();
-                // A mount needs pull on the source as well as push on the
-                // destination, even if the challenge names only the latter.
-                let token = self.fetch_token(reference, realm, &service, scope).await?;
-                self.tokens.lock().unwrap().insert(token_key.clone(), token);
-            } else if lower.starts_with("basic") {
-                basic = Some(
-                    self.credentials
-                        .lookup(&reference.registry, reference.api_endpoint())
-                        .ok_or_else(|| {
-                            BuildError::new(format!(
-                                "registry authentication required for {}",
-                                reference.canonical_name()
-                            ))
-                        })?,
-                );
-            } else {
-                return Err(BuildError::new(format!(
-                    "registry authentication required for {}",
-                    reference.canonical_name()
-                )));
-            }
-        }
-        Err(BuildError::new("registry push authentication retry failed"))
-    }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{BuildOptions, build, build_and_push, build_and_push_platforms};
 
     #[test]
-    fn parses_bearer_challenges_with_quoted_values() {
-        let params = parse_challenge(
-            r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/alpine:pull""#,
-        );
-        assert_eq!(params["realm"], "https://auth.docker.io/token");
-        assert_eq!(params["service"], "registry.docker.io");
-        assert_eq!(params["scope"], "repository:library/alpine:pull");
-    }
-
-    #[test]
-    fn normalizes_auth_keys_and_rejects_bad_digests() {
-        assert_eq!(
-            normalize_auth_key("https://index.docker.io/v1/"),
-            "index.docker.io"
-        );
-        assert_eq!(normalize_auth_key("ghcr.io/"), "ghcr.io");
+    fn rejects_bad_digests() {
         assert!(validate_digest("sha256:abc").is_err());
         assert!(validate_digest(&format!("sha256:{}", "a".repeat(64))).is_ok());
     }
@@ -1456,11 +1055,31 @@ mod tests {
         files: HashMap<String, Vec<u8>>,
         requests: Vec<String>,
         mount_status: Option<u16>,
+        expected_auth: Option<&'static str>,
+        challenged: Vec<String>,
+        responses: std::collections::VecDeque<(u16, &'static str)>,
     }
 
     impl RegistryData {
-        fn request(&mut self, method: &str, target: &str, body: Vec<u8>) -> (u16, String, Vec<u8>) {
+        fn request(
+            &mut self,
+            method: &str,
+            target: &str,
+            auth: Option<&str>,
+            body: Vec<u8>,
+        ) -> (u16, String, Vec<u8>) {
             self.requests.push(format!("{method} {target}"));
+            if self.expected_auth.is_some() && auth != self.expected_auth {
+                self.challenged.push(method.to_owned());
+                return (
+                    401,
+                    "WWW-Authenticate: Basic realm=\"test\"\r\n".into(),
+                    Vec::new(),
+                );
+            }
+            if let Some((status, extra)) = self.responses.pop_front() {
+                return (status, extra.into(), Vec::new());
+            }
             let url = reqwest::Url::parse(&format!("http://localhost{target}")).unwrap();
             let path = url.path();
             let params: HashMap<_, _> = url.query_pairs().collect();
@@ -1567,8 +1186,13 @@ mod tests {
                     let mut parts = request_line.split_whitespace();
                     let method = parts.next().unwrap_or_default();
                     let target = parts.next().unwrap_or_default();
+                    let auth = lines.find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("authorization")
+                            .then(|| value.trim())
+                    });
                     let (status, extra_headers, bytes) =
-                        state.lock().unwrap().request(method, target, body);
+                        state.lock().unwrap().request(method, target, auth, body);
                     let response = format!(
                         "HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
                         bytes.len()
@@ -1579,6 +1203,73 @@ mod tests {
             }
         });
         (port, stored)
+    }
+
+    #[tokio::test]
+    async fn basic_auth_is_reused_for_uploads_and_refreshed_after_a_challenge() -> Result<()> {
+        let (port, data) = spawn_mock_registry();
+        let dest = ImageRef::parse(&format!("127.0.0.1:{port}/app:v1"))?;
+        let dir = tempfile::tempdir()?;
+        let image = crate::ImageBuilder::new()
+            .store(dir.path())
+            .layer(crate::LayerBuilder::new().data("/app", b"test", 0o644))
+            .build()
+            .await?;
+        let mut client = RegistryClient::new(image.store.clone())?;
+        let login = |encoded: &str| {
+            Credentials::from_config(&json!({
+                "auths": { (dest.registry.clone()): { "auth": encoded } }
+            }))
+        };
+        client.credentials = login("dTpw");
+        data.lock().unwrap().expected_auth = Some("Basic dTpw");
+        client.push_images(&dest, vec![(&image, None)]).await?;
+        {
+            let mut state = data.lock().unwrap();
+            assert!(!state.challenged.is_empty());
+            assert!(state.challenged.iter().all(|m| m == "HEAD"));
+            state.expected_auth = Some("Basic dTpx");
+            state.challenged.clear();
+        }
+        client.credentials = login("dTpx");
+        client.push_images(&dest, vec![(&image, None)]).await?;
+        assert!(!data.lock().unwrap().challenged.is_empty());
+        // A different pull scope must authenticate separately.
+        data.lock().unwrap().challenged.clear();
+        client
+            .pull(&dest, image.platform, true, CacheKind::Runtime, false)
+            .await?;
+        assert_eq!(data.lock().unwrap().challenged, ["GET"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transient_read_errors_retry_once_and_writes_are_never_replayed() -> Result<()> {
+        let (port, data) = spawn_mock_registry();
+        let dest = ImageRef::parse(&format!("127.0.0.1:{port}/app:v1"))?;
+        let dir = tempfile::tempdir()?;
+        let client = RegistryClient::new(Store::new(dir.path().to_path_buf())?)?;
+        let url = format!("http://127.0.0.1:{port}/v2/app/blobs/uploads/");
+        for method in [Method::GET, Method::HEAD, Method::POST, Method::PUT] {
+            data.lock().unwrap().responses =
+                [(429, "Retry-After: 0\r\n"), (503, "Retry-After: 0\r\n")].into();
+            let response = client
+                .request(
+                    &dest,
+                    method.clone(),
+                    &url,
+                    &[],
+                    &RequestBody::Empty,
+                    "test",
+                )
+                .await?;
+            if matches!(method, Method::GET | Method::HEAD) {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            } else {
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            }
+        }
+        Ok(())
     }
 
     struct Fixture {
