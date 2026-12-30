@@ -432,7 +432,9 @@ impl Store {
         let idle = active.is_none();
         let pins = active.unwrap_or_default();
         self.clean_scratch(idle, &pins)?;
-        if allow_defer && idle && self.recently_collected(max_bytes) {
+        // An active peer can only add pins. A recent clean sweep is still
+        // valid until a publication, pressure or the rescan deadline.
+        if allow_defer && self.recently_collected(max_bytes) {
             return Ok(());
         }
         let mut entries = self.entries(&pins)?;
@@ -756,6 +758,33 @@ mod tests {
         assert!(!store.step_path("old").exists());
         age(&marker, 1);
         assert!(!store.recently_collected(DEFAULT_LIMIT));
+    }
+
+    #[test]
+    fn a_waiting_peer_does_not_force_a_full_scan_on_every_hit() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().into()).unwrap();
+        store
+            .write_step("old", None, CacheKind::Application)
+            .unwrap();
+        store.maintenance(DEFAULT_LIMIT).unwrap();
+        for dir in ["steps", "refs", "lower", "cache-mounts", "blobs/sha256"] {
+            age(&root.path().join(dir), 1);
+        }
+        // A full scan would remove this expired, unrelated receipt.
+        age(&store.step_path("old"), 2);
+        let peer = store.clone().begin_build().unwrap();
+        for _ in 0..2 {
+            drop(store.clone().begin_build().unwrap());
+            assert!(store.step_path("old").exists());
+            assert_eq!(fs::read_dir(root.path().join("leases")).unwrap().count(), 1);
+        }
+        let pinned = layer(&peer, 1);
+        drop(store.clone().begin_build().unwrap());
+        assert!(!store.step_path("old").exists());
+        assert!(store.blob_exists(&pinned));
+        drop(peer);
+        assert!(!store.blob_exists(&pinned));
     }
 
     #[test]
