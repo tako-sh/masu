@@ -10,14 +10,17 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     net::{TcpListener, UnixListener, UnixStream},
     sync::{Mutex, Semaphore},
     task::{JoinHandle, JoinSet},
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 
 const IDLE: Duration = Duration::from_secs(300);
@@ -319,7 +322,19 @@ struct Ports {
 }
 
 impl Ports {
-    async fn reserve(&mut self, ports: &[u16]) -> io::Result<()> {
+    async fn reserve(
+        &mut self,
+        ports: &[u16],
+        snapshot: impl Future<Output = io::Result<State>>,
+    ) -> io::Result<()> {
+        // A disconnected foreground run may have finished guest cleanup
+        // after our last snapshot. Refresh only on a settled conflict.
+        if ports
+            .iter()
+            .any(|p| self.active.contains_key(p) && !self.pending.contains(p))
+        {
+            self.reconcile(&snapshot.await?).await;
+        }
         let mut listeners = Vec::new();
         for &port in ports {
             if port < 1024 || self.active.contains_key(&port) {
@@ -340,47 +355,42 @@ impl Ports {
         Ok(())
     }
 
-    fn reconcile(&mut self, state: &State) {
-        self.active.retain(|port, task| {
-            if self.pending.contains(port) || state.ports.contains(port) {
-                return true;
-            }
+    async fn reconcile(&mut self, state: &State) {
+        for (_, task) in self
+            .active
+            .extract_if(|port, _| !self.pending.contains(port) && !state.ports.contains(port))
+        {
             task.abort();
-            false
-        });
+            // Wait for the listener to close before a new bind can race it.
+            let _ = task.await;
+        }
     }
+}
+
+fn project_share(context: &mut PathBuf) -> (String, PathBuf) {
+    // The VM owns the share namespace for this controller's lifetime.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let key = format!("project-{}-{id}", std::process::id());
+    let path = std::mem::replace(context, Path::new("/mnt/roka").join(&key));
+    (key, path)
 }
 
 async fn submit(client: &mut UnixStream, ports: &Mutex<Ports>) -> io::Result<()> {
     let mut cmd: Command = timeout(Duration::from_secs(5), receive(client)).await??;
     let share = if let Command::Build(args) = &mut cmd {
-        let id = tempfile::Builder::new()
-            .prefix("project-")
-            .tempdir_in(".")?;
-        let key = id
-            .path()
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        let path = std::mem::replace(&mut args.context, Path::new("/mnt/roka").join(&key));
-        Some((id, key, path))
+        Some(project_share(&mut args.context))
     } else {
         None
     };
-    let mut guest = channel(
-        share
-            .as_ref()
-            .map(|(_, key, path)| (key.as_str(), path.as_path())),
-    )
-    .await?;
+    let mut guest = channel(share).await?;
     let published: Vec<_> = match &cmd {
         Command::Run(args) => args.publish.iter().map(|p| p.0).collect(),
         _ => vec![],
     };
     let refresh = changes_ports(&cmd);
     if !published.is_empty() {
-        ports.lock().await.reserve(&published).await?;
+        ports.lock().await.reserve(&published, state()).await?;
     }
     let result: io::Result<Vec<u8>> = async {
         send(&mut guest.stream, &Request::Execute(Box::new(cmd))).await?;
@@ -417,11 +427,11 @@ async fn submit(client: &mut UnixStream, ports: &Mutex<Ports>) -> io::Result<()>
         })
         .await;
         match snapshot {
-            Ok(Ok(status)) => ports.reconcile(&status),
+            Ok(Ok(status)) => ports.reconcile(&status).await,
             _ => {
                 drop(guest);
                 if let Ok(status) = state().await {
-                    ports.reconcile(&status);
+                    ports.reconcile(&status).await;
                 }
             }
         }
@@ -441,18 +451,66 @@ async fn handshake(mut client: UnixStream) -> io::Result<(u8, UnixStream)> {
     Ok((kind, client))
 }
 
+// Only completed commands reset the deadlines. Status connections and
+// memory samples can wake the loop arbitrarily often.
+struct IdleTimer {
+    next: Instant,
+    shutdown: Instant,
+}
+
+#[derive(Debug, PartialEq)]
+enum IdleCheck {
+    Reclaim,
+    Shutdown,
+}
+
+impl IdleTimer {
+    fn since(last: Instant) -> Self {
+        Self {
+            next: last + Duration::from_secs(30),
+            shutdown: last + IDLE,
+        }
+    }
+
+    fn poll(&mut self, now: Instant) -> Option<IdleCheck> {
+        if now < self.next {
+            None
+        } else if now < self.shutdown {
+            self.next = self.shutdown;
+            Some(IdleCheck::Reclaim)
+        } else {
+            // A running container or an unavailable guest blocks shutdown.
+            self.next = now + Duration::from_secs(10);
+            Some(IdleCheck::Shutdown)
+        }
+    }
+}
+
 async fn control(helper_pid: u32) -> io::Result<Option<UnixStream>> {
     let listener = listener("control.sock")?;
     let ports = Arc::new(Mutex::new(Ports::default()));
     let mut clients = JoinSet::new();
     let mut handshakes = JoinSet::new();
-    let mut last = Instant::now();
-    let mut tried_reclaim = false;
+    let mut timer = IdleTimer::since(Instant::now());
     loop {
+        let idle = clients.is_empty() && handshakes.is_empty();
+        if idle {
+            match timer.poll(Instant::now()) {
+                Some(IdleCheck::Shutdown) => {
+                    if state().await.is_ok_and(|s| s.containers == 0) {
+                        return Ok(None);
+                    }
+                }
+                Some(IdleCheck::Reclaim) => {
+                    let _ = timeout(Duration::from_secs(5), reclaim_idle()).await;
+                }
+                None => {}
+            }
+        }
         tokio::select! {
+            _ = sleep_until(timer.next), if idle => {}
             Some(_) = clients.join_next(), if !clients.is_empty() => {
-                last = Instant::now();
-                tried_reclaim = false;
+                timer = IdleTimer::since(Instant::now());
             }
             incoming = listener.accept(), if handshakes.len() < 64 && clients.len() < 256 => {
                 let (client,_) = incoming?;
@@ -462,7 +520,9 @@ async fn control(helper_pid: u32) -> io::Result<Option<UnixStream>> {
                 let Ok(Ok((kind, mut client))) = result else { continue };
                 match kind {
                     STOP => {
-                        while clients.try_join_next().is_some() {}
+                        while clients.try_join_next().is_some() {
+                            timer = IdleTimer::since(Instant::now());
+                        }
                         if clients.is_empty() && handshakes.is_empty() && state().await.is_ok_and(|s|s.containers == 0) {
                             return Ok(Some(client));
                         }
@@ -485,14 +545,6 @@ async fn control(helper_pid: u32) -> io::Result<Option<UnixStream>> {
                         });
                     }
                     _ => {}
-                }
-            }
-            _ = sleep(Duration::from_secs(10)), if clients.is_empty() && handshakes.is_empty() => {
-                if last.elapsed() >= IDLE {
-                    if state().await.is_ok_and(|s|s.containers==0) { return Ok(None); }
-                } else if !tried_reclaim && last.elapsed() >= Duration::from_secs(30) {
-                    tried_reclaim = true;
-                    let _ = timeout(Duration::from_secs(5), reclaim_idle()).await;
                 }
             }
         }
@@ -562,6 +614,31 @@ mod tests {
     use super::*;
     use crate::Cli;
     use clap::Parser;
+
+    #[test]
+    fn frequent_observations_preserve_idle_deadlines() {
+        let start = Instant::now();
+        let mut timer = IdleTimer::since(start);
+        let checks: Vec<_> = (0..=310)
+            .step_by(5)
+            .filter_map(|seconds| {
+                let now = start + Duration::from_secs(seconds);
+                timer.poll(now).map(|check| (seconds, check))
+            })
+            .collect();
+        assert_eq!(
+            checks,
+            [
+                (30, IdleCheck::Reclaim),
+                (300, IdleCheck::Shutdown),
+                (310, IdleCheck::Shutdown),
+            ]
+        );
+        // A new command completed just before the next retry.
+        timer = IdleTimer::since(start + Duration::from_secs(319));
+        assert_eq!(timer.poll(start + Duration::from_secs(320)), None);
+        assert_eq!(timer.next, start + Duration::from_secs(349));
+    }
 
     #[tokio::test]
     async fn direct_socket_tracks_its_share_lease_and_half_close() {
@@ -646,6 +723,19 @@ mod tests {
         assert!(local_args(&mut command).is_err());
     }
 
+    #[test]
+    fn overlapping_builds_get_distinct_guest_mounts() {
+        let project = PathBuf::from("/tmp/project with spaces");
+        let mut first = project.clone();
+        let mut second = project.clone();
+        let (key, path) = project_share(&mut first);
+        assert!(key.starts_with("project-") && !key.contains('/'));
+        assert_eq!(first, Path::new("/mnt/roka").join(key));
+        assert_eq!(path, project);
+        assert_eq!(project_share(&mut second).1, project);
+        assert_ne!(first, second);
+    }
+
     #[tokio::test]
     async fn command_and_output_preserve_argv_channels_and_exit_status() {
         let mut cmd = Cli::try_parse_from([
@@ -701,23 +791,68 @@ mod tests {
 
     #[tokio::test]
     async fn port_reservations_are_atomic_and_prune_only_unowned_ports() {
+        async fn unexpected_snapshot() -> io::Result<State> {
+            panic!("ordinary binds and pending runs need no guest round trip")
+        }
         let mut ports = Ports::default();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        assert!(ports.reserve(&[port]).await.is_err());
+        assert!(ports.reserve(&[port], unexpected_snapshot()).await.is_err());
         drop(listener);
-        assert!(ports.reserve(&[port, port]).await.is_err());
+        assert!(
+            ports
+                .reserve(&[port, port], unexpected_snapshot())
+                .await
+                .is_err()
+        );
         assert!(ports.active.is_empty());
-        ports.reserve(&[port]).await.unwrap();
-        ports.reconcile(&State::default());
+        ports.reserve(&[port], unexpected_snapshot()).await.unwrap();
+        ports.reconcile(&State::default()).await;
         assert!(ports.active.contains_key(&port));
+        assert!(ports.reserve(&[port], unexpected_snapshot()).await.is_err());
         ports.pending.remove(&port);
-        ports.reconcile(&State {
+        ports.reconcile(&State::default()).await;
+        assert!(ports.active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn disconnected_run_releases_its_port_after_guest_cleanup() {
+        let mut ports = Ports::default();
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        ports.reserve(&[port], state()).await.unwrap();
+        ports.pending.remove(&port);
+        // The first snapshot races guest cleanup and still reports the port.
+        let occupied = State {
             containers: 1,
             ports: vec![port],
-        });
-        assert!(ports.active.contains_key(&port));
-        ports.reconcile(&State::default());
-        assert!(ports.active.is_empty());
+        };
+        ports.reconcile(&occupied).await;
+        let old = ports.active[&port].id();
+        assert!(
+            ports
+                .reserve(&[port], async { Ok(occupied) })
+                .await
+                .is_err()
+        );
+        assert!(
+            ports
+                .reserve(&[port], async { Err(Error::other("guest unavailable")) })
+                .await
+                .is_err()
+        );
+        assert_eq!(ports.active[&port].id(), old);
+
+        // Reuse on the first attempt after removal, with no intervening rm.
+        ports
+            .reserve(&[port], async { Ok(State::default()) })
+            .await
+            .unwrap();
+        assert_ne!(ports.active[&port].id(), old);
+        assert!(ports.pending.contains(&port));
     }
 }

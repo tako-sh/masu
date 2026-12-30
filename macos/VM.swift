@@ -33,7 +33,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
     let parent = DispatchSource.makeProcessSource(identifier: getppid(), eventMask: .exit, queue: .main)
     let terminate = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
     var shares: [String: VZSharedDirectory] = [:]
-    var connecting = 0
+    var workConnections = 0
     var leases: [Int32: DispatchSourceRead] = [:]
     var stopping = false
     static let memory: UInt64 = 2 * 1024 * 1024 * 1024
@@ -130,7 +130,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         if request == ["reclaim"] {
             // Only a confirmed empty VM can be shrunk. A new command may
             // have overtaken this request while the handshake was decoded.
-            if leases.isEmpty && connecting == 0 {
+            if workConnections == 0 {
                 balloon?.targetVirtualMachineMemorySize = Self.memory / 2
             }
             close(client)
@@ -146,16 +146,18 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
             shares[args[0]] = VZSharedDirectory(url: URL(fileURLWithPath: args[1]), readOnly: true)
             fs.share = VZMultipleDirectoryShare(directories: shares)
         }
+        // Count work from connection setup through lease cleanup. The
+        // preceding metrics lease may still be closing during reclamation.
+        if !observing { workConnections += 1 }
         let cleanup = {
             close(client)
+            if !observing { self.workConnections -= 1 }
             if let args = request, !observing {
                 self.shares.removeValue(forKey: args[0])
                 fs.share = VZMultipleDirectoryShare(directories: self.shares)
             }
         }
-        connecting += 1
         device.connect(toPort: 4050) { result in
-            self.connecting -= 1
             guard case .success(let connection) = result,
                   roka_pass_socket(client, connection.fileDescriptor) != 0
             else { cleanup(); return }
