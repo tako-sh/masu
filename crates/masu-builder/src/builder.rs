@@ -223,7 +223,10 @@ async fn publish(prepared: &[PreparedImage], destination: &ImageRef) -> Result<S
     // retried locally without ever replaying a tag update. All build leases
     // stay active through the last manifest PUT.
     let registry = RegistryClient::new(prepared[0].image.store.clone())?;
-    let images = prepared.iter().map(|p| (&p.image, p.remote.as_ref()));
+    let images = prepared
+        .iter()
+        .map(|p| (&p.image, p.remote.as_ref()))
+        .collect();
     registry.push_images(destination, images).await
 }
 
@@ -389,22 +392,27 @@ async fn build_core(
     if !references.is_empty() {
         let registry = RegistryClient::new(store.clone())?;
         use futures_util::stream::{self, StreamExt, TryStreamExt};
-        let mut pulls = stream::iter(references.iter())
-            .map(|reference| async {
-                let started = std::time::Instant::now();
-                let kind = plan.base_kind(reference);
-                let base = registry
-                    .pull(reference, plan.platform.clone(), opts.pull, kind, push_only)
-                    .await
-                    .map_err(|e| {
-                        BuildError::new(format!("pull {}: {e}", reference.canonical_name()))
-                    })?;
-                trace(format!(
-                    "pulled {} in {:?}",
-                    base.reference.canonical_name(),
-                    started.elapsed()
-                ));
-                Ok::<_, BuildError>(base)
+        let mut pulls = stream::iter(references)
+            .map(|reference| {
+                let registry = &registry;
+                let plan = &plan;
+                async move {
+                    let reference = &reference;
+                    let started = std::time::Instant::now();
+                    let kind = plan.base_kind(reference);
+                    let base = registry
+                        .pull(reference, plan.platform.clone(), opts.pull, kind, push_only)
+                        .await
+                        .map_err(|e| {
+                            BuildError::new(format!("pull {}: {e}", reference.canonical_name()))
+                        })?;
+                    trace(format!(
+                        "pulled {} in {:?}",
+                        base.reference.canonical_name(),
+                        started.elapsed()
+                    ));
+                    Ok::<_, BuildError>(base)
+                }
             })
             .buffer_unordered(3);
         while let Some(base) = pulls.try_next().await? {
@@ -3788,6 +3796,22 @@ fn mount_overlay(lower: &Path, upper: &Path, work: &Path, merged: &Path) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_build_and_push_futures_can_run_on_tokio_workers() {
+        fn require_send<T: Send>(_: T) {}
+
+        let opts = BuildOptions::new(".");
+        let destination = ImageRef::parse("localhost/app:dev").unwrap();
+        require_send(build(opts.clone()));
+        require_send(crate::push_images(&[], &destination));
+        require_send(build_and_push(opts.clone(), &destination));
+        require_send(build_and_push_platforms(
+            opts,
+            &[Platform::host()],
+            &destination,
+        ));
+    }
 
     #[test]
     fn scratch_copy_stays_compressed_until_an_instruction_needs_the_tree() -> Result<()> {

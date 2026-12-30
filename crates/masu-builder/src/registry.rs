@@ -987,7 +987,10 @@ pub async fn push_images(images: &[BuiltImage], reference: &ImageRef) -> Result<
     validate_destination(reference)?;
     let client = RegistryClient::new(images[0].store.clone())?;
     client
-        .push_images(reference, images.iter().map(|image| (image, None)))
+        .push_images(
+            reference,
+            images.iter().map(|image| (image, None)).collect(),
+        )
         .await
 }
 
@@ -995,7 +998,7 @@ impl RegistryClient {
     pub(crate) async fn push_images<'a>(
         &self,
         reference: &ImageRef,
-        images: impl IntoIterator<Item = (&'a BuiltImage, Option<&'a RemoteBase>)>,
+        images: Vec<(&'a BuiltImage, Option<&'a RemoteBase>)>,
     ) -> Result<String> {
         let scope = format!("repository:{}:pull,push", reference.repository);
         struct PendingManifest {
@@ -1005,29 +1008,30 @@ impl RegistryClient {
         let mut pending = Vec::new();
         let mut pushed = HashSet::new();
         for (image, base) in images {
-            let layers = image
-                .layers
-                .iter()
-                .enumerate()
-                .filter(|(_, layer)| pushed.insert(&layer.digest));
-            stream::iter(layers.map(|(index, layer)| {
-                let source = base
-                    .filter(|b| index < b.layer_count)
-                    .map(|b| (&b.reference, layer));
-                let body = PushBody::File(image.store.blob_path(&layer.digest), layer.size);
-                self.upload_blob(reference, &layer.digest, body, &scope, source)
-            }))
-            .buffer_unordered(MAX_CONCURRENT_UPLOADS)
-            .try_collect::<Vec<_>>()
-            .await?;
-            self.upload_blob(
+            // Keep only the in-flight uploads alive, even for a long chain.
+            // A config needs no data from the layer uploads.
+            let mut uploads = stream::FuturesUnordered::new();
+            uploads.push(self.upload_blob(
                 reference,
                 &image.config_id,
                 PushBody::Bytes(image.config_bytes.clone()),
                 &scope,
                 None,
-            )
-            .await?;
+            ));
+            for (index, layer) in image.layers.iter().enumerate() {
+                if !pushed.insert(&layer.digest) {
+                    continue;
+                }
+                if uploads.len() == MAX_CONCURRENT_UPLOADS {
+                    uploads.try_next().await?;
+                }
+                let source = base
+                    .filter(|b| index < b.layer_count)
+                    .map(|b| (&b.reference, layer));
+                let body = PushBody::File(image.store.blob_path(&layer.digest), layer.size);
+                uploads.push(self.upload_blob(reference, &layer.digest, body, &scope, source));
+            }
+            while uploads.try_next().await?.is_some() {}
             let layers: Vec<Value> = image
                 .layers
                 .iter()
