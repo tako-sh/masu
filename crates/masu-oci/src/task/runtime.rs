@@ -11,7 +11,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdout, Command},
-    sync::Mutex,
+    sync::Semaphore,
     time::timeout,
 };
 
@@ -110,8 +110,7 @@ impl Broker {
         }
     }
 
-    async fn launch(&mut self, id: &str, logs: bool) -> Result<String> {
-        let mode = if logs { '+' } else { '-' };
+    async fn request(&mut self, id: &str, mode: char) -> Result<String> {
         self.child
             .stdin
             .as_mut()
@@ -127,11 +126,11 @@ impl Broker {
     }
 }
 
-// Each broker is single-threaded, with private inherited pipes and no
-// application-visible listener. Serialize each request with its response.
-// Taking it out of the slot ensures cancellation discards the entire
-// connection, including late or partial responses, before the next request.
-static BROKER: Mutex<Option<Broker>> = Mutex::const_new(None);
+// Each single-threaded helper serves one request at a time over inherited
+// pipes. Reuse the hottest idle helper and only spawn more under contention.
+// Dropping an unfinished request kills its helper, including any late reply.
+static CAPACITY: Semaphore = Semaphore::const_new(4);
+static IDLE: std::sync::Mutex<Vec<Broker>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 pub(crate) async fn interrupt_publication() -> Result<rustix::process::Pid> {
@@ -153,37 +152,46 @@ pub(crate) async fn interrupt_publication() -> Result<rustix::process::Pid> {
     }
     let broker = Broker::spawn(cmd)?;
     let group = rustix::process::Pid::from_raw(broker.child.id().unwrap() as i32).unwrap();
-    *BROKER.lock().await = Some(broker);
+    *IDLE.lock().unwrap() = vec![broker];
     Ok(group)
 }
 
-pub(super) async fn launch(id: &str, logs: bool) -> Result<u32> {
+async fn handoff(id: &str, mode: char) -> Result<String> {
+    if !crate::valid_id(id) {
+        return Err(Error::other("invalid task ID"));
+    }
     // Queueing must not consume the broker's 30 s setup timeout. Reserve
     // time to reap failures within the client's 60 s Start deadline.
-    let mut slot = timeout(Duration::from_secs(20), BROKER.lock()).await?;
-    let mut broker = if let Some(mut old) = slot.take()
+    let _permit = timeout(Duration::from_secs(20), CAPACITY.acquire())
+        .await?
+        .map_err(Error::other)?;
+    let idle = IDLE.lock().unwrap().pop();
+    let mut broker = if let Some(mut old) = idle
         && old.child.try_wait()?.is_none()
     {
         old
     } else {
         Broker::spawn(command()?)?
     };
-    let reply = timeout(DEADLINE + Duration::from_secs(5), broker.launch(id, logs))
+    let reply = timeout(DEADLINE + Duration::from_secs(5), broker.request(id, mode))
         .await
         .map_err(Error::from)
         .and_then(|value| value);
     let reply = match reply {
         Ok(line) => line,
         Err(error) => {
-            drop(slot);
             timeout(Duration::from_secs(2), broker.discard()).await??;
             return Err(error);
         }
     };
+    IDLE.lock().unwrap().push(broker);
+    Ok(reply)
+}
+
+pub(super) async fn launch(id: &str, logs: bool) -> Result<u32> {
+    let reply = handoff(id, if logs { '+' } else { '-' }).await?;
     if let Some(value) = reply.strip_prefix("failed ") {
         let pid = value.parse::<u32>().map_err(Error::other)?;
-        *slot = Some(broker);
-        drop(slot);
         if pid > 1 {
             let task = Process::open(pid, id)?;
             timeout(Duration::from_secs(2), task.wait(true)).await??;
@@ -194,7 +202,6 @@ pub(super) async fn launch(id: &str, logs: bool) -> Result<u32> {
     if !(2..=i32::MAX as u32).contains(&pid) {
         return Err(Error::other("invalid masu-run PID"));
     }
-    *slot = Some(broker);
     Ok(pid)
 }
 
@@ -217,11 +224,7 @@ pub(super) async fn state(bundle: &Path, id: &str) -> Result<Option<u32>> {
 }
 
 pub(super) async fn delete(bundle: &Path, id: &str) -> Result<()> {
-    if bundle != crate::run_dir().join("tasks").join(id)
-        || !timeout(DEADLINE, command()?.arg("task-delete").arg(id).status())
-            .await??
-            .success()
-    {
+    if bundle != crate::run_dir().join("tasks").join(id) || handoff(id, 'x').await? != "deleted" {
         return Err(Error::other("masu-run refused to delete task"));
     }
     Ok(())

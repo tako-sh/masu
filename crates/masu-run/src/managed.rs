@@ -254,20 +254,24 @@ fn serve(anchor: &Anchor) -> Result<()> {
     let mut line = String::with_capacity(66);
     let mut output = io::stdout().lock();
     while input.by_ref().take(66).read_line(&mut line)? != 0 {
-        let (logs, id) = match line.as_bytes() {
-            [flag @ (b'+' | b'-'), id @ .., b'\n'] if id.len() == 64 => (
-                *flag == b'+',
-                std::str::from_utf8(id).map_err(Error::other)?,
-            ),
-            _ => return Err(Error::other("invalid launch message")),
+        let (mode, id) = match line.as_bytes() {
+            [flag @ (b'+' | b'-' | b'x'), id @ .., b'\n'] if id.len() == 64 => {
+                (*flag, std::str::from_utf8(id).map_err(Error::other)?)
+            }
+            _ => return Err(Error::other("invalid task message")),
         };
         anchor.spawned.set(0);
-        let result = launch(anchor, id, true, logs);
+        let result = if mode == b'x' {
+            delete(anchor, id).map(|()| None)
+        } else {
+            launch(anchor, id, true, mode == b'+').map(Some)
+        };
         process::fchdir(&anchor.work)?;
         match result {
-            Ok(pid) => writeln!(output, "{pid}")?,
+            Ok(Some(pid)) => writeln!(output, "{pid}")?,
+            Ok(None) => writeln!(output, "deleted")?,
             Err(e) => {
-                eprintln!("masu-run launch failed: {e}");
+                eprintln!("masu-run operation failed: {e}");
                 writeln!(output, "failed {}", anchor.spawned.get())?;
             }
         }
@@ -363,8 +367,8 @@ fn kill_exec(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn delete(id: &str) -> Result<()> {
-    let (_guard, group) = enter(&anchor()?, id)?;
+fn delete(anchor: &Anchor, id: &str) -> Result<()> {
+    let (_guard, group) = enter(anchor, id)?;
     cleanup_exec(&group.join("exec"))?;
     if populated(&group)? {
         return Err(Error::other("refusing to remove an occupied task"));
@@ -403,7 +407,6 @@ pub fn dispatch() -> Result<()> {
             }
             Ok(())
         }
-        [cmd, id] if cmd == "task-delete" => delete(id),
         [cmd, id, pid, dir] if cmd == "task-exec" => exec(&anchor()?, id, pid, dir),
         [cmd, id] if cmd == "task-exec-kill" => kill_exec(id),
         [cmd, path, mode] if cmd == "task-job" && matches!(mode.as_str(), "logs" | "quiet") => {
