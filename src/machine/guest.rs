@@ -97,36 +97,45 @@ async fn execute(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
     let mut response = None;
     let (mut a, mut b) = (true, true);
     let (mut buf, mut errors) = ([0; 16384], [0; 16384]);
-    while a || b || response.is_none() {
-        tokio::select! {
-            result = &mut command, if response.is_none() => response = Some(result),
-            n = stdout.read(&mut buf), if a => {
-                let n = n?;
-                a = n != 0;
-                if a { frame(&mut stream, STDOUT, &buf[..n]).await?; }
-            }
-            n = stderr.read(&mut errors), if b => {
-                let n = n?;
-                b = n != 0;
-                if b { frame(&mut stream, STDERR, &errors[..n]).await?; }
-            }
-            signal = stream.read_u8(), if interrupt.is_some() => {
-                if let Some(sender) = interrupt.take() {
-                    let _ = sender.send(());
+    let relay: io::Result<()> = async {
+        while a || b || response.is_none() {
+            tokio::select! {
+                result = &mut command, if response.is_none() => response = Some(result),
+                n = stdout.read(&mut buf), if a => {
+                    let n = n?;
+                    a = n != 0;
+                    if a { frame(&mut stream, STDOUT, &buf[..n]).await?; }
                 }
-                if !matches!(signal, Ok(3)) {
-                    // Let a foreground run stop and remove its container.
-                    if foreground && response.is_none() {
-                        drop((stdout, stderr));
-                        let _ = timeout(Duration::from_secs(15), &mut command).await;
+                n = stderr.read(&mut errors), if b => {
+                    let n = n?;
+                    b = n != 0;
+                    if b { frame(&mut stream, STDERR, &errors[..n]).await?; }
+                }
+                signal = stream.read_u8(), if interrupt.is_some() => {
+                    if !matches!(signal, Ok(3)) {
+                        return Err(Error::other("host disconnected"));
                     }
-                    return Err(Error::other("host disconnected"));
-                }
-                if !foreground {
-                    return frame(&mut stream, EXIT, &[130]).await;
+                    if let Some(sender) = interrupt.take() {
+                        let _ = sender.send(());
+                    }
+                    if !foreground {
+                        response = Some(Ok(130));
+                        break;
+                    }
                 }
             }
         }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = relay {
+        // Either the input or output side can notice a disconnect first.
+        // Let a foreground run stop and remove its container in both cases.
+        if foreground && response.is_none() {
+            drop((interrupt, stdout, stderr));
+            let _ = timeout(Duration::from_secs(15), &mut command).await;
+        }
+        return Err(error);
     }
     let code = match response.unwrap() {
         Ok(code) => code,

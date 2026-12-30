@@ -4,6 +4,7 @@ import json
 import socket
 import struct
 import sys
+import time
 
 
 def connect(request):
@@ -82,4 +83,21 @@ with connect({"Forward": 18081}) as sock:
         assert sock.recv(1) == b""
     except ConnectionResetError:
         pass
+
+
+def wait_for_count(count):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        with connect("State") as sock, sock.makefile("rb") as reader:
+            if json.loads(payload(reader))["containers"] == count:
+                return
+        time.sleep(.1)
+    sys.exit(f"Expected {count} containers after foreground connection change")
+
+
+# A disconnected client must still get the cleanup promised by --rm.
+hold = dict(run, command=["/probe", "hold"])
+with connect({"Execute": {"Run": hold}}):
+    wait_for_count(1)
+wait_for_count(0)
 print("Guest bridge verified")
