@@ -3,16 +3,14 @@ use std::time::Instant;
 
 use crate::cli::BuildArgs;
 use masu_builder::{
-    BuildOptions, NetworkMode, Platform, Result, build, export_bundle, export_docker_archive,
-    export_oci_layout,
+    BuildOptions, ImageRef, NetworkMode, Platform, Result, build, build_and_push, export_bundle,
+    export_docker_archive, export_oci_layout,
 };
 
 pub async fn run(args: BuildArgs) -> Result<()> {
-    let load = args.load
-        || (args.oci.is_none()
-            && args.docker_tar.is_none()
-            && args.bundle.is_none()
-            && args.push.is_none());
+    let destination = args.push.as_deref().map(ImageRef::parse).transpose()?;
+    let export = args.oci.is_some() || args.docker_tar.is_some() || args.bundle.is_some();
+    let load = args.load || (!export && destination.is_none());
     let tag = args
         .tag
         .as_deref()
@@ -60,8 +58,20 @@ pub async fn run(args: BuildArgs) -> Result<()> {
         opts.run_timeout_secs = seconds;
     }
     let started = Instant::now();
+    if let Some(reference) = &destination
+        && !load
+        && !export
+    {
+        let pushed = build_and_push(opts, reference).await?;
+        report(
+            &pushed.config_id,
+            &pushed.layers,
+            Some((reference, pushed.manifest_digest)),
+            started,
+        );
+        return Ok(());
+    }
     let image = build(opts).await?;
-    let elapsed = started.elapsed();
     if let Some(dir) = &args.oci {
         let tag = args.tag.clone().unwrap_or_else(|| "masu:local".into());
         export_oci_layout(&image, dir, &tag)?;
@@ -96,25 +106,36 @@ pub async fn run(args: BuildArgs) -> Result<()> {
             }
         }
     }
-    let mut output_id = image.config_id.clone();
-    if let Some(repository) = &args.push {
-        let reference = masu_builder::ImageRef::parse(repository)?;
-        output_id = masu_builder::push_images(std::slice::from_ref(&image), &reference).await?;
+    let pushed = if let Some(reference) = &destination {
+        let digest = masu_builder::push_images(std::slice::from_ref(&image), reference).await?;
+        Some((reference, digest))
+    } else {
+        None
+    };
+    report(&image.config_id, &image.layers, pushed, started);
+    Ok(())
+}
+
+fn report(
+    config_id: &str,
+    layers: &[masu_builder::Layer],
+    pushed: Option<(&ImageRef, String)>,
+    started: Instant,
+) {
+    let output_id = if let Some((reference, digest)) = &pushed {
         eprintln!(
-            "pushed {}@{}",
-            repository
-                .rsplit_once(':')
-                .map_or(repository.as_str(), |(name, _)| name),
-            output_id
+            "pushed {}/{}@{}",
+            reference.registry, reference.repository, digest
         );
-    }
+        digest.as_str()
+    } else {
+        config_id
+    };
     eprintln!(
-        "built {} ({} layers, {} bytes) in {:.2}s",
-        image.config_id,
-        image.layers.len(),
-        image.layers.iter().map(|l| l.size).sum::<u64>(),
-        elapsed.as_secs_f64()
+        "built {config_id} ({} layers, {} bytes) in {:.2}s",
+        layers.len(),
+        layers.iter().map(|l| l.size).sum::<u64>(),
+        started.elapsed().as_secs_f64()
     );
     println!("{output_id}");
-    Ok(())
 }

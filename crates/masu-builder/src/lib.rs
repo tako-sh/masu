@@ -22,7 +22,8 @@ mod tarwrite;
 mod unpack;
 
 pub use builder::{
-    BuildOptions, BuiltImage, NamedBaseImage, NetworkMode, build, helper_main, load_ignore,
+    BuildOptions, BuiltImage, NamedBaseImage, NetworkMode, PushedImage, build, build_and_push,
+    helper_main, load_ignore,
 };
 pub use error::{BuildError, Result};
 pub use output::{export_bundle, export_docker_archive, export_oci_layout};

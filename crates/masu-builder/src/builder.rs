@@ -19,6 +19,7 @@ use crate::exec::{self, MountSpec};
 use crate::layer::{self, CopyData, CopyScratch, LinkTracker, TarBuilder};
 use crate::plan::{BaseSpec, Plan, parse_arg};
 use crate::platform::Platform;
+use crate::reference::ImageRef;
 use crate::registry::{BaseImage, RegistryClient};
 use crate::store::{CacheKind, Layer, Store};
 use crate::unpack::{self, IdMap2};
@@ -139,7 +140,55 @@ fn build_store(opts: &BuildOptions) -> Result<Store> {
     }
 }
 
+/// The published manifest and its contents. Base layers may only exist in
+/// the registry, so this cannot be passed to the local exporters.
+#[derive(Clone, Debug)]
+pub struct PushedImage {
+    pub manifest_digest: String,
+    pub config_id: String,
+    pub layers: Vec<Layer>,
+    pub platform: Platform,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RemoteBase {
+    pub reference: ImageRef,
+    pub layer_count: usize,
+}
+
+// Keep partial images internal, including across the rootless helper boundary.
+#[derive(Serialize, Deserialize)]
+struct PreparedImage {
+    #[serde(flatten)]
+    image: BuiltImage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote: Option<RemoteBase>,
+}
+
 pub async fn build(opts: BuildOptions) -> Result<BuiltImage> {
+    Ok(prepare(opts, false).await?.image)
+}
+
+/// Build and publish without requiring a local copy of every base layer.
+/// Use `build` and `push_images` when you also need a local export.
+pub async fn build_and_push(opts: BuildOptions, destination: &ImageRef) -> Result<PushedImage> {
+    crate::registry::validate_destination(destination)?;
+    let PreparedImage { image, remote } = prepare(opts, true).await?;
+    // Publish only from the parent. A failed helper invocation can be
+    // retried locally without ever replaying a tag update.
+    let registry = RegistryClient::new(image.store.clone())?;
+    let manifest_digest = registry
+        .push_images(destination, [(&image, remote.as_ref())])
+        .await?;
+    Ok(PushedImage {
+        manifest_digest,
+        config_id: image.config_id,
+        layers: image.layers,
+        platform: image.platform,
+    })
+}
+
+async fn prepare(opts: BuildOptions, push_only: bool) -> Result<PreparedImage> {
     // Hold a parent lease across the rootless helper's exit and the transfer
     // of its serialized image. File locks don't survive serialization.
     let store = build_store(&opts)?.begin_build()?;
@@ -148,17 +197,17 @@ pub async fn build(opts: BuildOptions) -> Result<BuiltImage> {
             store.pin_blob(&layer.digest)?;
         }
     }
-    let image = if should_wrap_in_unshare()
-        && let Some(result) = build_via_unshare_helper(&opts, store.lease_name()).await
+    let prepared = if should_wrap_in_unshare()
+        && let Some(result) = build_via_unshare_helper(&opts, store.lease_name(), push_only).await
     {
-        let mut image = result?;
-        image.store = store;
-        image
+        let mut prepared = result?;
+        prepared.image.store = store;
+        prepared
     } else {
-        build_core(opts, store).await?
+        build_core(opts, store, push_only).await?
     };
-    image.store.retain_output(&image.layers)?;
-    Ok(image)
+    prepared.image.store.retain_output(&prepared.image.layers)?;
+    Ok(prepared)
 }
 
 fn should_wrap_in_unshare() -> bool {
@@ -167,7 +216,11 @@ fn should_wrap_in_unshare() -> bool {
 
 // Only re-exec our own CLI. Walking ancestor directories or looking for
 // helpers on PATH can hand build arguments and secrets to another binary.
-async fn build_via_unshare_helper(opts: &BuildOptions, lease: &str) -> Option<Result<BuiltImage>> {
+async fn build_via_unshare_helper(
+    opts: &BuildOptions,
+    lease: &str,
+    push_only: bool,
+) -> Option<Result<PreparedImage>> {
     use std::process::Command;
     let executable = std::env::current_exe().ok()?;
     if executable.file_name()? != "masu" {
@@ -194,6 +247,9 @@ async fn build_via_unshare_helper(opts: &BuildOptions, lease: &str) -> Option<Re
         .arg("__masu-builder-helper")
         .arg(&request_path)
         .arg(&response_path);
+    if push_only {
+        command.arg("--push-only");
+    }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
@@ -235,7 +291,8 @@ pub fn helper_main() -> ! {
         Some(path) => PathBuf::from(path),
         None => std::process::exit(2),
     };
-    let response = (|| -> Result<BuiltImage> {
+    let push_only = args.next().as_deref() == Some(std::ffi::OsStr::new("--push-only"));
+    let response = (|| -> Result<PreparedImage> {
         let bytes =
             std::fs::read(&request_path).map_err(|e| format!("read helper request: {e}"))?;
         let (opts, lease): (BuildOptions, String) =
@@ -246,7 +303,7 @@ pub fn helper_main() -> ! {
             .map_err(|e| format!("start runtime: {e}"))?;
         let store = build_store(&opts)?.join_build(lease)?;
         store.retry_retired();
-        runtime.block_on(build_core(opts, store))
+        runtime.block_on(build_core(opts, store, push_only))
     })();
     let exit = if response.is_ok() { 0 } else { 1 };
     if let Ok(bytes) = serde_json::to_vec(&response) {
@@ -255,7 +312,11 @@ pub fn helper_main() -> ! {
     std::process::exit(exit);
 }
 
-async fn build_core(mut opts: BuildOptions, store: Store) -> Result<BuiltImage> {
+async fn build_core(
+    mut opts: BuildOptions,
+    store: Store,
+    push_only: bool,
+) -> Result<PreparedImage> {
     let context = fs::canonicalize(&opts.context).map_err(|e| {
         BuildError::new(format!(
             "open build context {}: {e}",
@@ -285,6 +346,7 @@ async fn build_core(mut opts: BuildOptions, store: Store) -> Result<BuiltImage> 
     crate::store::ensure_free_space(store.root(), "image builder cache")?;
     let mut bases: HashMap<String, BaseImage> = HashMap::new();
     let references = plan.all_registry_bases(&opts.named_contexts);
+    let mut deferred = None;
     if !references.is_empty() {
         let registry = RegistryClient::new(store.clone())?;
         use futures_util::stream::{self, StreamExt, TryStreamExt};
@@ -293,7 +355,7 @@ async fn build_core(mut opts: BuildOptions, store: Store) -> Result<BuiltImage> 
                 let started = std::time::Instant::now();
                 let kind = plan.base_kind(reference);
                 let base = registry
-                    .pull(reference, plan.platform.clone(), opts.pull, kind)
+                    .pull(reference, plan.platform.clone(), opts.pull, kind, push_only)
                     .await
                     .map_err(|e| {
                         BuildError::new(format!("pull {}: {e}", reference.canonical_name()))
@@ -309,12 +371,18 @@ async fn build_core(mut opts: BuildOptions, store: Store) -> Result<BuiltImage> 
         while let Some(base) = pulls.try_next().await? {
             bases.insert(base.reference.canonical_name(), base);
         }
+        drop(pulls);
+        if push_only {
+            deferred = Some(DeferredPulls {
+                runtime: tokio::runtime::Handle::current(),
+                registry,
+            });
+        }
     }
-    let dockerfile_path = dockerfile.clone();
     tokio::task::spawn_blocking(move || {
         let handle = std::thread::Builder::new()
             .name("masu-builder".into())
-            .spawn(move || run_build(opts, plan, store, context, dockerfile_path, bases))
+            .spawn(move || run_build(opts, plan, store, context, dockerfile, bases, deferred))
             .map_err(|e| BuildError::new(format!("start image builder thread: {e}")))?;
         handle
             .join()
@@ -486,6 +554,7 @@ impl Drop for StageTree {
 struct StageState {
     index: usize,
     base_count: usize,
+    base_reference: Option<ImageRef>,
     base_kind: CacheKind,
     layers: Vec<Layer>,
     config: Map<String, Value>,
@@ -502,6 +571,13 @@ impl StageState {
     }
 }
 
+// The build runs on its own OS thread. Reuse the caller's live runtime and
+// authenticated client when an instruction first needs filesystem contents.
+struct DeferredPulls {
+    runtime: tokio::runtime::Handle,
+    registry: RegistryClient,
+}
+
 struct Engine<'a> {
     opts: &'a BuildOptions,
     store: Store,
@@ -511,6 +587,7 @@ struct Engine<'a> {
     ids: IdMap2,
     overlay: bool,
     bases: HashMap<String, BaseImage>,
+    deferred: Option<DeferredPulls>,
     named_contexts: HashMap<String, PathBuf>,
 }
 
@@ -521,7 +598,8 @@ fn run_build(
     context: PathBuf,
     dockerfile: PathBuf,
     bases: HashMap<String, BaseImage>,
-) -> Result<BuiltImage> {
+    deferred: Option<DeferredPulls>,
+) -> Result<PreparedImage> {
     let mount_ns = isolate_mount_namespace();
     let workspace = store.workdir()?;
     let ignore = load_ignore(&dockerfile, &context)?;
@@ -551,6 +629,7 @@ fn run_build(
         ids,
         overlay: mount_ns && cfg!(target_os = "linux"),
         bases,
+        deferred,
         named_contexts,
     };
     let required = plan.required_stages()?;
@@ -560,6 +639,7 @@ fn run_build(
             stages.push(StageState {
                 index: plan_stage.index,
                 base_count: 0,
+                base_reference: None,
                 base_kind: CacheKind::Application,
                 layers: Vec::new(),
                 config: Map::new(),
@@ -637,9 +717,13 @@ fn run_build(
         layers,
         platform: opts.platform,
     };
+    let remote = target.base_reference.take().map(|reference| RemoteBase {
+        reference,
+        layer_count: target.base_count,
+    });
     drop(stages);
     drop(workspace);
-    Ok(image)
+    Ok(PreparedImage { image, remote })
 }
 
 fn take_onbuild(config: &mut Map<String, Value>) -> Result<Vec<Instruction>> {
@@ -768,6 +852,7 @@ impl<'a> Engine<'a> {
         let mut state = StageState {
             index: plan_stage.index,
             base_count: 0,
+            base_reference: None,
             base_kind: CacheKind::Application,
             layers: Vec::new(),
             config: Map::new(),
@@ -793,6 +878,7 @@ impl<'a> Engine<'a> {
                 // Share only the original image. A FROM of a build stage can
                 // include application files that change on every rebuild.
                 state.base_count = previous.base_count;
+                state.base_reference = previous.base_reference.clone();
                 state.base_kind = previous.base_kind;
                 state.config = previous.config.clone();
                 state.history = previous.history.clone();
@@ -835,6 +921,9 @@ impl<'a> Engine<'a> {
                     .unwrap_or_default();
                 state.layers = base.layers.clone();
                 state.base_count = state.layers.len();
+                if self.deferred.is_some() {
+                    state.base_reference = Some(reference.clone());
+                }
                 state.config = config;
                 state.history = history;
             }
@@ -1592,7 +1681,11 @@ impl<'a> Engine<'a> {
                             ))
                         })?;
                         let root = self
-                            .extracted_base(&base.layers, plan.base_kind(&reference))?
+                            .extracted_base(
+                                &base.layers,
+                                plan.base_kind(&reference),
+                                Some(&reference),
+                            )?
                             .path()
                             .to_owned();
                         (root, true, false, None)
@@ -2000,7 +2093,17 @@ impl<'a> Engine<'a> {
         Ok((uid, gid))
     }
 
-    fn extracted_base(&self, layers: &[Layer], kind: CacheKind) -> Result<ExtractedBase> {
+    fn extracted_base(
+        &self,
+        layers: &[Layer],
+        kind: CacheKind,
+        source: Option<&ImageRef>,
+    ) -> Result<ExtractedBase> {
+        if let (Some(deferred), Some(source)) = (&self.deferred, source) {
+            deferred
+                .runtime
+                .block_on(deferred.registry.ensure_layers(source, layers))?;
+        }
         let key = Store::json_cache_key(&json!([
             "lower-v0",
             self.ids.uids,
@@ -2042,7 +2145,11 @@ impl<'a> Engine<'a> {
             fs::create_dir(&dir)?;
             (StageTree::plain(dir), 0)
         } else {
-            let base = self.extracted_base(&stage.layers[..stage.base_count], stage.base_kind)?;
+            let base = self.extracted_base(
+                &stage.layers[..stage.base_count],
+                stage.base_kind,
+                stage.base_reference.as_ref(),
+            )?;
             match base {
                 ExtractedBase::Private(path) => (StageTree::plain(path), stage.base_count),
                 ExtractedBase::Shared(lower) => {
@@ -3668,6 +3775,7 @@ mod tests {
                 ids: IdMap2::detect(),
                 overlay: false,
                 bases: HashMap::new(),
+                deferred: None,
                 named_contexts: HashMap::new(),
             };
             let mut stage = engine.initial_stage(&plan.stages[0], &[])?;

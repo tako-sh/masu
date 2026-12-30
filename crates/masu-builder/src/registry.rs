@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tokio_util::io::ReaderStream;
 
-use crate::builder::BuiltImage;
+use crate::builder::{BuiltImage, RemoteBase};
 use crate::output::oci_layer_media_type;
 use crate::platform::Platform;
 use crate::reference::ImageRef;
@@ -30,6 +30,7 @@ const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_BLOB_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_CONCURRENT_DOWNLOADS: usize = 6;
+const MAX_CONCURRENT_UPLOADS: usize = 4;
 
 #[derive(Clone, Debug)]
 pub struct BaseImage {
@@ -224,14 +225,15 @@ impl RegistryClient {
         })
     }
 
-    /// Resolve a base image reference for a platform, downloading missing
-    /// config and layer blobs into the local content-addressed store.
+    /// Resolve a platform and verify the config. A push-only build can
+    /// defer filesystem blobs until an instruction or an upload needs them.
     pub async fn pull(
         &self,
         reference: &ImageRef,
         platform: Platform,
         pull: bool,
         kind: CacheKind,
+        defer_layers: bool,
     ) -> Result<BaseImage> {
         let canonical = reference.canonical_name();
         let cache_key = Store::json_cache_key(&serde_json::json!({
@@ -264,6 +266,11 @@ impl RegistryClient {
             })?,
             &format!("config of {canonical}"),
         )?;
+        if config_desc.size > MAX_CONFIG_BYTES {
+            return Err(BuildError::new(format!(
+                "config for {canonical} exceeds the size limit"
+            )));
+        }
         let layer_values = manifest
             .get("layers")
             .and_then(Value::as_array)
@@ -271,6 +278,12 @@ impl RegistryClient {
         let mut layer_descs = Vec::with_capacity(layer_values.len());
         for value in layer_values {
             let desc = parse_descriptor(value, &format!("layer of {canonical}"))?;
+            if desc.size > MAX_BLOB_BYTES {
+                return Err(BuildError::new(format!(
+                    "blob {} exceeds the maximum supported size",
+                    desc.digest
+                )));
+            }
             if desc.media_type.contains("nondistributable") || desc.media_type.contains("foreign") {
                 return Err(BuildError::new(format!(
                     "unsupported non-distributable base layer in {}",
@@ -279,17 +292,19 @@ impl RegistryClient {
             }
             layer_descs.push(desc);
         }
-        // Config and layers are fetched concurrently after the manifest.
+        // Keep all descriptors in the cache record. A later local build
+        // still checks every blob and fills in any missing layers.
         let mut work = vec![config_desc.clone()];
         work.extend(layer_descs.iter().cloned());
-        self.ensure_blobs(reference, &work).await?;
+        self.ensure_blobs(reference, if defer_layers { &work[..1] } else { &work })
+            .await?;
 
         let config_bytes = self
             .store
             .read_blob_limited(&config_desc.digest, MAX_CONFIG_BYTES)?;
-        if format!("sha256:{}", sha256_hex(&config_bytes)) != config_desc.digest {
+        if config_bytes.len() as u64 != config_desc.size {
             return Err(BuildError::new(format!(
-                "config blob digest mismatch for {canonical}"
+                "config blob size mismatch for {canonical}"
             )));
         }
         let config: Value = serde_json::from_slice(&config_bytes)
@@ -482,6 +497,18 @@ impl RegistryClient {
         }
         let bytes = bounded_body(response, MAX_MANIFEST_BYTES).await?;
         Ok((bytes, content_type))
+    }
+
+    pub(crate) async fn ensure_layers(&self, reference: &ImageRef, layers: &[Layer]) -> Result<()> {
+        let descriptors: Vec<_> = layers
+            .iter()
+            .map(|layer| Descriptor {
+                media_type: layer.media_type.clone(),
+                digest: layer.digest.clone(),
+                size: layer.size,
+            })
+            .collect();
+        self.ensure_blobs(reference, &descriptors).await
     }
 
     async fn ensure_blobs(&self, reference: &ImageRef, descriptors: &[Descriptor]) -> Result<()> {
@@ -705,9 +732,10 @@ impl RegistryClient {
         }
         let mut url = reqwest::Url::parse(realm)
             .map_err(|_| BuildError::new("invalid registry token realm"))?;
-        url.query_pairs_mut()
-            .append_pair("service", service)
-            .append_pair("scope", scope);
+        url.query_pairs_mut().append_pair("service", service);
+        for item in scope.split_ascii_whitespace() {
+            url.query_pairs_mut().append_pair("scope", item);
+        }
         let mut request = self.client.get(url);
         if let Some((user, pass)) = self
             .credentials
@@ -892,6 +920,17 @@ fn registry_origin(endpoint: &str) -> String {
     }
 }
 
+fn check_reported_digest(response: &Response, expected: &str) -> Result<()> {
+    if let Some(reported) = response.headers().get("docker-content-digest")
+        && reported.as_bytes() != expected.as_bytes()
+    {
+        return Err(BuildError::new(format!(
+            "registry returned an unexpected digest for {expected}"
+        )));
+    }
+    Ok(())
+}
+
 enum PushBody {
     Empty,
     Bytes(Vec<u8>),
@@ -909,6 +948,13 @@ impl PushBody {
                 let file = tokio::fs::File::open(path).await.map_err(|e| {
                     BuildError::new(format!("open registry upload {}: {e}", path.display()))
                 })?;
+                let meta = file.metadata().await?;
+                if !meta.is_file() || meta.len() != *size {
+                    return Err(BuildError::new(format!(
+                        "upload blob {} has the wrong size",
+                        path.display()
+                    )));
+                }
                 let stream = ReaderStream::new(file);
                 request
                     .header(reqwest::header::CONTENT_LENGTH, *size)
@@ -916,6 +962,15 @@ impl PushBody {
             }
         })
     }
+}
+
+pub(crate) fn validate_destination(reference: &ImageRef) -> Result<()> {
+    if reference.digest.is_some() || reference.tag.is_none() {
+        return Err(BuildError::new(
+            "registry push requires a tagged repository",
+        ));
+    }
+    Ok(())
 }
 
 pub async fn push_images(images: &[BuiltImage], reference: &ImageRef) -> Result<String> {
@@ -929,36 +984,50 @@ pub async fn push_images(images: &[BuiltImage], reference: &ImageRef) -> Result<
             ));
         }
     }
+    validate_destination(reference)?;
     let client = RegistryClient::new(images[0].store.clone())?;
-    client.push_images(reference, images).await
+    client
+        .push_images(reference, images.iter().map(|image| (image, None)))
+        .await
 }
 
 impl RegistryClient {
-    pub async fn push_images(&self, reference: &ImageRef, images: &[BuiltImage]) -> Result<String> {
-        if reference.digest.is_some() || reference.tag.is_none() {
-            return Err(BuildError::new(
-                "registry push requires a tagged repository",
-            ));
-        }
+    pub(crate) async fn push_images<'a>(
+        &self,
+        reference: &ImageRef,
+        images: impl IntoIterator<Item = (&'a BuiltImage, Option<&'a RemoteBase>)>,
+    ) -> Result<String> {
         let scope = format!("repository:{}:pull,push", reference.repository);
         struct PendingManifest {
             descriptor: Value,
             bytes: Vec<u8>,
         }
         let mut pending = Vec::new();
-        for image in images {
-            for layer in &image.layers {
-                self.push_blob_file(
-                    reference,
-                    &layer.digest,
-                    &image.store.blob_path(&layer.digest),
-                    layer.size,
-                    &scope,
-                )
-                .await?;
-            }
-            self.push_blob_bytes(reference, &image.config_id, &image.config_bytes, &scope)
-                .await?;
+        let mut pushed = HashSet::new();
+        for (image, base) in images {
+            let layers = image
+                .layers
+                .iter()
+                .enumerate()
+                .filter(|(_, layer)| pushed.insert(&layer.digest));
+            stream::iter(layers.map(|(index, layer)| {
+                let source = base
+                    .filter(|b| index < b.layer_count)
+                    .map(|b| (&b.reference, layer));
+                let body = PushBody::File(image.store.blob_path(&layer.digest), layer.size);
+                self.upload_blob(reference, &layer.digest, body, &scope, source)
+            }))
+            .buffer_unordered(MAX_CONCURRENT_UPLOADS)
+            .try_collect::<Vec<_>>()
+            .await?;
+            self.upload_blob(
+                reference,
+                &image.config_id,
+                PushBody::Bytes(image.config_bytes.clone()),
+                &scope,
+                None,
+            )
+            .await?;
             let layers: Vec<Value> = image
                 .layers
                 .iter()
@@ -1050,40 +1119,57 @@ impl RegistryClient {
         .await?;
         Ok(digest)
     }
-    async fn push_blob_file(
+
+    async fn start_upload(
         &self,
         reference: &ImageRef,
+        url: &reqwest::Url,
         digest: &str,
-        path: &Path,
-        size: u64,
         scope: &str,
-    ) -> Result<()> {
-        let meta = fs::metadata(path)
-            .map_err(|e| BuildError::new(format!("open upload blob {}: {e}", path.display())))?;
-        if !meta.is_file() || meta.len() != size {
-            return Err(BuildError::new(format!(
-                "upload blob {} is missing or has the wrong size",
-                path.display()
-            )));
+        source: Option<&ImageRef>,
+    ) -> Result<Response> {
+        if let Some(source) = source
+            && source.api_endpoint() == reference.api_endpoint()
+            && source.repository != reference.repository
+        {
+            let mut mount = url.clone();
+            mount
+                .query_pairs_mut()
+                .append_pair("mount", digest)
+                .append_pair("from", &source.repository);
+            let scopes = format!("{scope} repository:{}:pull", source.repository);
+            let response = self
+                .push_request(
+                    reference,
+                    Method::POST,
+                    mount.as_str(),
+                    &[],
+                    &PushBody::Empty,
+                    &scopes,
+                )
+                .await?;
+            // Distribution returns 201 for a mount or 202 with a ready
+            // upload session. Some implementations reject mount parameters.
+            if !matches!(
+                response.status(),
+                StatusCode::BAD_REQUEST
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::NOT_FOUND
+                    | StatusCode::METHOD_NOT_ALLOWED
+                    | StatusCode::NOT_IMPLEMENTED
+            ) {
+                return Ok(response);
+            }
         }
-        self.upload_blob(
+        self.push_request(
             reference,
-            digest,
-            PushBody::File(path.to_path_buf(), size),
+            Method::POST,
+            url.as_str(),
+            &[],
+            &PushBody::Empty,
             scope,
         )
         .await
-    }
-
-    async fn push_blob_bytes(
-        &self,
-        reference: &ImageRef,
-        digest: &str,
-        bytes: &[u8],
-        scope: &str,
-    ) -> Result<()> {
-        self.upload_blob(reference, digest, PushBody::Bytes(bytes.to_vec()), scope)
-            .await
     }
 
     async fn upload_blob(
@@ -1092,6 +1178,7 @@ impl RegistryClient {
         digest: &str,
         body: PushBody,
         scope: &str,
+        source: Option<(&ImageRef, &Layer)>,
     ) -> Result<()> {
         let origin = registry_origin(reference.api_endpoint());
         let check_url = format!("{origin}/v2/{}/blobs/{digest}", reference.repository);
@@ -1106,7 +1193,7 @@ impl RegistryClient {
             )
             .await?;
         if response.status().is_success() {
-            return Ok(());
+            return check_reported_digest(&response, digest);
         }
         if response.status() != StatusCode::NOT_FOUND {
             return Err(BuildError::new(format!(
@@ -1114,15 +1201,18 @@ impl RegistryClient {
                 response.status()
             )));
         }
-        let upload_url = format!("{origin}/v2/{}/blobs/uploads/", reference.repository);
+        let upload_url = reqwest::Url::parse(&format!(
+            "{origin}/v2/{}/blobs/uploads/",
+            reference.repository
+        ))
+        .map_err(|_| BuildError::new("invalid registry upload URL"))?;
         let response = self
-            .push_request(
+            .start_upload(
                 reference,
-                Method::POST,
                 &upload_url,
-                &[],
-                &PushBody::Empty,
+                digest,
                 scope,
+                source.map(|(image, _)| image),
             )
             .await?;
         let status = response.status();
@@ -1132,29 +1222,23 @@ impl RegistryClient {
             )));
         }
         if status == StatusCode::CREATED {
-            return Ok(());
+            return check_reported_digest(&response, digest);
         }
         let location = response
             .headers()
             .get(reqwest::header::LOCATION)
             .and_then(|value| value.to_str().ok())
             .ok_or_else(|| BuildError::new("registry upload did not return a location"))?;
-        let mut target = if location.starts_with("http://") || location.starts_with("https://") {
-            reqwest::Url::parse(location)
-                .map_err(|_| BuildError::new("invalid registry upload location"))?
-        } else if location.starts_with('/') {
-            reqwest::Url::parse(&format!("{origin}{location}"))
-                .map_err(|_| BuildError::new("invalid registry upload location"))?
-        } else {
-            reqwest::Url::parse(&format!(
-                "{origin}/v2/{}/blobs/uploads/{location}",
-                reference.repository
-            ))
-            .map_err(|_| BuildError::new("invalid registry upload location"))?
-        };
+        let mut target = upload_url
+            .join(location)
+            .map_err(|_| BuildError::new("invalid registry upload location"))?;
         target.query_pairs_mut().append_pair("digest", digest);
-        let response = self
-            .push_request(
+        if let Some((source, layer)) = source {
+            self.ensure_layers(source, std::slice::from_ref(layer))
+                .await?;
+        }
+        let response = if target.origin() == upload_url.origin() {
+            self.push_request(
                 reference,
                 Method::PUT,
                 target.as_str(),
@@ -1162,14 +1246,32 @@ impl RegistryClient {
                 &body,
                 scope,
             )
-            .await?;
+            .await?
+        } else {
+            // A signed storage URL gets the body but no registry credentials.
+            if target.scheme() != "https" {
+                return Err(BuildError::new(
+                    "external registry upload location must use HTTPS",
+                ));
+            }
+            let put = self
+                .client
+                .put(target)
+                .header(CONTENT_TYPE, "application/octet-stream");
+            body.apply(put).await?.send().await.map_err(|e| {
+                BuildError::new(format!(
+                    "registry storage upload failed: {}",
+                    e.without_url()
+                ))
+            })?
+        };
         if !response.status().is_success() {
             return Err(BuildError::new(format!(
                 "upload registry blob {digest} failed with HTTP {}",
                 response.status()
             )));
         }
-        Ok(())
+        check_reported_digest(&response, digest)
     }
 
     async fn push_manifest(
@@ -1202,7 +1304,7 @@ impl RegistryClient {
                 response.status()
             )));
         }
-        Ok(())
+        check_reported_digest(&response, &format!("sha256:{}", sha256_hex(bytes)))
     }
 
     async fn push_request(
@@ -1254,13 +1356,9 @@ impl RegistryClient {
                     .get("realm")
                     .ok_or_else(|| BuildError::new("registry did not provide a bearer realm"))?;
                 let service = params.get("service").cloned().unwrap_or_default();
-                let challenge_scope = params
-                    .get("scope")
-                    .cloned()
-                    .unwrap_or_else(|| scope.to_string());
-                let token = self
-                    .fetch_token(reference, realm, &service, &challenge_scope)
-                    .await?;
+                // A mount needs pull on the source as well as push on the
+                // destination, even if the challenge names only the latter.
+                let token = self.fetch_token(reference, realm, &service, scope).await?;
                 self.tokens.lock().unwrap().insert(token_key.clone(), token);
             } else if lower.starts_with("basic") {
                 basic = Some(
@@ -1286,6 +1384,7 @@ impl RegistryClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{BuildOptions, build, build_and_push};
 
     #[test]
     fn parses_bearer_challenges_with_quoted_values() {
@@ -1307,14 +1406,79 @@ mod tests {
         assert!(validate_digest("sha256:abc").is_err());
         assert!(validate_digest(&format!("sha256:{}", "a".repeat(64))).is_ok());
     }
-    type RegistryData = std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>;
-    fn spawn_mock_registry() -> (u16, RegistryData) {
+
+    #[derive(Default)]
+    struct RegistryData {
+        files: HashMap<String, Vec<u8>>,
+        requests: Vec<String>,
+        mount_status: Option<u16>,
+    }
+
+    impl RegistryData {
+        fn request(&mut self, method: &str, target: &str, body: Vec<u8>) -> (u16, String, Vec<u8>) {
+            self.requests.push(format!("{method} {target}"));
+            let url = reqwest::Url::parse(&format!("http://localhost{target}")).unwrap();
+            let path = url.path();
+            let params: HashMap<_, _> = url.query_pairs().collect();
+            let mut headers = String::new();
+            let mut data = Vec::new();
+            let status = match method {
+                "GET" | "HEAD" => match self.files.get(path) {
+                    Some(bytes) => {
+                        if method == "GET" {
+                            data = bytes.clone();
+                        }
+                        200
+                    }
+                    None => 404,
+                },
+                "POST" if path.ends_with("/blobs/uploads/") => {
+                    headers = format!("Location: {path}upload-1?state=ready\r\n");
+                    if let Some(digest) = params.get("mount") {
+                        if let Some(status) = self.mount_status {
+                            return (status, headers, data);
+                        }
+                        let from = &params["from"];
+                        let src = format!("/v2/{from}/blobs/{digest}");
+                        let dest = format!("{}{digest}", path.strip_suffix("uploads/").unwrap());
+                        let Some(bytes) = self.files.get(&src).cloned() else {
+                            return (404, headers, data);
+                        };
+                        self.files.insert(dest, bytes);
+                        headers = format!("Docker-Content-Digest: {digest}\r\n");
+                        201
+                    } else {
+                        202
+                    }
+                }
+                "PUT" if path.ends_with("/blobs/uploads/upload-1") => {
+                    let digest = &params["digest"];
+                    let prefix = path.strip_suffix("uploads/upload-1").unwrap();
+                    if params["state"] != "ready"
+                        || *digest != format!("sha256:{}", sha256_hex(&body))
+                    {
+                        return (400, headers, data);
+                    }
+                    self.files.insert(format!("{prefix}{digest}"), body);
+                    201
+                }
+                "PUT" if path.contains("/manifests/") => {
+                    self.files.insert(path.into(), body);
+                    201
+                }
+                _ => 404,
+            };
+            (status, headers, data)
+        }
+    }
+
+    fn spawn_mock_registry() -> (u16, std::sync::Arc<Mutex<RegistryData>>) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::{Arc, Mutex};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let stored: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let stored = Arc::new(Mutex::new(RegistryData::default()));
         let state = stored.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -1359,50 +1523,232 @@ mod tests {
                     let mut parts = request_line.split_whitespace();
                     let method = parts.next().unwrap_or_default();
                     let target = parts.next().unwrap_or_default();
-                    let path = target.split('?').next().unwrap_or(target);
-                    let lower_headers = headers.to_ascii_lowercase();
-                    let (status, extra_headers) = if method == "HEAD" && path.contains("/blobs/") {
-                        let digest = path.rsplit('/').next().unwrap_or_default();
-                        if state
-                            .lock()
-                            .unwrap()
-                            .contains_key(&format!("blob:{digest}"))
-                        {
-                            ("200 OK", String::new())
-                        } else {
-                            ("404 Not Found", String::new())
-                        }
-                    } else if method == "POST" && path.ends_with("/blobs/uploads/") {
-                        ("202 Accepted", format!("Location: {path}upload-1\r\n"))
-                    } else if method == "PUT" && path.contains("/blobs/uploads/") {
-                        let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
-                        let digest = query
-                            .split('&')
-                            .find_map(|p| p.strip_prefix("digest="))
-                            .unwrap_or("unknown")
-                            .replace("%3A", ":")
-                            .replace("%3a", ":");
-                        state.lock().unwrap().insert(format!("blob:{digest}"), body);
-                        ("201 Created", String::new())
-                    } else if method == "PUT" && path.contains("/manifests/") {
-                        let name = path.rsplit('/').next().unwrap_or_default();
-                        state
-                            .lock()
-                            .unwrap()
-                            .insert(format!("manifest:{name}"), body);
-                        ("201 Created", String::new())
-                    } else {
-                        ("404 Not Found", String::new())
-                    };
-                    let _ = lower_headers;
+                    let (status, extra_headers, bytes) =
+                        state.lock().unwrap().request(method, target, body);
                     let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n{extra_headers}\r\n"
+                        "HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
+                        bytes.len()
                     );
                     let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.write_all(&bytes);
                 });
             }
         });
         (port, stored)
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        source: ImageRef,
+        base: BuiltImage,
+        data: std::sync::Arc<Mutex<RegistryData>>,
+    }
+
+    impl Fixture {
+        async fn new(extra: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (port, data) = spawn_mock_registry();
+            let source = ImageRef::parse(&format!("127.0.0.1:{port}/upstream/base:v1")).unwrap();
+            let context = dir.path().join("context");
+            fs::create_dir(&context).unwrap();
+            fs::write(context.join("seed"), "parent").unwrap();
+            fs::write(context.join("app"), "new").unwrap();
+            fs::write(
+                context.join("Dockerfile"),
+                format!("FROM scratch\nCOPY seed /data/seed\nENV BASE=original\n{extra}\n"),
+            )
+            .unwrap();
+            let mut opts = BuildOptions::new(context);
+            opts.store = Some(dir.path().join("seed"));
+            let base = build(opts).await.unwrap();
+            push_images(std::slice::from_ref(&base), &source)
+                .await
+                .unwrap();
+            data.lock().unwrap().requests.clear();
+            Self {
+                dir,
+                source,
+                base,
+                data,
+            }
+        }
+
+        fn options(&self, name: &str, instructions: &str) -> BuildOptions {
+            let context = self.dir.path().join("context");
+            fs::write(
+                context.join("Dockerfile"),
+                format!("FROM {}\n{instructions}\n", self.source),
+            )
+            .unwrap();
+            let mut opts = BuildOptions::new(context);
+            opts.store = Some(self.dir.path().join(name));
+            opts
+        }
+
+        fn dest(&self, name: &str) -> ImageRef {
+            ImageRef::parse(&format!("{}/{name}:out", self.source.registry)).unwrap()
+        }
+
+        fn downloads(&self) -> usize {
+            let request = format!("GET /v2/upstream/base/blobs/{}", self.base.layers[0].digest);
+            self.data
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .filter(|req| **req == request)
+                .count()
+        }
+    }
+
+    #[tokio::test]
+    async fn push_reuses_remote_layers_and_local_exports_remain_complete() {
+        let f = Fixture::new("").await;
+        let opts = f.options("cold", "COPY --link app /etc/config\nLABEL mode=remote");
+        let dest = f.dest("team/apps/service");
+        let pushed = build_and_push(opts.clone(), &dest).await.unwrap();
+        assert_eq!(pushed.layers.len(), 2);
+        assert_eq!(pushed.layers[0], f.base.layers[0]);
+        let store = Store::new(opts.store.clone().unwrap()).unwrap();
+        assert!(!store.blob_path(&pushed.layers[0].digest).exists());
+        assert_eq!(f.downloads(), 0);
+        {
+            let data = f.data.lock().unwrap();
+            let app =
+                &data.files[&format!("/v2/team/apps/service/blobs/{}", pushed.layers[1].digest)];
+            assert_eq!(
+                format!("sha256:{}", sha256_hex(app)),
+                pushed.layers[1].digest
+            );
+            assert_eq!(
+                data.requests
+                    .iter()
+                    .filter(|req| req.contains("?mount=") && req.contains("&from=upstream%2Fbase"))
+                    .count(),
+                1
+            );
+            let manifest = &data.files["/v2/team/apps/service/manifests/out"];
+            assert_eq!(
+                pushed.manifest_digest,
+                format!("sha256:{}", sha256_hex(manifest))
+            );
+        }
+        let local = build(opts.clone()).await.unwrap();
+        assert_eq!(f.downloads(), 1);
+        assert_eq!(local.config_id, pushed.config_id);
+        assert_eq!(local.layers, pushed.layers);
+        let top = f.dir.path().join("unpacked");
+        local.materialize_rootfs(&top).unwrap();
+        assert_eq!(fs::read(top.join("data/seed")).unwrap(), b"parent");
+        assert_eq!(fs::read(top.join("etc/config")).unwrap(), b"new");
+        assert_eq!(
+            push_images(&[local], &dest).await.unwrap(),
+            pushed.manifest_digest
+        );
+        fs::write(opts.context.join("app"), "edit").unwrap();
+        let edited = build_and_push(opts, &dest).await.unwrap();
+        assert_ne!(edited.manifest_digest, pushed.manifest_digest);
+        assert_ne!(edited.layers[1], pushed.layers[1]);
+    }
+
+    #[tokio::test]
+    async fn push_only_reads_the_base_when_an_instruction_needs_files() {
+        let f = Fixture::new("").await;
+        let same = f.dest("upstream/base");
+        let metadata = f.options("metadata", "ENV EDIT=one");
+        let tagged = build_and_push(metadata, &same).await.unwrap();
+        assert_eq!(tagged.layers, f.base.layers);
+        assert_eq!(f.downloads(), 0);
+        assert!(
+            !f.data
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .any(|s| s.contains("?mount="))
+        );
+
+        let plain = f.options("plain", "COPY app /data");
+        let pushed = build_and_push(plain.clone(), &same).await.unwrap();
+        assert_eq!(f.downloads(), 1);
+        let local = build(plain).await.unwrap();
+        assert_eq!(pushed.config_id, local.config_id);
+        let top = f.dir.path().join("plain-root");
+        local.materialize_rootfs(&top).unwrap();
+        assert_eq!(fs::read(top.join("data/app")).unwrap(), b"new");
+
+        let trigger = Fixture::new("ONBUILD COPY app /data").await;
+        let opts = trigger.options("trigger", "ENV EDIT=two");
+        let out = build_and_push(opts, &trigger.dest("team/app"))
+            .await
+            .unwrap();
+        assert_eq!(trigger.downloads(), 1);
+        assert_eq!(out.layers.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn mount_fallback_uses_the_offered_session_and_checks_downloads() {
+        let f = Fixture::new("").await;
+        for (index, status) in [202, 405].into_iter().enumerate() {
+            {
+                let mut data = f.data.lock().unwrap();
+                data.mount_status = Some(status);
+                data.requests.clear();
+            }
+            let name = format!("mirror{index}");
+            let opts = f.options(&name, "");
+            let pushed = build_and_push(opts, &f.dest(&name)).await.unwrap();
+            assert_eq!(pushed.layers, f.base.layers);
+            assert_eq!(f.downloads(), 1);
+            let data = f.data.lock().unwrap();
+            let posts = data
+                .requests
+                .iter()
+                .filter(|s| s.starts_with("POST "))
+                .count();
+            // Exactly one config upload plus a single layer upload session.
+            assert_eq!(posts, if status == 202 { 2 } else { 3 });
+            assert_eq!(
+                data.files[&format!("/v2/{name}/blobs/{}", pushed.layers[0].digest)],
+                data.files[&format!("/v2/upstream/base/blobs/{}", pushed.layers[0].digest)]
+            );
+        }
+
+        let blob = format!("/v2/upstream/base/blobs/{}", f.base.layers[0].digest);
+        f.data.lock().unwrap().files.get_mut(&blob).unwrap()[0] ^= 1;
+        let error = build_and_push(f.options("broken", ""), &f.dest("broken"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("checksum"), "{error}");
+        assert!(
+            !f.data
+                .lock()
+                .unwrap()
+                .files
+                .contains_key("/v2/broken/manifests/out")
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_registry_push_never_sends_a_mount_request() {
+        let f = Fixture::new("").await;
+        let (port, data) = spawn_mock_registry();
+        let dest = ImageRef::parse(&format!("127.0.0.1:{port}/out:v2")).unwrap();
+        let pushed = build_and_push(f.options("mirror", "LABEL build=1"), &dest)
+            .await
+            .unwrap();
+        assert_eq!(f.downloads(), 1);
+        let data = data.lock().unwrap();
+        assert!(
+            !data
+                .requests
+                .iter()
+                .any(|s| s.contains("?mount=") || s.contains("upstream"))
+        );
+        assert!(
+            data.files
+                .contains_key(&format!("/v2/out/blobs/{}", pushed.layers[0].digest))
+        );
     }
 
     #[tokio::test]
@@ -1438,7 +1784,13 @@ mod tests {
         let digest = push_images(std::slice::from_ref(&image), &reference)
             .await
             .unwrap();
-        let manifest_bytes = stored.lock().unwrap().get("manifest:ci").cloned().unwrap();
+        let manifest_bytes = stored
+            .lock()
+            .unwrap()
+            .files
+            .get("/v2/team/app/manifests/ci")
+            .cloned()
+            .unwrap();
         assert_eq!(digest, format!("sha256:{}", sha256_hex(&manifest_bytes)));
         let manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();
         assert_eq!(manifest["config"]["digest"], image.config_id);
@@ -1451,11 +1803,17 @@ mod tests {
             let locked = stored.lock().unwrap();
             let compressed = fs::read(store.blob_path(&layer.digest)).unwrap();
             assert_eq!(
-                locked.get(&format!("blob:{}", layer.digest)).unwrap(),
+                locked
+                    .files
+                    .get(&format!("/v2/team/app/blobs/{}", layer.digest))
+                    .unwrap(),
                 &compressed
             );
             assert_eq!(
-                locked.get(&format!("blob:{}", image.config_id)).unwrap(),
+                locked
+                    .files
+                    .get(&format!("/v2/team/app/blobs/{}", image.config_id))
+                    .unwrap(),
                 &image.config_bytes
             );
         }
@@ -1463,7 +1821,11 @@ mod tests {
         let second = make_image("amd64");
         let index_digest = push_images(&[image, second], &reference).await.unwrap();
         let stored = stored.lock().unwrap();
-        let index_bytes = stored.get("manifest:ci").unwrap().clone();
+        let index_bytes = stored
+            .files
+            .get("/v2/team/app/manifests/ci")
+            .unwrap()
+            .clone();
         assert_eq!(index_digest, format!("sha256:{}", sha256_hex(&index_bytes)));
         let index: Value = serde_json::from_slice(&index_bytes).unwrap();
         assert_eq!(
@@ -1476,7 +1838,11 @@ mod tests {
         assert_eq!(manifests[1]["platform"]["architecture"], "amd64");
         for manifest in manifests {
             let digest = manifest["digest"].as_str().unwrap();
-            assert!(stored.contains_key(&format!("manifest:{digest}")));
+            assert!(
+                stored
+                    .files
+                    .contains_key(&format!("/v2/team/app/manifests/{digest}"))
+            );
         }
     }
 }
