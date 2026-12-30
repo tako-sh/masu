@@ -1,45 +1,36 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1368" height="864" viewBox="0 0 1368 864" font-family="Arial, Helvetica, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="1368" height="711" viewBox="0 0 1368 711" font-family="Arial, Helvetica, sans-serif">
 <defs><radialGradient id="bg"><stop stop-color="#2b1930"/><stop offset="1" stop-color="#170f20"/></radialGradient></defs>
 <rect width="100%" height="100%" fill="url(#bg)"/>
 <rect x="39" y="123" width="1290.00" height="3" fill="#56475e" rx="3"/>
-<rect x="39" y="747" width="1290.00" height="3" fill="#56475e" rx="3"/>
+<rect x="39" y="594" width="1290.00" height="3" fill="#56475e" rx="3"/>
 <text x="39" y="87" font-size="44" font-weight="600" text-anchor="start" fill="#c9bdd4">Engine</text>
 <text x="39" y="210" font-size="47" font-weight="600" text-anchor="start" fill="#a4dfce">Roka</text>
 <text x="39" y="363" font-size="47" font-weight="600" text-anchor="start" fill="#fff4ea">Podman</text>
 <text x="39" y="516" font-size="47" font-weight="600" text-anchor="start" fill="#fff4ea">Docker</text>
-<text x="39" y="669" font-size="47" font-weight="600" text-anchor="start" fill="#fff4ea">nerdctl</text>
 <text x="306" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">Startup</text>
 <rect x="306" y="232" width="300.00" height="18" fill="#453749" rx="3"/>
-<rect x="306" y="232" width="8.01" height="18" fill="#a4dfce" rx="3"/>
+<rect x="306" y="232" width="14.05" height="18" fill="#a4dfce" rx="3"/>
 <text x="306" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">6.4</text>
 <rect x="306" y="385" width="300.00" height="18" fill="#453749" rx="3"/>
-<rect x="306" y="385" width="106.13" height="18" fill="#f39885" rx="3"/>
+<rect x="306" y="385" width="186.24" height="18" fill="#f39885" rx="3"/>
 <text x="306" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">84.4</text>
 <text x="606" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">13.3×</text>
 <rect x="306" y="538" width="300.00" height="18" fill="#453749" rx="3"/>
-<rect x="306" y="538" width="170.95" height="18" fill="#f39885" rx="3"/>
+<rect x="306" y="538" width="300.00" height="18" fill="#f39885" rx="3"/>
 <text x="306" y="516" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">136.0</text>
 <text x="606" y="516" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">21.3×</text>
-<rect x="306" y="691" width="300.00" height="18" fill="#453749" rx="3"/>
-<rect x="306" y="691" width="300.00" height="18" fill="#f39885" rx="3"/>
-<text x="306" y="669" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">238.7</text>
-<text x="606" y="669" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">37.5×</text>
 <text x="660" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">run --rm</text>
 <rect x="660" y="232" width="300.00" height="18" fill="#453749" rx="3"/>
-<rect x="660" y="232" width="8.39" height="18" fill="#a4dfce" rx="3"/>
+<rect x="660" y="232" width="13.92" height="18" fill="#a4dfce" rx="3"/>
 <text x="660" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">10.0</text>
 <rect x="660" y="385" width="300.00" height="18" fill="#453749" rx="3"/>
-<rect x="660" y="385" width="91.41" height="18" fill="#f39885" rx="3"/>
+<rect x="660" y="385" width="151.64" height="18" fill="#f39885" rx="3"/>
 <text x="660" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">109.2</text>
 <text x="960" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">10.9×</text>
 <rect x="660" y="538" width="300.00" height="18" fill="#453749" rx="3"/>
-<rect x="660" y="538" width="180.83" height="18" fill="#f39885" rx="3"/>
+<rect x="660" y="538" width="300.00" height="18" fill="#f39885" rx="3"/>
 <text x="660" y="516" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">216.1</text>
 <text x="960" y="516" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">21.6×</text>
-<rect x="660" y="691" width="300.00" height="18" fill="#453749" rx="3"/>
-<rect x="660" y="691" width="300.00" height="18" fill="#f39885" rx="3"/>
-<text x="660" y="669" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">358.5</text>
-<text x="960" y="669" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">35.8×</text>
 <text x="1014" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">exec</text>
 <rect x="1014" y="232" width="300.00" height="18" fill="#453749" rx="3"/>
 <rect x="1014" y="232" width="12.15" height="18" fill="#a4dfce" rx="3"/>
@@ -52,10 +43,6 @@
 <rect x="1014" y="538" width="137.93" height="18" fill="#f39885" rx="3"/>
 <text x="1014" y="516" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">46.2</text>
 <text x="1314" y="516" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">11.4×</text>
-<rect x="1014" y="691" width="300.00" height="18" fill="#453749" rx="3"/>
-<rect x="1014" y="691" width="156.72" height="18" fill="#f39885" rx="3"/>
-<text x="1014" y="669" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">52.5</text>
-<text x="1314" y="669" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">12.9×</text>
-<text x="39" y="818" font-size="39" font-weight="400" text-anchor="start" fill="#c9bdd4">Warm median in ms</text>
-<text x="1329" y="818" font-size="39" font-weight="400" text-anchor="end" fill="#c9bdd4">Lower is better · Ratios vs Roka</text>
+<text x="39" y="665" font-size="39" font-weight="400" text-anchor="start" fill="#c9bdd4">Warm median in ms</text>
+<text x="1329" y="665" font-size="39" font-weight="400" text-anchor="end" fill="#c9bdd4">Lower is better · Ratios vs Roka</text>
 </svg>

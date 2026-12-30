@@ -17,7 +17,7 @@ on:
       - benchmarks/setup.sh
       - benchmarks/probe.c
       - benchmarks/network.sh
-      - examples/embedded.rs
+      - tests/embedded.rs
       - tests/runtime.sh
       - tests/rollout.sh
       - tests/disk-pressure.sh
@@ -69,7 +69,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libseccomp-dev apache2-utils
           rustup toolchain install stable --profile minimal
-          cargo +stable build --workspace --locked --release --bins --example embedded
+          cargo +stable build --workspace --locked --release --bins
       - name: Package binaries and user services
         run: |
           version=$(cargo +stable metadata --no-deps --locked --format-version 1 |
@@ -79,9 +79,8 @@ jobs:
           name="roka-v$version-linux-$ARCH"
           mkdir -p "dist/$name/systemd"
           install -m 755 target/release/{roka,roka-runtime,roka-run} "dist/$name/"
-          install -m 644 LICENSE README.md "dist/$name/"
-          install -Dm 644 assets/readme-banner.webp "dist/$name/assets/readme-banner.webp"
-          install -m 644 systemd/{*.service,README.md,install-network-helpers.sh} "dist/$name/systemd/"
+          install -m 644 LICENSE systemd/README.md "dist/$name/"
+          install -m 644 systemd/{*.service,install-network-helpers.sh} "dist/$name/systemd/"
           cd dist
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
@@ -95,10 +94,8 @@ jobs:
         run: bash tests/runtime.sh
       - name: Recover a failed migration and roll back a live service
         run: bash tests/rollout.sh
-      - name: Build and run a recorded job from a separate Rust application
-        run: |
-          target/release/examples/embedded "$XDG_RUNTIME_DIR/roka-oci/control.sock" \
-            "$HOME/.local/share/roka-runtime" "$RUNNER_TEMP/embedded-builder" "$(command -v busybox)"
+      - name: Build and run a job through the public Rust API
+        run: cargo +stable test --release --locked --test embedded -- --ignored
       - name: Mount a host directory with a read-only grant
         run: bash tests/grants.sh
       - name: Push and pull a private image by digest

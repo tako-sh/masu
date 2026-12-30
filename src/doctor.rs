@@ -163,7 +163,7 @@ pub async fn check() -> (String, bool) {
         }),
     );
     if let Err(reason) = roka_oci::network::check_bridge_helpers() {
-        writeln!(text, "WARN  Bridges      {reason}. Named networks require these helpers. See systemd/README.md").unwrap();
+        writeln!(text, "WARN  Bridges      {reason}. Named networks require these helpers. See the Linux installation guide for setup.").unwrap();
     }
     (text, ready)
 }

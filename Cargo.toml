@@ -29,7 +29,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-include = ["src/**", "examples/**", "tests/**", "systemd/**", "assets/readme-banner.webp", "README.md", "LICENSE"]
+include = ["src/**", "tests/**", "systemd/**", "assets/readme-banner.webp", "README.md", "LICENSE"]
 
 [features]
 # Only the Linux VM image needs the vsock entry point.

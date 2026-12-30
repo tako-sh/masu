@@ -8,7 +8,7 @@ Include the affected version or commit, operating system, architecture, installa
 
 ## Supported versions
 
-Before the first release, fixes land on `master`. After release, use the latest patch of the current minor version. Upgrade the CLI, supervisor and launcher together using the [installation instructions](systemd/README.md#upgrade-and-rollback). Keep a verified previous archive and a separate backup of persistent data.
+Use the latest patch of the current minor version. Upgrade the CLI, supervisor and launcher together using the [installation instructions](systemd/README.md#upgrade-and-rollback). Keep a verified previous archive and a separate backup of persistent data.
 
 ## Deployment boundary
 

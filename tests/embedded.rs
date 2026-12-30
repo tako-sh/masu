@@ -1,7 +1,8 @@
-//! Build a scratch image and run it through an explicitly selected supervisor.
-#[cfg(target_os = "linux")]
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+#![cfg(target_os = "linux")]
+
+#[tokio::test]
+#[ignore = "requires a running user supervisor and static /bin/busybox"]
+async fn build_and_run_job() -> Result<(), Box<dyn std::error::Error>> {
     use roka_builder::{ImageBuilder, LayerBuilder};
     use roka_oci::{
         client::{ExitStatus, Instance},
@@ -9,17 +10,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     use tokio::io::AsyncReadExt;
 
-    let [socket, data, store, busybox]: [_; 4] = std::env::args_os()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .try_into()
-        .map_err(|_| "expected SOCKET DATA_DIRECTORY BUILD_CACHE STATIC_BUSYBOX")?;
-    let runtime = Instance::connect(socket, data).await?;
+    let socket = roka_oci::run_dir().join("control.sock");
+    let runtime = Instance::connect(socket, roka_oci::data_dir()).await?;
+    let cache = tempfile::tempdir()?;
     let image = ImageBuilder::new()
-        .store(store)
+        .store(cache.path())
         .layer(
             LayerBuilder::new()
-                .file(busybox, "/bin/busybox", 0o755)
+                .file("/bin/busybox", "/bin/busybox", 0o755)
                 .data("/message", b"hello from Roka\n", 0o644),
         )
         .entrypoint(["/bin/busybox", "cat"])
@@ -41,14 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     runtime.remove_stopped(&id).await?;
     let mut message = String::new();
     output?.read_to_string(&mut message).await?;
-    if status != ExitStatus::Code(0) || message != "hello from Roka\n" {
-        return Err(format!("unexpected task result (status {status:?})").into());
-    }
-    print!("{message}");
+    assert_eq!(status, ExitStatus::Code(0));
+    assert_eq!(message, "hello from Roka\n");
     Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn main() {
-    eprintln!("This example requires a local Linux supervisor.");
 }

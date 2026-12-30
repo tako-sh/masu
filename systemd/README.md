@@ -4,6 +4,7 @@ Roka runs as a regular Linux user. The CLI connects to a private Unix socket. Ea
 
 ## Prerequisites
 
+- Prebuilt packages require glibc 2.38 or newer on amd64 and 2.39 or newer on arm64. Check with `getconf GNU_LIBC_VERSION`. CI tests both on Ubuntu 24.04.
 - Native Linux amd64 or arm64 with user namespaces, rootless OverlayFS, TUN, nftables, cgroup v2 and a running systemd user manager. The manager needs delegated CPU, memory and PID controllers. Use a recent systemd with `DelegateSubgroup` and `systemd-run --expand-environment`.
 - Subordinate ranges in `/etc/subuid` and `/etc/subgid`, the `newuidmap` and `newgidmap` helpers, and util-linux with `unshare --map-auto`.
 - slirp4netns, iproute2, nftables with FIB support, coreutils, libseccomp, Bubblewrap and Skopeo. The kernel needs veth support.
@@ -18,23 +19,38 @@ sudo apt-get install uidmap util-linux dbus-user-session slirp4netns iproute2 nf
   bubblewrap skopeo libseccomp2 netavark aardvark-dns
 ```
 
-Ubuntu 24.04 ships Netavark 1.4, which lacks the nftables driver. If you need named networks on that system, run `bash systemd/install-network-helpers.sh` from the package or checkout before starting services. The script verifies pinned Debian 13 packages for amd64 or arm64, then uses sudo to install just Netavark and Aardvark DNS 1.14 under `/usr/local/libexec/roka/`. These take precedence for Roka only. They require glibc 2.39 or newer. Check `roka doctor` for a bridge warning. Direct networking works without these helpers.
-
 Confirm that the user manager can run services with `systemctl --user list-units`. If controllers are missing, ask the administrator to set `Delegate=cpu memory pids cpuset` in a `[Service]` drop-in for `user@<uid>.service` and start a fresh login session. On hosts restricting unprivileged user namespaces, the local policy must permit `unshare` and `bwrap`. Roka recognizes administrator-provided helpers in `/usr/local/libexec/roka/userns/`. Put that directory on your PATH for builds if using those helpers.
 
 ## Install
 
-Use a normal login session for the account that will own the containers. Once a [Linux release](https://github.com/tako-sh/roka/releases) is available, download the matching archive and checksum for your architecture. Verify the checksum with `sha256sum -c roka-v*.tar.gz.sha256` before extracting. From the extracted directory run one command without sudo.
+Use a normal login session for the account that will own the containers. Download and verify the [Roka v0.1.0 Linux package](https://github.com/tako-sh/roka/releases/tag/v0.1.0) for your architecture.
+
+```sh
+arch=$(uname -m | sed 's/^x86_64$/amd64/; s/^aarch64$/arm64/')
+release=https://github.com/tako-sh/roka/releases/download/v0.1.0
+bundle=roka-v0.1.0-linux-$arch
+curl -fLO "$release/$bundle.tar.gz" &&
+curl -fLO "$release/$bundle.tar.gz.sha256" &&
+sha256sum -c "$bundle.tar.gz.sha256" &&
+tar -xzf "$bundle.tar.gz" &&
+cd "$bundle"
+```
+
+To verify the release signature with [Packslip](https://packslip.dev/docs/verifying/), run these commands from the extracted directory.
+
+```sh
+curl -fLO "$release/packslip.sigstore.json" &&
+packslip verify packslip.sigstore.json --artifact "../$bundle.tar.gz" \
+  --issuer https://token.actions.githubusercontent.com \
+  --identity https://github.com/tako-sh/roka/.github/workflows/release.yml@refs/tags/v0.1.0
+```
+
+Ubuntu 24.04 ships Netavark 1.4, which lacks the nftables driver. If you need named networks on that system, run `bash systemd/install-network-helpers.sh` from the package or checkout before starting services. The script verifies pinned Debian 13 packages for amd64 or arm64, then uses sudo to install just Netavark and Aardvark DNS 1.14 under `/usr/local/libexec/roka/`. These take precedence for Roka only. They require glibc 2.39 or newer. Check `roka doctor` for a bridge warning. Direct networking works without these helpers.
+
+From the extracted directory, install without sudo.
 
 ```sh
 ./roka system install
-```
-
-For a source build, run these commands from the repository root instead.
-
-```sh
-cargo build --workspace --release --locked
-target/release/roka system install
 ```
 
 The CLI installs itself, its adjacent `roka-runtime` and `roka-run` executables, and three embedded user services. It enables the supervisor, starts it and runs `roka doctor`. The installer uses `~/.local/lib/roka` for its files and links the commands into `~/.local/bin`. It leaves unrelated files and service drop-ins in place. It does not install host packages or change system policy.
@@ -45,6 +61,8 @@ Put `~/.local/bin` first on your PATH, then check a full launch.
 export PATH="$HOME/.local/bin:$PATH"
 roka run --rm alpine:latest echo hello
 ```
+
+For a source build, run `cargo build --workspace --release --locked` from the repository root, then `target/release/roka system install`.
 
 ### Upgrade and rollback
 

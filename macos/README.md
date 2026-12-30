@@ -4,18 +4,21 @@ Roka on macOS 15+ uses Apple’s Virtualization.framework to boot a Linux VM on 
 
 ## Try it
 
-Until the first signed release is available, download the `roka-macos-arm64` artifact from [CI on master](https://github.com/tako-sh/roka/actions/workflows/ci.yml) or a [manual macOS run](https://github.com/tako-sh/roka/actions/workflows/macos.yml). CI uses ad hoc signatures for local testing.
+Download and verify the [Roka v0.1.0 Apple Silicon bundle](https://github.com/tako-sh/roka/releases/tag/v0.1.0). Both executables are signed with Developer ID and notarized by Apple. Allow internet access on first launch so Gatekeeper can check the ticket.
 
 ```sh
-gh run download RUN_ID --repo tako-sh/roka -n roka-macos-arm64
-shasum -a 256 -c roka-macos-arm64.tar.gz.sha256
-tar xzf roka-macos-arm64.tar.gz
-cd roka-macos-arm64
+release=https://github.com/tako-sh/roka/releases/download/v0.1.0
+bundle=roka-v0.1.0-macos-arm64
+curl -fLO "$release/$bundle.tar.gz" &&
+curl -fLO "$release/$bundle.tar.gz.sha256" &&
+shasum -a 256 -c "$bundle.tar.gz.sha256" &&
+tar -xzf "$bundle.tar.gz" &&
+cd "$bundle"
 ```
 
-For a published version, use the matching `roka-vVERSION-macos-arm64.tar.gz` and `.sha256` files from [GitHub Releases](https://github.com/tako-sh/roka/releases). Verify the checksum and extract the archive as above, using the versioned name. You can also verify the entire archive with `gh attestation verify roka-vVERSION-macos-arm64.tar.gz --repo tako-sh/roka`. The tag workflow signs both Mac executables with Developer ID and submits them to Apple for notarization. Allow internet access on first launch so Gatekeeper can check the ticket.
+To verify the GitHub attestation for the entire archive, including the Linux guest, run `gh attestation verify ../roka-v0.1.0-macos-arm64.tar.gz --repo tako-sh/roka` from the extracted directory.
 
-From the extracted directory, run the VM check and a container.
+Check that virtualization is supported, run a container and add Roka to your current shell.
 
 ```sh
 ./roka-vm --check
@@ -37,7 +40,7 @@ One guest agent handles concurrent commands and forwarded ports. Builds use a se
 
 ## Validation
 
-CI builds the host and guest in parallel. The Mac job runs the host tests, cross-compiles both executables for ARM64 with the Apple SDK and checks their ad hoc signatures. The ARM64 job boots Debian under QEMU and builds and runs a probe from a read-only shared directory. It boots a fresh OS disk with the same data disk and checks the boot ID, stored image, task inventory and ownership of a file in a named volume. On runners with vhost-vsock it also checks concurrent launches, `exec`, port forwarding and cleanup after disconnection. GitHub’s hosted Mac runner lacks nested virtualization, so an actual Apple Silicon boot still needs hardware validation.
+CI builds the host and guest in parallel. The Mac job runs the host tests, builds both executables on Apple Silicon and checks their ad hoc signatures. The ARM64 job boots Debian under QEMU and builds and runs a probe from a read-only shared directory. It boots a fresh OS disk with the same data disk and checks the boot ID, stored image, task inventory and ownership of a file in a named volume. On runners with vhost-vsock it also checks concurrent launches, `exec`, port forwarding and cleanup after disconnection. GitHub’s hosted Mac runner lacks nested virtualization. Use an Apple Silicon Mac to test the full bundle.
 
 On a supported Mac with Python 3, run `bash smoke.sh` from the extracted bundle. The test uses a disposable home directory, pulls Alpine, builds a local image, checks archive transfer and binary exec, and verifies that the image and a named volume survive a VM restart. It disconnects a foreground client, reuses localhost:18081 after guest cleanup, checks that repeating `start` preserves a download in progress and verifies shutdown protection. Linux benchmarks exclude VM overhead.
 
