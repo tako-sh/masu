@@ -22,6 +22,39 @@ def summary(values):
                 samples=values)
 
 
+def measure_copy_tree(project, run, rounds=20):
+    # Hold the byte count small to expose directory walks over VirtioFS.
+    src = project / "src"
+    src.mkdir(parents=True)
+    (project / "Dockerfile").write_text("FROM scratch\nCOPY src/ /src/\n")
+    (project / ".dockerignore").write_text("src/ignored\n")
+    for folder in range(64):
+        sub = src / str(folder)
+        sub.mkdir()
+        for index in range(64):
+            (sub / str(index)).write_bytes(b"00000000")
+    target = src / "32" / "0"
+    ignored = src / "ignored"
+    ignored.write_text("initial")
+    build = ("build", str(project), "-t", "tree-bench")
+    current = run(*build)
+    for trial in range(1, rounds + 1):
+        ignored.write_text(str(trial))
+        if run(*build, metric="cached_copy_4096_files") != current:
+            raise ValueError("An ignored edit changed the image ID")
+        # A same-size change must still invalidate a cached tree, including
+        # when a file sync tool preserves timestamps.
+        info = target.stat()
+        target.write_bytes(f"{trial:08d}".encode())
+        os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+        edited = run(*build, metric="edited_copy_4096_files")
+        if edited == current:
+            raise ValueError("A source edit reused the previous image ID")
+        current = edited
+    if run(*build, "--no-cache") != current:
+        raise ValueError("Cached and uncached image IDs differ")
+
+
 def processes():
     table = subprocess.check_output(["ps", "-axo", "pid=,rss=,comm="], text=True)
     result = {}
@@ -77,6 +110,7 @@ def measure(home, suite):
             record(metric, start)
         if expected is not None and data.strip() != expected:
             raise ValueError(f"Unexpected {args[0]} output: {data!r}")
+        return data.strip()
 
     image = "alpine:3.22"
     probe = ("run", "--rm", image, "echo", "ready")
@@ -162,6 +196,7 @@ def measure(home, suite):
                     run(*build, metric="cached_copy_4mib")
         finally:
             remove("idle")
+        measure_copy_tree(home / "tree", run)
     return {"timing_ms": {k: summary(v) for k, v in samples.items()} if timings else {},
             "memory_mib": ram}
 

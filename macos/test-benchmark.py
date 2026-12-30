@@ -1,4 +1,4 @@
-"""Test the host memory report without requiring nested virtualization."""
+"""Test the host benchmark without requiring nested virtualization."""
 import json
 from pathlib import Path
 import socket
@@ -9,6 +9,32 @@ import unittest
 from unittest.mock import patch
 
 import benchmark
+
+
+class CopyTest(unittest.TestCase):
+    def test_edited_tree(self):
+        with tempfile.TemporaryDirectory() as root:
+            project = Path(root) / "tree"
+            metrics = []
+            versions = []
+
+            def run(*args, metric=None):
+                self.assertEqual(args[:2], ("build", str(project)))
+                if metric:
+                    metrics.append(metric)
+                file = project / "src/32/0"
+                versions.append((file.stat().st_mtime_ns, file.read_bytes()))
+                return versions[-1][1]
+
+            benchmark.measure_copy_tree(project, run, rounds=2)
+            self.assertEqual(metrics, ["cached_copy_4096_files", "edited_copy_4096_files"] * 2)
+            self.assertEqual(len({stamp for stamp, _ in versions}), 1)
+            self.assertEqual([int(v) for _, v in versions], [0, 0, 1, 1, 2, 2])
+            self.assertEqual(len(list(project.glob("src/*/*"))), 4096)
+
+    def test_unchanged_id_after_edit_fails(self):
+        with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(ValueError, "reused"):
+            benchmark.measure_copy_tree(Path(root) / "tree", lambda *a, **kw: b"stale", rounds=1)
 
 
 class MemoryTest(unittest.TestCase):
