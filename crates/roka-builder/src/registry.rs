@@ -16,7 +16,7 @@ use tempfile::NamedTempFile;
 use tokio_util::io::ReaderStream;
 
 use crate::builder::{BuiltImage, RemoteBase};
-use crate::output::oci_layer_media_type;
+use crate::output::oci_manifest;
 use crate::platform::Platform;
 use crate::reference::ImageRef;
 use crate::store::{
@@ -1067,30 +1067,8 @@ impl RegistryClient {
                 uploads.push(self.upload_blob(reference, &layer.digest, body, &scope, source));
             }
             while uploads.try_next().await?.is_some() {}
-            let layers: Vec<Value> = image
-                .layers
-                .iter()
-                .map(|layer| {
-                    json!({
-                        "mediaType": oci_layer_media_type(layer),
-                        "digest": layer.digest,
-                        "size": layer.size,
-                    })
-                })
-                .collect();
-            let manifest = json!({
-                "schemaVersion": 2,
-                "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                "config": {
-                    "mediaType": "application/vnd.oci.image.config.v1+json",
-                    "digest": image.config_id,
-                    "size": image.config_bytes.len(),
-                },
-                "layers": layers,
-            });
-            let bytes =
-                serde_json::to_vec(&manifest).map_err(|e| BuildError::new(e.to_string()))?;
-            let digest = format!("sha256:{}", sha256_hex(&bytes));
+            let (hex, bytes) = oci_manifest(image)?;
+            let digest = format!("sha256:{hex}");
             let mut platform = json!({
                 "architecture": image.platform.arch,
                 "os": "linux",
@@ -1717,6 +1695,15 @@ mod tests {
         assert_eq!(f.downloads(), 1);
         assert_eq!(local.config_id, pushed.config_id);
         assert_eq!(local.layers, pushed.layers);
+        let layout = f.dir.path().join("layout");
+        crate::export_oci_layout(&local, &layout, "local").unwrap();
+        let manifest = layout
+            .join("blobs/sha256")
+            .join(validate_digest(&pushed.manifest_digest).unwrap());
+        assert_eq!(
+            fs::read(manifest).unwrap(),
+            f.data.lock().unwrap().files["/v2/team/apps/service/manifests/out"]
+        );
         let top = f.dir.path().join("unpacked");
         local.materialize_rootfs(&top).unwrap();
         assert_eq!(fs::read(top.join("data/seed")).unwrap(), b"parent");

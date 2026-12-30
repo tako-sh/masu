@@ -15,7 +15,7 @@ use crate::{BuildError, Result};
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const OCI_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 
-pub(crate) fn oci_layer_media_type(layer: &crate::store::Layer) -> &'static str {
+fn oci_layer_media_type(layer: &crate::store::Layer) -> &'static str {
     match layer.media_type.as_str() {
         MEDIA_TAR | MEDIA_DOCKER_TAR => MEDIA_TAR,
         MEDIA_TAR_GZIP | MEDIA_DOCKER_TAR_GZIP => MEDIA_TAR_GZIP,
@@ -24,6 +24,35 @@ pub(crate) fn oci_layer_media_type(layer: &crate::store::Layer) -> &'static str 
         other if other.contains("gzip") => MEDIA_TAR_GZIP,
         _ => MEDIA_TAR,
     }
+}
+
+// Local layouts and registry uploads must address the same bytes.
+pub(crate) fn oci_manifest(image: &BuiltImage) -> Result<(String, Vec<u8>)> {
+    let layers: Vec<_> = image
+        .layers
+        .iter()
+        .map(|layer| {
+            json!({
+                "mediaType": oci_layer_media_type(layer),
+                "digest": layer.digest,
+                "size": layer.size,
+            })
+        })
+        .collect();
+    let manifest = json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_MANIFEST,
+        "config": {
+            "mediaType": OCI_CONFIG,
+            "digest": image.config_id,
+            "size": image.config_bytes.len(),
+        },
+        "layers": layers,
+    });
+    let manifest_bytes =
+        serde_json::to_vec(&manifest).map_err(|e| BuildError::new(e.to_string()))?;
+    let manifest_hex = sha256_hex(&manifest_bytes);
+    Ok((manifest_hex, manifest_bytes))
 }
 
 pub fn export_oci_layout(image: &BuiltImage, destination: &Path, tag: &str) -> Result<()> {
@@ -98,7 +127,6 @@ fn write_layout(image: &BuiltImage, destination: &Path, tag: &str, link: bool) -
         return Err(BuildError::new("image config failed digest verification"));
     }
     write(blobs.join(config_hex), &image.config_bytes)?;
-    let mut layer_descriptors = Vec::new();
     for layer in &image.layers {
         let hex = layer.digest_hex()?;
         let path = image.store.blob_path(&layer.digest);
@@ -131,25 +159,8 @@ fn write_layout(image: &BuiltImage, destination: &Path, tag: &str, link: bool) -
                 Ok(())
             })?;
         }
-        layer_descriptors.push(json!({
-            "mediaType": oci_layer_media_type(layer),
-            "digest": layer.digest,
-            "size": layer.size,
-        }));
     }
-    let manifest = json!({
-        "schemaVersion": 2,
-        "mediaType": OCI_MANIFEST,
-        "config": {
-            "mediaType": OCI_CONFIG,
-            "digest": image.config_id,
-            "size": image.config_bytes.len(),
-        },
-        "layers": layer_descriptors,
-    });
-    let manifest_bytes =
-        serde_json::to_vec(&manifest).map_err(|e| BuildError::new(e.to_string()))?;
-    let manifest_hex = sha256_hex(&manifest_bytes);
+    let (manifest_hex, manifest_bytes) = oci_manifest(image)?;
     write(blobs.join(&manifest_hex), &manifest_bytes)?;
     write(
         destination.join("oci-layout"),
