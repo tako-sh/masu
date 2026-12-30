@@ -4,6 +4,9 @@
 set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 [[ $# == 0 || ( $# == 1 && $1 == --recovery-only ) ]]
+if [[ $# == 0 ]]; then
+    bash tests/disk-pressure.sh
+fi
 
 python3 -u - "$@" <<'PY'
 from concurrent.futures import ThreadPoolExecutor

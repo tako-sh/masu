@@ -19,6 +19,8 @@ on:
       - benchmarks/network.sh
       - examples/embedded.rs
       - tests/runtime.sh
+      - tests/rollout.sh
+      - tests/disk-pressure.sh
       - tests/exec.sh
       - tests/limits.sh
       - tests/limits.c
@@ -91,6 +93,8 @@ jobs:
           bash benchmarks/setup.sh --runtime-only
       - name: Exercise lifecycle, output and supervisor recovery
         run: bash tests/runtime.sh
+      - name: Recover a failed migration and roll back a live service
+        run: bash tests/rollout.sh
       - name: Build and run a recorded job from a separate Rust application
         run: |
           target/release/examples/embedded "$XDG_RUNTIME_DIR/roka-oci/control.sock" \
