@@ -275,7 +275,13 @@ pub fn append_fs_entry<W: Write>(
         xattrs: read_xattrs(source, Some(&file)),
         ..Default::default()
     };
-    writer.write_file(&entry, file)?;
+    // io::copy can pass a BufReader's buffer directly to the tar writer.
+    // Batch large reads without allocating a buffer for each small file.
+    if size >= 128 * 1024 {
+        writer.write_file(&entry, std::io::BufReader::with_capacity(32 * 1024, file))?;
+    } else {
+        writer.write_file(&entry, file)?;
+    }
     Ok(())
 }
 
