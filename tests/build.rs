@@ -267,6 +267,34 @@ async fn copy_rejects_non_utf8_names_in_every_directory_walk() {
 }
 
 #[tokio::test]
+async fn copy_spill_preserves_bytes_links_and_cached_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    let src = context.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY src/ /app/\n",
+    )
+    .unwrap();
+    let mut bytes = vec![42; 8 * 1024 * 1024 + 131_073];
+    bytes[8 * 1024 * 1024 - 1] = 17;
+    fs::write(src.join("data"), &bytes).unwrap();
+    fs::hard_link(src.join("data"), src.join("link")).unwrap();
+    fs::write(src.join("tail"), b"last bytes").unwrap();
+    let image = build(options(&context, &store)).await.unwrap();
+    let output = dir.path().join("out");
+    image.materialize_rootfs(&output).unwrap();
+    assert_eq!(fs::read(output.join("app/data")).unwrap(), bytes);
+    assert_eq!(fs::read(output.join("app/link")).unwrap(), bytes);
+    assert_eq!(fs::read(output.join("app/tail")).unwrap(), b"last bytes");
+    let other = build(options(&context, &store)).await.unwrap();
+    assert_eq!(image.config_id, other.config_id);
+    assert_eq!(image.layers[0].digest, other.layers[0].digest);
+}
+
+#[tokio::test]
 async fn dockerignore_explicit_source_is_rejected_and_context_ignores_apply() {
     let dir = tempfile::tempdir().unwrap();
     let context = dir.path().join("project");

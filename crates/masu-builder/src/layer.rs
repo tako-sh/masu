@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, BufWriter, Write};
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -133,13 +133,44 @@ impl TarBuilder {
     }
 }
 
-impl TarBuilder<tempfile::SpooledTempFile> {
+pub(crate) struct CopyScratch(BufWriter<tempfile::SpooledTempFile>);
+
+impl Write for CopyScratch {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.0.get_ref().is_rolled() {
+            self.0.write(data)
+        } else {
+            // The spool only rolls once. No bytes can be buffered before
+            // that transition, so the in-memory path can write directly.
+            self.0.get_mut().write(data)
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl CopyScratch {
+    pub(crate) fn into_inner(self) -> io::Result<tempfile::SpooledData> {
+        Ok(self
+            .0
+            .into_inner()
+            .map_err(|e| e.into_error())?
+            .into_inner())
+    }
+}
+
+impl TarBuilder<CopyScratch> {
     pub fn for_copy(dir: &Path) -> Self {
         // Only one COPY is staged at a time. Large contexts spill to a
         // private, unnamed file on the same volume as the build workspace.
         let spool = tempfile::spooled_tempfile_in(8 * 1024 * 1024, dir);
         Self {
-            writer: TarWriter::new(HashingWriter::new(spool)),
+            writer: TarWriter::new(HashingWriter::new(CopyScratch(BufWriter::with_capacity(
+                128 * 1024,
+                spool,
+            )))),
         }
     }
 }
@@ -194,15 +225,14 @@ pub fn append_whiteout<W: Write>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn append_fs_entry<W: Write>(
     writer: &mut TarWriter<W>,
     source: &Path,
+    meta: &fs::Metadata,
     dest: &str,
     owner: (u64, u64),
     mode_override: Option<u32>,
     links: &mut LinkTracker,
-    ids: IdMap2,
 ) -> Result<()> {
     let dest = dest.trim_start_matches('/');
     if dest.is_empty() {
@@ -212,8 +242,6 @@ pub fn append_fs_entry<W: Write>(
         )));
     }
     validate_dest_path(dest)?;
-    let meta = fs::symlink_metadata(source)
-        .map_err(|e| BuildError::new(format!("inspect {}: {e}", source.display())))?;
     let mode = mode_override.unwrap_or(meta.mode() & 0o7777);
     // Build layers are reproducible: entry timestamps are normalized to the
     // epoch so a rebuild with identical inputs yields identical diff IDs.
@@ -275,7 +303,6 @@ pub fn append_fs_entry<W: Write>(
         return Ok(());
     }
     links.links.insert(key, dest.to_string());
-    let _ = ids;
     let file = File::open(source)
         .map_err(|e| BuildError::new(format!("open {}: {e}", source.display())))?;
     let size = meta.len();
@@ -365,11 +392,11 @@ pub fn write_delta(
         append_fs_entry(
             builder.writer(),
             &source,
+            &meta,
             path,
             owner,
             None,
             &mut links,
-            ids,
         )?;
     }
     Ok(Some(builder.finish()?))

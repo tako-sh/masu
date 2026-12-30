@@ -1798,7 +1798,7 @@ impl<'a> Engine<'a> {
         if !validated {
             self.materialize_stage(stage)?;
         }
-        match scratch.into_inner() {
+        match scratch.into_inner()? {
             SpooledData::InMemory(bytes) => self.append_tar(stage, &diff_id, bytes)?,
             SpooledData::OnDisk(file) => {
                 file.sync_data()?;

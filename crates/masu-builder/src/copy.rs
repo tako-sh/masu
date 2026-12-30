@@ -470,22 +470,7 @@ pub fn emit_source(
                 // keep merging files from this earlier directory below it.
             }
             None => {
-                let final_mode = mode.mode;
-                if is_dir {
-                    // For a directory copied into an existing destination directory,
-                    // preserve its metadata while merging its contents.
-                    layer::append_fs_entry(
-                        writer,
-                        &source,
-                        dest,
-                        owner,
-                        mode.mode.or(Some(meta.mode() & 0o7777)),
-                        links,
-                        ids,
-                    )?;
-                } else {
-                    layer::append_fs_entry(writer, &source, dest, owner, final_mode, links, ids)?;
-                }
+                layer::append_fs_entry(writer, &source, &meta, dest, owner, mode.mode, links)?;
                 *emitted += 1;
                 seen.insert(dest.to_string(), is_dir);
             }
