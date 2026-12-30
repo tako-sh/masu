@@ -58,6 +58,10 @@ async fn connect(dir: &Path) -> io::Result<UnixStream> {
     let mut start = std::process::Command::new(env::current_exe()?);
     start
         .arg("__masu-host")
+        // The long-lived controller and VM helper never need caller secrets.
+        .env_clear()
+        .env("HOME", dir.parent().unwrap())
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -161,6 +165,12 @@ pub(crate) async fn run(mut cmd: Command) -> crate::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     local_args(&mut cmd)?;
+    if let Command::Build(args) = &cmd {
+        let state = dir.canonicalize()?;
+        if state.starts_with(&args.context) || args.context.starts_with(&state) {
+            return Err("choose a build directory separate from ~/.masu".into());
+        }
+    }
     let mut stream = connect(&dir).await?;
     stream.write_u8(SUBMIT).await?;
     send(&mut stream, &cmd).await?;
@@ -364,6 +374,7 @@ async fn control() -> io::Result<Option<UnixStream>> {
                 last=Instant::now();
                 match timeout(Duration::from_secs(2),client.read_u8()).await {
                     Ok(Ok(STOP)) => {
+                        while clients.try_join_next().is_some() {}
                         if clients.is_empty() && state().await.is_ok_and(|s|s.containers == 0) {
                             return Ok(Some(client));
                         }
@@ -408,7 +419,10 @@ pub(super) async fn serve() -> io::Result<()> {
     let socket = listener("vz.sock")?.into_std()?;
     let mut vm = tokio::process::Command::new(helper)
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(socket)))
-        .stdout(Stdio::null())
+        // Retain the flock in the helper as well. If the controller dies,
+        // another VM cannot open the data disk while this one shuts down.
+        // The helper sends all diagnostics and guest console I/O to stderr.
+        .stdout(Stdio::from(lock.try_clone()?))
         .kill_on_drop(true)
         .spawn()?;
     let ready = async {
