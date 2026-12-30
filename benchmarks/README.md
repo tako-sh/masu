@@ -42,7 +42,7 @@ The script builds a tree of small files and a single seeded file from scratch. E
 
 - `ms` covers CLI startup through exit, including export and cache maintenance. Fixture creation and descriptor checks are outside the timer.
 - `rss_mib` records Linux `wait4` peak RSS for a build. It measures the largest process, so simultaneous worker peaks are not additive. `disk_mib` converts the kernel's block output count to MiB.
-- Try `--files 16384 --mib 64` to cross the 8 MiB tar spill threshold. Eligible warm copies hash the normalized stream and stop staging at 128 KiB. A changed directory can require a second walk. Compare edited and unchanged medians separately.
+- Try `--files 16384 --mib 64` for large inputs. A single local COPY into an empty stage can stream directly into compression. Merges that require a seekable tar spill to disk above 8 MiB. Eligible warm copies hash the normalized stream and stop staging at 128 KiB. A changed directory can require a second walk. Compare edited and unchanged medians separately.
 - Add `--seed-steps 10000` to populate each private store with synthetic empty step receipts. Read-only builds can defer a full scan for up to 60 seconds after an idle sweep. The builder still checks active leases, scratch cleanup, cache mutations, budget changes and available disk space.
 
 ## macOS

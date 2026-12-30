@@ -16,7 +16,7 @@ use crate::copy;
 use crate::dockerfile::{self, Instruction};
 use crate::dockerignore::DockerIgnore as IgnoreRules;
 use crate::exec::{self, MountSpec};
-use crate::layer::{self, LinkTracker, TarBuilder};
+use crate::layer::{self, CopyData, CopyScratch, LinkTracker, TarBuilder};
 use crate::plan::{BaseSpec, Plan, parse_arg};
 use crate::platform::Platform;
 use crate::registry::{BaseImage, RegistryClient};
@@ -1681,8 +1681,21 @@ impl<'a> Engine<'a> {
         } else {
             file_sources = copy_sources;
         }
+        let single_local =
+            !is_add && flags.from.is_none() && heredoc_temp.is_none() && file_sources.len() == 1;
+        // A single local tree has unique paths and cannot collide with a
+        // parent in an empty image. Keep only its compressed bytes until
+        // RUN, a later merge or COPY --from needs to materialize the chain.
+        let direct = single_local && stage.layers.is_empty() && stage.tree.is_none();
         let emit = |probe: bool| -> Result<_> {
-            let mut builder = TarBuilder::for_copy(&self.workspace_path, probe);
+            let scratch = if probe {
+                CopyScratch::Probe(Vec::new())
+            } else if direct {
+                CopyScratch::Compress(Box::new(self.store.layer_encoder()?))
+            } else {
+                CopyScratch::stage(&self.workspace_path)
+            };
+            let mut builder = TarBuilder::for_copy(scratch);
             let overlapping = archive_sources.len() + file_sources.len() > 1;
             let mut links = LinkTracker::for_copy(overlapping);
             let mut emitted = 0usize;
@@ -1778,8 +1791,6 @@ impl<'a> Engine<'a> {
         // A recent edit to the source root suggests a miss. Stage those
         // copies immediately. This hint can miss nested changes or restored
         // timestamps, so always hash the full normalized tar before reuse.
-        let single_local =
-            !is_add && flags.from.is_none() && heredoc_temp.is_none() && file_sources.len() == 1;
         let probe = !self.opts.no_cache
             && single_local
             && stage.tree.is_none()
@@ -1813,18 +1824,21 @@ impl<'a> Engine<'a> {
         let validated = validation
             .as_ref()
             .is_some_and(|key| self.store.read_step(key) == Some(None));
-        // A single local tree has unique paths and cannot collide with a
-        // parent in an empty image. Keep the verified layer compressed.
-        // RUN, a later merge or COPY --from can materialize the chain on demand.
-        let empty_copy = single_local && stage.layers.is_empty();
-        if !validated && !empty_copy {
+        if !validated && !direct {
             self.materialize_stage(stage)?;
         }
         let data = scratch.materialize(&diff_id, || emit(false))?;
         drop(heredoc_temp);
         match data {
-            SpooledData::InMemory(bytes) => self.append_tar(stage, &diff_id, bytes)?,
-            SpooledData::OnDisk(file) => {
+            CopyData::Compressed(encoder) => {
+                stage
+                    .layers
+                    .push(self.store.finish_layer(*encoder, &diff_id)?);
+            }
+            CopyData::Tar(SpooledData::InMemory(bytes)) => {
+                self.append_tar(stage, &diff_id, bytes)?
+            }
+            CopyData::Tar(SpooledData::OnDisk(file)) => {
                 file.sync_data()?;
                 self.append_tar(stage, &diff_id, file)?;
             }

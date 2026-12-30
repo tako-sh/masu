@@ -14,6 +14,8 @@ use tempfile::NamedTempFile;
 use crate::tarwrite::HashingWriter;
 use crate::{BuildError, Result};
 
+pub(crate) type LayerEncoder = zstd::stream::write::Encoder<'static, HashingWriter<NamedTempFile>>;
+
 const DEFAULT_MIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
 
 pub(crate) fn min_free_bytes() -> u64 {
@@ -311,14 +313,24 @@ impl Store {
         diff_id: &str,
     ) -> Result<Layer> {
         validate_digest(diff_id)?;
-        let temp = NamedTempFile::new_in(self.blobs_dir())?;
-        let writer = HashingWriter::new(temp.as_file().try_clone()?);
-        let mut encoder = zstd::stream::write::Encoder::new(writer, 3)?;
+        let mut encoder = self.layer_encoder()?;
         io::copy(&mut source, &mut encoder)?;
-        let (mut file, digest, _) = encoder.finish()?.finish();
-        file.flush()?;
-        file.sync_all()?;
-        let size = file.metadata()?.len();
+        self.finish_layer(encoder, diff_id)
+    }
+
+    pub(crate) fn layer_encoder(&self) -> Result<LayerEncoder> {
+        let temp = NamedTempFile::new_in(self.blobs_dir())?;
+        Ok(zstd::stream::write::Encoder::new(
+            HashingWriter::new(temp),
+            3,
+        )?)
+    }
+
+    pub(crate) fn finish_layer(&self, encoder: LayerEncoder, diff_id: &str) -> Result<Layer> {
+        validate_digest(diff_id)?;
+        let (mut temp, digest, size) = encoder.finish()?.finish();
+        temp.flush()?;
+        temp.as_file().sync_all()?;
         let digest = format!("sha256:{}", hex::encode(digest));
         self.pin_blob(&digest)?;
         // A miss can be an existing, corrupt blob of the same length. Swap

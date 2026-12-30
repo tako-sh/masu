@@ -318,7 +318,7 @@ async fn copy_tracks_hardlinks_and_overlapping_inputs() {
 }
 
 #[tokio::test]
-async fn copy_spill_preserves_bytes_links_and_cached_identity() {
+async fn streamed_and_spilled_copies_produce_the_same_layer() {
     let dir = tempfile::tempdir().unwrap();
     let context = dir.path().join("project");
     let store = dir.path().join("store");
@@ -343,6 +343,23 @@ async fn copy_spill_preserves_bytes_links_and_cached_identity() {
     let other = build(options(&context, &store)).await.unwrap();
     assert_eq!(image.config_id, other.config_id);
     assert_eq!(image.layers[0].digest, other.layers[0].digest);
+
+    // A parent forces validation of the merge through the seekable tar
+    // path. It must produce exactly the same compressed layer as streaming.
+    fs::write(context.join("parent"), b"parent").unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY parent /parent\nCOPY src/ /app/\n",
+    )
+    .unwrap();
+    let mut opts = options(&context, &store);
+    opts.no_cache = true;
+    let merged = build(opts).await.unwrap();
+    assert_eq!(merged.layers[1], image.layers[0]);
+    let output = dir.path().join("merged");
+    merged.materialize_rootfs(&output).unwrap();
+    assert_eq!(fs::read(output.join("app/link")).unwrap(), bytes);
+    assert_eq!(fs::read(output.join("parent")).unwrap(), b"parent");
 }
 
 #[tokio::test]
@@ -972,7 +989,7 @@ async fn large_local_copies_reuse_verified_bytes_and_repair_corruption() {
 }
 
 #[tokio::test]
-async fn oversized_copy_spills_and_verifies_content_after_reuse() {
+async fn oversized_copy_verifies_streamed_content_after_reuse() {
     let dir = tempfile::tempdir().unwrap();
     let context = dir.path().join("src");
     fs::create_dir(&context).unwrap();

@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use crate::store::LayerEncoder;
 use crate::tarwrite::{Entry, EntryKind, HashingWriter, TarWriter};
 use crate::unpack::IdMap2;
 use crate::{BuildError, Result};
@@ -139,6 +140,13 @@ pub(crate) enum CopyScratch {
     Probe(Vec<u8>),
     HashOnly,
     Stage(BufWriter<tempfile::SpooledTempFile>),
+    // The raw tar is unnecessary when there is no merge to validate.
+    Compress(Box<LayerEncoder>),
+}
+
+pub(crate) enum CopyData {
+    Tar(tempfile::SpooledData),
+    Compressed(Box<LayerEncoder>),
 }
 
 pub(crate) const COPY_CACHE_MIN: u64 = 128 * 1024;
@@ -155,6 +163,7 @@ impl Write for CopyScratch {
                 Ok(data.len())
             }
             Self::HashOnly => Ok(data.len()),
+            Self::Compress(encoder) => encoder.write(data),
             Self::Stage(spool) if spool.get_ref().is_rolled() => spool.write(data),
             // Until the first spill the outer write buffer is empty.
             Self::Stage(spool) => spool.get_mut().write(data),
@@ -162,6 +171,8 @@ impl Write for CopyScratch {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        // Only finish_layer ends the compressed stream. Flushing the zstd
+        // frame here would change the blob relative to a staged COPY.
         if let Self::Stage(spool) = self {
             spool.flush()?;
         }
@@ -170,15 +181,21 @@ impl Write for CopyScratch {
 }
 
 impl CopyScratch {
-    fn into_inner(self) -> io::Result<Option<tempfile::SpooledData>> {
+    pub(crate) fn stage(dir: &Path) -> Self {
+        let spool = tempfile::spooled_tempfile_in(8 * 1024 * 1024, dir);
+        Self::Stage(BufWriter::with_capacity(128 * 1024, spool))
+    }
+
+    fn into_inner(self) -> io::Result<Option<CopyData>> {
         match self {
-            Self::Probe(prefix) => Ok(Some(tempfile::SpooledData::InMemory(io::Cursor::new(
-                prefix,
+            Self::Probe(prefix) => Ok(Some(CopyData::Tar(tempfile::SpooledData::InMemory(
+                io::Cursor::new(prefix),
             )))),
             Self::HashOnly => Ok(None),
-            Self::Stage(spool) => Ok(Some(
+            Self::Compress(encoder) => Ok(Some(CopyData::Compressed(encoder))),
+            Self::Stage(spool) => Ok(Some(CopyData::Tar(
                 spool.into_inner().map_err(|e| e.into_error())?.into_inner(),
-            )),
+            ))),
         }
     }
 
@@ -188,7 +205,7 @@ impl CopyScratch {
         self,
         diff_id: &str,
         stage: impl FnOnce() -> Result<(String, Self, u64)>,
-    ) -> Result<tempfile::SpooledData> {
+    ) -> Result<CopyData> {
         if let Some(data) = self.into_inner()? {
             return Ok(data);
         }
@@ -203,13 +220,7 @@ impl CopyScratch {
 }
 
 impl TarBuilder<CopyScratch> {
-    pub fn for_copy(dir: &Path, probe: bool) -> Self {
-        let scratch = if probe {
-            CopyScratch::Probe(Vec::new())
-        } else {
-            let spool = tempfile::spooled_tempfile_in(8 * 1024 * 1024, dir);
-            CopyScratch::Stage(BufWriter::with_capacity(128 * 1024, spool))
-        };
+    pub fn for_copy(scratch: CopyScratch) -> Self {
         Self {
             writer: TarWriter::new(HashingWriter::new(scratch)),
         }
@@ -540,7 +551,12 @@ mod tests {
     fn copy_probe_retains_tiny_tars_and_checks_the_second_walk() {
         let dir = tempfile::tempdir().unwrap();
         let emit = |size, byte, probe| {
-            let mut tar = TarBuilder::for_copy(dir.path(), probe);
+            let scratch = if probe {
+                CopyScratch::Probe(Vec::new())
+            } else {
+                CopyScratch::stage(dir.path())
+            };
+            let mut tar = TarBuilder::for_copy(scratch);
             let entry = Entry {
                 path: "data".into(),
                 size,
@@ -557,7 +573,10 @@ mod tests {
         let data = tiny
             .materialize(&id, || panic!("unexpected second pass"))
             .unwrap();
-        assert!(matches!(data, tempfile::SpooledData::InMemory(_)));
+        assert!(matches!(
+            data,
+            CopyData::Tar(tempfile::SpooledData::InMemory(_))
+        ));
 
         let (id, probe, len) = emit(size, 1, true).unwrap();
         assert_eq!(len, COPY_CACHE_MIN);
