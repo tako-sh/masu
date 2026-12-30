@@ -282,12 +282,17 @@ impl Store {
     }
 
     pub fn read_step(&self, key: &str) -> Option<Option<Layer>> {
+        self.read_step_with_usage(key).map(|(layer, _)| layer)
+    }
+
+    pub(crate) fn read_step_with_usage(&self, key: &str) -> Option<(Option<Layer>, SystemTime)> {
         // Pin the result in the same critical section as the lookup. A
         // concurrent sweep may then evict the receipt without racing reuse.
         let _guard = self.guard_gc().ok()?;
         let path = self.step_path(key);
         let record: StepRecord = read(&path)?;
-        if expired(&path, record.kind) {
+        let used = path.metadata().ok()?.modified().ok()?;
+        if used.elapsed().unwrap_or_default() >= record.kind.lifetime() {
             return None;
         }
         if let (Some(lease), Some(layer)) = (&self.lease, &record.layer) {
@@ -296,7 +301,7 @@ impl Store {
                 .ok()?;
         }
         touch(&path);
-        Some(record.layer)
+        Some((record.layer, used))
     }
 
     pub(crate) fn write_step(

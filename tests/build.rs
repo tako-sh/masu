@@ -932,8 +932,18 @@ async fn large_local_copies_reuse_verified_bytes_and_repair_corruption() {
     let repaired = build(opts.clone()).await.unwrap();
     assert_eq!(first.config_id, repaired.config_id);
     assert_eq!(fs::read(&path).unwrap(), bytes);
-    fs::write(context.join("input"), vec![41; 256 * 1024]).unwrap();
-    assert_ne!(first.config_id, build(opts).await.unwrap().config_id);
+    // A same-size edit with the original timestamp must miss the cache.
+    let input = context.join("input");
+    let modified = fs::metadata(&input).unwrap().modified().unwrap();
+    fs::write(&input, vec![41; 256 * 1024]).unwrap();
+    File::open(&input).unwrap().set_modified(modified).unwrap();
+    let edited = build(opts.clone()).await.unwrap();
+    assert_ne!(first.config_id, edited.config_id);
+    let mut uncached = opts;
+    uncached.no_cache = true;
+    let fresh = build(uncached).await.unwrap();
+    assert_eq!(edited.config_id, fresh.config_id);
+    assert_eq!(edited.layers, fresh.layers);
 }
 
 #[tokio::test]

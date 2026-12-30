@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -1549,7 +1550,7 @@ impl<'a> Engine<'a> {
         {
             return Ok(());
         }
-        let base_rel = self.copy_destination(stage, &joined, &mut as_dir)?;
+        let (base_rel, last_used) = self.copy_destination(stage, &joined, &mut as_dir)?;
         let (source_root, preserve_owner, context_mode, source_ignore): (
             PathBuf,
             bool,
@@ -1680,104 +1681,120 @@ impl<'a> Engine<'a> {
         } else {
             file_sources = copy_sources;
         }
-        let mut builder = TarBuilder::for_copy(&self.workspace_path);
-        let overlapping = archive_sources.len() + file_sources.len() > 1;
-        let mut links = LinkTracker::for_copy(overlapping);
-        let mut emitted = 0usize;
-        let mut seen = overlapping.then(BTreeMap::new);
-        for (item_root, rel) in archive_sources.iter().rev() {
-            let extract_dir = tempfile::tempdir_in(&self.workspace_path)?;
-            fs::set_permissions(extract_dir.path(), fs::Permissions::from_mode(0o755))?;
-            unpack::extract_archive(&item_root.join(rel), extract_dir.path(), self.ids)?;
-            let mode = copy::CopyMode {
-                owner,
-                mode: modes,
-                preserve_owner: true,
-                ignore: None,
-                context: false,
-            };
-            copy::emit_source(
-                builder.writer(),
-                &mut links,
-                extract_dir.path(),
-                "",
-                "",
-                &base_rel,
-                &mode,
-                self.ids,
-                &mut emitted,
-                &mut seen,
-                0,
-            )?;
-        }
-        for (item_root, rel, is_heredoc, source_name, logical_rel) in file_sources.iter().rev() {
-            let source_path = if rel.is_empty() {
-                item_root.clone()
-            } else {
-                item_root.join(rel)
-            };
-            let meta = fs::symlink_metadata(&source_path)
-                .map_err(|e| BuildError::new(format!("inspect COPY source /{rel}: {e}")))?;
-            let is_dir = meta.is_dir();
-            let dest_rel = if is_dir || rel.is_empty() {
-                base_rel.clone()
-            } else if as_dir {
-                let name = match source_name {
-                    Some(name) => name.clone(),
-                    None => copy::filename_of(rel)?.to_string(),
+        let emit = |probe: bool| -> Result<_> {
+            let mut builder = TarBuilder::for_copy(&self.workspace_path, probe);
+            let overlapping = archive_sources.len() + file_sources.len() > 1;
+            let mut links = LinkTracker::for_copy(overlapping);
+            let mut emitted = 0usize;
+            let mut seen = overlapping.then(BTreeMap::new);
+            for (item_root, rel) in archive_sources.iter().rev() {
+                let extract_dir = tempfile::tempdir_in(&self.workspace_path)?;
+                fs::set_permissions(extract_dir.path(), fs::Permissions::from_mode(0o755))?;
+                unpack::extract_archive(&item_root.join(rel), extract_dir.path(), self.ids)?;
+                let mode = copy::CopyMode {
+                    owner,
+                    mode: modes,
+                    preserve_owner: true,
+                    ignore: None,
+                    context: false,
                 };
-                copy::join_dest(&base_rel, &name)?
-            } else {
-                if base_rel.is_empty() {
-                    return Err(BuildError::new(
-                        "a file cannot be copied directly to the image root",
-                    ));
-                }
-                base_rel.clone()
-            };
-            if !dest_rel.is_empty() {
-                copy::validate_image_dest(&dest_rel)?;
-            } else if !is_dir {
-                return Err(BuildError::new("destination path is empty"));
+                copy::emit_source(
+                    builder.writer(),
+                    &mut links,
+                    extract_dir.path(),
+                    "",
+                    "",
+                    &base_rel,
+                    &mode,
+                    self.ids,
+                    &mut emitted,
+                    &mut seen,
+                    0,
+                )?;
             }
-            let mode = copy::CopyMode {
-                owner,
-                mode: modes,
-                preserve_owner: preserve_owner && !is_heredoc,
-                ignore: if *is_heredoc {
-                    None
+            for (item_root, rel, is_heredoc, source_name, logical_rel) in file_sources.iter().rev()
+            {
+                let source_path = if rel.is_empty() {
+                    item_root.clone()
                 } else {
-                    source_ignore.clone()
-                },
-                context: context_mode && !is_heredoc,
-            };
-            copy::emit_source(
-                builder.writer(),
-                &mut links,
-                item_root,
-                rel,
-                logical_rel,
-                &dest_rel,
-                &mode,
-                self.ids,
-                &mut emitted,
-                &mut seen,
-                0,
-            )?;
-        }
-        drop(heredoc_temp);
-        if emitted == 0 {
-            return Err(BuildError::new(
-                "COPY failed: no source files were copied (sources may be excluded by .dockerignore)",
-            ));
-        }
-        let (diff_id, scratch, length) = builder.finish_scratch()?;
+                    item_root.join(rel)
+                };
+                let meta = fs::symlink_metadata(&source_path)
+                    .map_err(|e| BuildError::new(format!("inspect COPY source /{rel}: {e}")))?;
+                let is_dir = meta.is_dir();
+                let dest_rel = if is_dir || rel.is_empty() {
+                    base_rel.clone()
+                } else if as_dir {
+                    let name = match source_name {
+                        Some(name) => name.clone(),
+                        None => copy::filename_of(rel)?.to_string(),
+                    };
+                    copy::join_dest(&base_rel, &name)?
+                } else {
+                    if base_rel.is_empty() {
+                        return Err(BuildError::new(
+                            "a file cannot be copied directly to the image root",
+                        ));
+                    }
+                    base_rel.clone()
+                };
+                if !dest_rel.is_empty() {
+                    copy::validate_image_dest(&dest_rel)?;
+                } else if !is_dir {
+                    return Err(BuildError::new("destination path is empty"));
+                }
+                let mode = copy::CopyMode {
+                    owner,
+                    mode: modes,
+                    preserve_owner: preserve_owner && !is_heredoc,
+                    ignore: if *is_heredoc {
+                        None
+                    } else {
+                        source_ignore.clone()
+                    },
+                    context: context_mode && !is_heredoc,
+                };
+                copy::emit_source(
+                    builder.writer(),
+                    &mut links,
+                    item_root,
+                    rel,
+                    logical_rel,
+                    &dest_rel,
+                    &mode,
+                    self.ids,
+                    &mut emitted,
+                    &mut seen,
+                    0,
+                )?;
+            }
+            if emitted == 0 {
+                return Err(BuildError::new(
+                    "COPY failed: no source files were copied (sources may be excluded by .dockerignore)",
+                ));
+            }
+            builder.finish_scratch()
+        };
+        // A recent edit to the source root suggests a miss. Stage those
+        // copies immediately. This hint can miss nested changes or restored
+        // timestamps, so always hash the full normalized tar before reuse.
+        let probe = !self.opts.no_cache
+            && !is_add
+            && flags.from.is_none()
+            && heredoc_temp.is_none()
+            && stage.tree.is_none()
+            && matches!((file_sources.as_slice(), last_used),
+                ([(root, rel, ..)], Some(used)) if fs::symlink_metadata(root.join(rel))
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|time| time <= used)
+            );
+        let (diff_id, scratch, length) = emit(probe)?;
         // A new tar can conflict with existing paths even if the COPY
         // destination hasn't changed. Only defer a previously validated merge.
         // Local COPY always walks the current context. A content receipt
         // covers the normalized tar (including paths, ownership and modes)
         // and its exact parents. Avoid keeping blobs for tiny file edits.
-        let reuse = !self.opts.no_cache && copy_key.is_none() && length >= 128 * 1024;
+        let reuse = !self.opts.no_cache && copy_key.is_none() && length >= layer::COPY_CACHE_MIN;
         let compressed =
             reuse.then(|| self.filesystem_key(stage, json!(["copy-content-v1", diff_id])));
         if let Some(key) = &compressed
@@ -1799,7 +1816,9 @@ impl<'a> Engine<'a> {
         if !validated {
             self.materialize_stage(stage)?;
         }
-        match scratch.into_inner()? {
+        let data = scratch.materialize(&diff_id, || emit(false))?;
+        drop(heredoc_temp);
+        match data {
             SpooledData::InMemory(bytes) => self.append_tar(stage, &diff_id, bytes)?,
             SpooledData::OnDisk(file) => {
                 file.sync_data()?;
@@ -1821,7 +1840,7 @@ impl<'a> Engine<'a> {
         stage: &mut StageState,
         joined: &str,
         as_dir: &mut bool,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<SystemTime>)> {
         // An empty receipt certifies that this exact parent tree needed no
         // symlink resolution or implicit directory adjustment. It says
         // nothing about the source, which is still read on every build.
@@ -1829,9 +1848,9 @@ impl<'a> Engine<'a> {
             .then(|| self.filesystem_key(stage, json!(["copy-dest-v0", joined, *as_dir])));
         let rel = joined.trim_start_matches('/');
         if let Some(key) = &key
-            && self.store.read_step(key) == Some(None)
+            && let Some((None, used)) = self.store.read_step_with_usage(key)
         {
-            return Ok(rel.to_owned());
+            return Ok((rel.to_owned(), Some(used)));
         }
         self.materialize_stage(stage)?;
         let root = &stage.tree.as_ref().expect("materialized").root;
@@ -1849,7 +1868,7 @@ impl<'a> Engine<'a> {
         {
             self.store.write_step(key, None, CacheKind::Application)?;
         }
-        Ok(resolved)
+        Ok((resolved, None))
     }
 
     fn resolve_chown(&self, stage: &mut StageState, raw: &str) -> Result<(u64, u64)> {
