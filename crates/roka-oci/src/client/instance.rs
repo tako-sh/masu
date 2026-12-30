@@ -1,11 +1,86 @@
 //! A local client whose control socket and task logs belong to one supervisor.
 use super::{
-    LaunchResult, Request, RuntimeInfo, call_at, error, exchange, log_path_at, logs, protocol,
+    LaunchResult, Request, RuntimeInfo, TaskSummary, call_at, log_path_at, logs, protocol,
     runtime_info_at,
 };
 use crate::service::Service;
-use std::path::{Path, PathBuf};
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+};
 use tokio::io::DuplexStream;
+
+/// Failures from an explicitly selected supervisor. Match the variant rather
+/// than relying on the diagnostic text returned by a particular version.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum InstanceError {
+    /// Local validation failed before sending a request.
+    InvalidInput(String),
+    /// The backend or protocol reported in the handshake is incompatible.
+    Incompatible(RuntimeInfo),
+    /// The supervisor returned a final error reply.
+    Rejected(String),
+    /// The requested image was absent when calling [Instance::run].
+    MissingTag,
+    /// The endpoint or log is unavailable, or an observation failed.
+    Unavailable(io::Error),
+    /// A mutation was sent but its result could not be established.
+    /// Reconcile with the supervisor before attempting another mutation.
+    OutcomeUnknown(io::Error),
+}
+
+impl InstanceError {
+    pub(super) fn transport(mutation_sent: bool, error: io::Error) -> Self {
+        if mutation_sent {
+            Self::OutcomeUnknown(error)
+        } else {
+            Self::Unavailable(error)
+        }
+    }
+}
+
+impl fmt::Display for InstanceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(message) | Self::Rejected(message) => f.write_str(message),
+            Self::MissingTag => f.write_str("image not found"),
+            Self::Incompatible(info) => write!(
+                f,
+                "Incompatible runtime {} (protocol {}, expected {} with roka-run). Upgrade the binaries together and restart roka-runtime.service",
+                info.version,
+                info.protocol,
+                protocol::VERSION
+            ),
+            Self::Unavailable(e) if e.kind() == io::ErrorKind::TimedOut => {
+                f.write_str("Roka runtime timed out")
+            }
+            Self::Unavailable(e) => write!(f, "Roka runtime: {e}"),
+            Self::OutcomeUnknown(e) => write!(
+                f,
+                "Roka runtime: reply lost ({e}). Outcome unknown. Check the supervisor state before retrying"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InstanceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unavailable(e) | Self::OutcomeUnknown(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// Completion reported by the supervisor, independent of client failures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExitStatus {
+    /// Exit code, including 128 plus the signal number for a signaled task.
+    Code(u8),
+    /// The task finished but the supervisor could not recover its exit code.
+    Unknown,
+}
 
 /// A checked local supervisor endpoint. Clones share no connection or mutable
 /// process state. Each operation opens its own same-user Unix socket.
@@ -22,20 +97,22 @@ impl Instance {
     pub async fn connect(
         socket: impl Into<PathBuf>,
         data: impl Into<PathBuf>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, InstanceError> {
         let instance = Self {
             socket: socket.into(),
             data: data.into(),
         };
         if !instance.socket.is_absolute() || !instance.data.is_absolute() {
-            return Err("Runtime socket and data directory must be absolute paths".into());
+            return Err(InstanceError::InvalidInput(
+                "Runtime socket and data directory must be absolute paths".into(),
+            ));
         }
         instance.runtime_info().await?;
         Ok(instance)
     }
 
     /// Repeat the compatibility check and read current quarantine status.
-    pub async fn runtime_info(&self) -> Result<RuntimeInfo, String> {
+    pub async fn runtime_info(&self) -> Result<RuntimeInfo, InstanceError> {
         runtime_info_at(&self.socket).await
     }
 
@@ -46,8 +123,10 @@ impl Instance {
         path: &Path,
         manifest: &str,
         id: &str,
-    ) -> Result<String, String> {
-        let path = path.canonicalize().map_err(error)?;
+    ) -> Result<String, InstanceError> {
+        let path = path
+            .canonicalize()
+            .map_err(|e| InstanceError::InvalidInput(e.to_string()))?;
         call_at(
             &self.socket,
             Request::ImportLayout(path, manifest.into(), id.into()),
@@ -56,8 +135,10 @@ impl Instance {
     }
 
     /// Import a tagless deployment archive pinned by image config ID.
-    pub async fn import_archive(&self, path: &Path, id: &str) -> Result<String, String> {
-        let path = path.canonicalize().map_err(error)?;
+    pub async fn import_archive(&self, path: &Path, id: &str) -> Result<String, InstanceError> {
+        let path = path
+            .canonicalize()
+            .map_err(|e| InstanceError::InvalidInput(e.to_string()))?;
         call_at(&self.socket, Request::Import(path, id.into())).await
     }
 
@@ -67,7 +148,7 @@ impl Instance {
         &self,
         service: Service,
         auto_remove: bool,
-    ) -> Result<LaunchResult, String> {
+    ) -> Result<LaunchResult, InstanceError> {
         call_at(
             &self.socket,
             Request::Launch {
@@ -80,35 +161,59 @@ impl Instance {
     }
 
     /// Start a task from a local image and retain it until explicit removal.
-    pub async fn run(&self, service: Service) -> Result<String, String> {
+    pub async fn run(&self, service: Service) -> Result<String, InstanceError> {
         match self.launch(service, false).await? {
             LaunchResult::Started(id) => Ok(id),
-            LaunchResult::MissingTag => Err("image not found".into()),
+            LaunchResult::MissingTag => Err(InstanceError::MissingTag),
         }
     }
 
-    /// Wait without a task deadline, allowing supervisor recovery on disconnect.
-    pub async fn wait(&self, id: &str) -> Result<i32, String> {
-        exchange(&self.socket, &Request::Wait(id.into())).await
+    /// Wait without a task deadline. A value of -1 means the exit code is unknown.
+    pub async fn wait(&self, id: &str) -> Result<i32, InstanceError> {
+        call_at(&self.socket, Request::Wait(id.into())).await
+    }
+
+    /// Wait for task completion, distinguishing a missing exit code from a
+    /// failure to observe the task.
+    pub async fn wait_status(&self, id: &str) -> Result<ExitStatus, InstanceError> {
+        match self.wait(id).await? {
+            -1 => Ok(ExitStatus::Unknown),
+            code => u8::try_from(code).map(ExitStatus::Code).map_err(|_| {
+                InstanceError::Unavailable(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid task exit status",
+                ))
+            }),
+        }
+    }
+
+    /// List running tasks, including stopped tasks when `all` is true.
+    pub async fn ps(&self, all: bool) -> Result<Vec<TaskSummary>, InstanceError> {
+        call_at(&self.socket, Request::Ps { all }).await
+    }
+
+    /// Resolve an unambiguous task name or ID prefix on this supervisor.
+    pub async fn resolve_task(&self, key: &str) -> Result<String, InstanceError> {
+        call_at(&self.socket, Request::ResolveTask(key.into())).await
     }
 
     /// Request a graceful stop, allowing up to `grace` seconds before a kill.
-    pub async fn stop(&self, id: &str, grace: u64) -> Result<(), String> {
+    pub async fn stop(&self, id: &str, grace: u64) -> Result<(), InstanceError> {
         call_at(&self.socket, Request::Stop(id.into(), grace)).await
     }
 
     /// Inspect an exact task ID. An absent task returns JSON null.
-    pub async fn inspect(&self, id: &str) -> Result<serde_json::Value, String> {
+    pub async fn inspect(&self, id: &str) -> Result<serde_json::Value, InstanceError> {
         call_at(&self.socket, Request::Inspect(id.into())).await
     }
 
     /// Remove a stopped task, refusing to tear down a running process.
-    pub async fn remove_stopped(&self, id: &str) -> Result<(), String> {
+    pub async fn remove_stopped(&self, id: &str) -> Result<(), InstanceError> {
         call_at(&self.socket, Request::RemoveStopped(id.into())).await
     }
 
     /// Force teardown of a managed task, including a still-running process.
-    pub async fn remove(&self, id: &str) -> Result<(), String> {
+    pub async fn remove(&self, id: &str) -> Result<(), InstanceError> {
         call_at(&self.socket, Request::Remove(id.into())).await
     }
 
@@ -119,9 +224,11 @@ impl Instance {
         id: &str,
         stderr: bool,
         follow: bool,
-    ) -> Result<DuplexStream, String> {
-        let path = log_path_at(&self.data, id, stderr)?;
-        logs::stream(&path, follow).await.map_err(error)
+    ) -> Result<DuplexStream, InstanceError> {
+        let path = log_path_at(&self.data, id, stderr).map_err(InstanceError::InvalidInput)?;
+        logs::stream(&path, follow)
+            .await
+            .map_err(InstanceError::Unavailable)
     }
 }
 
@@ -207,13 +314,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(text, name);
-            assert!(
-                client
-                    .log_stream("../invalid", false, false)
-                    .await
-                    .unwrap_err()
-                    .contains("Invalid task ID")
-            );
+            assert!(matches!(
+                client.log_stream("../invalid", false, false).await,
+                Err(InstanceError::InvalidInput(_))
+            ));
             client.remove_stopped(&id).await.unwrap();
         };
         tokio::join!(serve, use_client);
@@ -233,12 +337,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("control.sock");
         let listener = UnixListener::bind(&socket).unwrap();
-        assert!(
-            Instance::connect("relative.sock", dir.path())
-                .await
-                .is_err()
-        );
-        assert!(Instance::connect(&socket, "relative").await.is_err());
+        assert!(matches!(
+            Instance::connect("relative.sock", dir.path()).await,
+            Err(InstanceError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Instance::connect(&socket, "relative").await,
+            Err(InstanceError::InvalidInput(_))
+        ));
         let serve = async {
             answer(&listener, |_| info(protocol::VERSION + 1)).await;
             answer(&listener, |_| info(protocol::VERSION)).await;
@@ -246,26 +352,120 @@ mod tests {
             assert!(matches!(
                 protocol::receive(&mut stream).await.unwrap(),
                 Request::Launch {
-                    auto_remove: true,
+                    auto_remove: false,
                     ..
                 }
             ));
             // Simulate a supervisor that accepted the launch but lost its reply.
+            drop(stream);
+            answer(&listener, |request| {
+                assert!(matches!(request, Request::Ps { all: true }));
+                json!([{"id":"abc", "name":"one", "state":"exited", "image":"image", "ports":[]}])
+            })
+            .await;
+            answer(&listener, |request| {
+                assert!(matches!(request, Request::ResolveTask(name) if name == "one"));
+                json!("abc")
+            })
+            .await;
         };
         let use_client = async {
             let connect = || Instance::connect(&socket, dir.path());
-            assert!(
-                connect()
-                    .await
-                    .unwrap_err()
-                    .contains("Incompatible runtime")
-            );
+            assert!(matches!(
+                connect().await,
+                Err(InstanceError::Incompatible(info)) if info.protocol == protocol::VERSION + 1
+            ));
             let client = connect().await.unwrap();
-            let err = client
-                .launch(Service::new("image", Some("one")), true)
+            assert!(matches!(
+                client.run(Service::new("image", Some("one"))).await,
+                Err(InstanceError::OutcomeUnknown(_))
+            ));
+            let tasks = client.ps(true).await.unwrap();
+            assert_eq!(tasks[0].name, "one");
+            assert_eq!(client.resolve_task("one").await.unwrap(), tasks[0].id);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, use_client);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn distinguish_rejection_disconnect_and_unknown_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let serve = async {
+            answer(&listener, |_| info(protocol::VERSION)).await;
+            for code in [0, 137, -1] {
+                answer(&listener, |request| {
+                    assert!(matches!(request, Request::Wait(_)));
+                    json!(code)
+                })
+                .await;
+            }
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(matches!(
+                protocol::receive(&mut stream).await.unwrap(),
+                Request::RemoveStopped(_)
+            ));
+            protocol::send(&mut stream, &Reply::Err("Outcome unknown".into()))
                 .await
-                .unwrap_err();
-            assert!(err.contains("Outcome unknown"));
+                .unwrap();
+            answer(&listener, |_| json!(LaunchResult::MissingTag)).await;
+            // A malformed success is unsafe to replay, just like a lost reply.
+            answer(&listener, |_| json!("unexpected result")).await;
+            for mutation in [false, true] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request: Request = protocol::receive(&mut stream).await.unwrap();
+                if mutation {
+                    assert!(matches!(request, Request::Remove(_)));
+                } else {
+                    assert!(matches!(request, Request::ResolveTask(_)));
+                }
+            }
+            drop(listener);
+        };
+        let use_client = async {
+            let client = Instance::connect(&socket, dir.path()).await.unwrap();
+            for status in [
+                ExitStatus::Code(0),
+                ExitStatus::Code(137),
+                ExitStatus::Unknown,
+            ] {
+                assert_eq!(client.wait_status("id").await.unwrap(), status);
+            }
+            assert!(
+                matches!(client.remove_stopped("id").await, Err(InstanceError::Rejected(message)) if message == "Outcome unknown")
+            );
+            assert!(matches!(
+                client.run(Service::new("image", None)).await,
+                Err(InstanceError::MissingTag)
+            ));
+            assert!(matches!(
+                client.stop("id", 0).await,
+                Err(InstanceError::OutcomeUnknown(_))
+            ));
+            assert!(matches!(
+                client.resolve_task("name").await,
+                Err(InstanceError::Unavailable(_))
+            ));
+            assert!(matches!(
+                client.remove("id").await,
+                Err(InstanceError::OutcomeUnknown(_))
+            ));
+            // The listener has gone away. This mutation was never sent.
+            assert!(matches!(
+                client.remove("id").await,
+                Err(InstanceError::Unavailable(_))
+            ));
+            assert!(matches!(
+                client
+                    .import_archive(&dir.path().join("absent"), "id")
+                    .await,
+                Err(InstanceError::InvalidInput(_))
+            ));
         };
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(serve, use_client);

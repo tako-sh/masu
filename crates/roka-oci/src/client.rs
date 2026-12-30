@@ -100,44 +100,82 @@ impl Recovery {
 async fn exchange<T: serde::de::DeserializeOwned>(
     path: &Path,
     request: &Request,
-) -> Result<T, String> {
+    mutation_sent: &mut bool,
+) -> Result<T, InstanceError> {
     let mut recovery = Recovery::default();
     loop {
         let (failure, connected) = match connect_at(path, request).await {
             Ok(mut socket) => {
+                // The supervisor only acts on a complete frame. Mark this before
+                // awaiting the reply so a deadline can distinguish the two phases.
+                // Treat new operations conservatively until classified.
+                *mutation_sent = !matches!(
+                    request,
+                    Request::CheckRuntimeWithTcp
+                        | Request::RuntimeInfo
+                        | Request::Wait(_)
+                        | Request::Inspect(_)
+                        | Request::ProbeTcp { .. }
+                        | Request::List(_)
+                        | Request::Ps { .. }
+                        | Request::ResolveTask(_)
+                        | Request::MachineState
+                        | Request::Volumes
+                        | Request::Images
+                        | Request::Image(_)
+                        | Request::HasInstall { .. }
+                        | Request::PruneImages { apply: false, .. }
+                );
                 let started = Instant::now();
                 match protocol::receive::<Reply>(&mut socket).await {
                     // A daemon reply, including an error, is always final.
                     Ok(reply) => {
-                        return serde_json::from_value(reply?)
-                            .map_err(|_| "Unexpected runtime reply".into());
+                        let value = reply.map_err(InstanceError::Rejected)?;
+                        return serde_json::from_value(value).map_err(|_| {
+                            InstanceError::transport(
+                                *mutation_sent,
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "Unexpected runtime reply",
+                                ),
+                            )
+                        });
                     }
-                    Err(e) if matches!(request, Request::Launch { .. }) => {
-                        return Err(format!(
-                            "Roka runtime: launch reply lost ({e}). Outcome unknown. Check roka ps -a and the runtime version before retrying"
-                        ));
-                    }
+                    Err(e) if *mutation_sent => return Err(InstanceError::OutcomeUnknown(e)),
                     Err(e) => (e, started.elapsed()),
                 }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+                ) =>
+            {
+                return Err(InstanceError::InvalidInput(e.to_string()));
             }
             Err(e) => (e, Duration::ZERO),
         };
         let Some(delay) = recovery.delay(request, failure.kind(), connected) else {
-            return Err(error(failure));
+            return Err(InstanceError::Unavailable(failure));
         };
         tokio::time::sleep(delay).await;
     }
 }
 
 async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, String> {
-    call_at(&run_dir().join("control.sock"), request).await
+    call_at(&run_dir().join("control.sock"), request)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn call_at<T: serde::de::DeserializeOwned>(
     path: &Path,
     request: Request,
-) -> Result<T, String> {
+) -> Result<T, InstanceError> {
+    let mut mutation_sent = false;
+    let operation = exchange(path, &request, &mut mutation_sent);
     let timeout = match &request {
+        Request::Wait(_) => return operation.await,
         Request::Pull(..) | Request::Push(..) => 1800,
         Request::Load(_)
         | Request::Import(..)
@@ -149,16 +187,9 @@ async fn call_at<T: serde::de::DeserializeOwned>(
         Request::CheckRuntimeWithTcp | Request::RuntimeInfo | Request::ProbeTcp { .. } => 5,
         _ => 60,
     };
-    let operation = exchange(path, &request);
     tokio::time::timeout(Duration::from_secs(timeout), operation)
         .await
-        .map_err(|_| {
-            if matches!(request, Request::Launch { .. }) {
-                "Roka runtime timed out. Outcome unknown. Check roka ps -a before retrying"
-            } else {
-                "Roka runtime timed out"
-            }
-        })?
+        .map_err(|_| InstanceError::transport(mutation_sent, io::ErrorKind::TimedOut.into()))?
 }
 
 pub async fn check_runtime() -> Result<(), String> {
@@ -171,20 +202,20 @@ pub async fn runtime_backend() -> Result<String, String> {
 
 /// Require the CLI launch protocol, even when the package version is unchanged.
 pub async fn runtime_info() -> Result<RuntimeInfo, String> {
-    runtime_info_at(&run_dir().join("control.sock")).await
+    runtime_info_at(&run_dir().join("control.sock"))
+        .await
+        .map_err(|e| match e {
+            InstanceError::Incompatible(_) => e.to_string(),
+            _ => format!(
+                "{e}. Check that roka-runtime.service is running and matches this installation"
+            ),
+        })
 }
 
-async fn runtime_info_at(path: &Path) -> Result<RuntimeInfo, String> {
-    let info: RuntimeInfo = call_at(path, Request::RuntimeInfo).await.map_err(|e| {
-        format!("{e}. Check that roka-runtime.service is running and matches this installation")
-    })?;
+async fn runtime_info_at(path: &Path) -> Result<RuntimeInfo, InstanceError> {
+    let info: RuntimeInfo = call_at(path, Request::RuntimeInfo).await?;
     if info.protocol != protocol::VERSION || info.backend != "roka-run" {
-        return Err(format!(
-            "Incompatible runtime {} (protocol {}, expected {} with roka-run). Upgrade the binaries together and restart roka-runtime.service",
-            info.version,
-            info.protocol,
-            protocol::VERSION
-        ));
+        return Err(InstanceError::Incompatible(info));
     }
     Ok(info)
 }
@@ -213,7 +244,7 @@ pub async fn start(id: &str) -> Result<(), String> {
 /// Wait without a task deadline. After each supervisor disconnect, allow up
 /// to one minute for the runtime to recover the task and accept observers.
 pub async fn wait(id: &str) -> Result<i32, String> {
-    exchange(&run_dir().join("control.sock"), &Request::Wait(id.into())).await
+    call(Request::Wait(id.into())).await
 }
 pub async fn terminate(id: &str) -> Result<(), String> {
     call(Request::Terminate(id.into())).await
@@ -430,7 +461,7 @@ pub async fn copy_assets(image: &str, source: &str) -> Result<std::fs::File, Str
 }
 
 mod instance;
-pub use instance::Instance;
+pub use instance::{ExitStatus, Instance, InstanceError};
 pub(crate) mod logs;
 
 fn log_path(id: &str, stderr: bool) -> Result<std::path::PathBuf, String> {
@@ -581,7 +612,7 @@ mod tests {
                 .unwrap();
         };
         let request = Request::Ps { all: true };
-        let status = exchange::<Vec<TaskSummary>>(&path, &request);
+        let status = call_at::<Vec<TaskSummary>>(&path, request);
         let ((), rows) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(serve, status)
         })

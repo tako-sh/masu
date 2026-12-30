@@ -27,9 +27,25 @@ All clients of a supervisor share its grants and task inventory. Use separate se
 ## Handle completion and failures
 
 - Keep the temporary directory returned by `runtime_layout()` alive and unchanged until `import_layout` completes. Pass both the manifest digest and the image config ID. Use the returned immutable image ID in `Service::new`.
-- `run` returns an exact task ID after startup. `launch` exposes the additional `MissingTag` result and the auto-removal option. A lost reply can mean the task started. Check the selected supervisor's inventory before attempting another launch.
-- `wait` has no overall deadline. It allows up to a minute for recovery after a disconnect. Wrap it in `tokio::time::timeout` for an application deadline. Dropping the wait future leaves the task running. Use `stop` to request shutdown.
+- `run` returns an exact task ID after startup and retains the task until removal. `launch` exposes the additional `LaunchResult::MissingTag` result and the auto-removal option.
+- `wait_status` returns `ExitStatus::Code(u8)` or `ExitStatus::Unknown`. Unknown means the task finished but its exit code could not be recovered. The integer `wait` method reports this as `-1`. An error while observing the task leaves its completion uncertain.
+- Both wait methods allow up to a minute for recovery after a disconnect and have no overall deadline. Wrap them in `tokio::time::timeout` for an application deadline. Dropping the wait future leaves the task running. Use `stop` to request shutdown.
 - Take a log snapshot before removal. `log_stream(id, false, false)` reads up to the most recent 64 KiB of stdout. Set the second argument for stderr or the third to follow new writes. Drop a live follower when finished.
 - `remove_stopped` refuses to remove a running task. `remove` forces teardown, including a live process.
 
 Control operations share the CLI's deadlines. The handshake allows five seconds, image imports ten minutes, and stop the requested grace period plus thirty seconds. Other instance control requests allow one minute. Timeouts do not cancel mutations already received by the supervisor.
+
+## Reconcile a lost reply
+
+Match `roka_oci::client::InstanceError` directly. The enum is non-exhaustive, so include a fallback arm.
+
+| Variant | Meaning |
+| --- | --- |
+| `InvalidInput` | Local input validation failed before transmission. Check paths and log IDs. |
+| `Incompatible` | The handshake returned an unsupported backend or protocol. The variant carries the reported `RuntimeInfo`. |
+| `Rejected` | The supervisor returned an explicit error. Its message is for diagnostics. |
+| `MissingTag` | `run` found no local image for the requested tag. |
+| `Unavailable` | The request could not be sent, an observation failed, or logs could not be opened. |
+| `OutcomeUnknown` | A mutation was sent and its reply was lost, malformed or late. Check state before retrying. |
+
+Give each launch a unique name and retain the task when its effects matter. After `OutcomeUnknown`, use `instance.ps(true)` to include stopped tasks on the same supervisor. Use `instance.resolve_task(name)` to obtain the current full ID and verify the task with `instance.inspect(&id)` before acting on it. A name may have been reused. A missing task cannot prove the operation never ran, especially with auto-removal. Dropping an in-flight mutation future also requires reconciliation.

@@ -3,7 +3,10 @@
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use roka_builder::{ImageBuilder, LayerBuilder};
-    use roka_oci::{client::Instance, service::Service};
+    use roka_oci::{
+        client::{ExitStatus, Instance},
+        service::Service,
+    };
     use tokio::io::AsyncReadExt;
 
     let [socket, data, store, busybox]: [_; 4] = std::env::args_os()
@@ -32,14 +35,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut service = Service::new(&image_id, Some(&name));
     service.job = true;
     let id = runtime.run(service).await?;
-    let status = runtime.wait(&id).await?;
+    let status = runtime.wait_status(&id).await?;
     // A non-following stream takes its snapshot before returning.
     let output = runtime.log_stream(&id, false, false).await;
     runtime.remove_stopped(&id).await?;
     let mut message = String::new();
     output?.read_to_string(&mut message).await?;
-    if status != 0 || message != "hello from Roka\n" {
-        return Err(format!("unexpected task result (status {status})").into());
+    if status != ExitStatus::Code(0) || message != "hello from Roka\n" {
+        return Err(format!("unexpected task result (status {status:?})").into());
     }
     print!("{message}");
     Ok(())

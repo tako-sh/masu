@@ -123,7 +123,10 @@ const LIMIT: usize = 16 * 1024 * 1024;
 pub(crate) async fn send(stream: &mut UnixStream, msg: &impl Serialize) -> io::Result<()> {
     let bytes = serde_json::to_vec(msg)?;
     if bytes.len() > LIMIT {
-        return Err(io::Error::other("Runtime control message too large"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Runtime control message too large",
+        ));
     }
     stream.write_u32(bytes.len() as u32).await?;
     stream.write_all(&bytes).await
