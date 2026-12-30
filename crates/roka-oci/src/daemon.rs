@@ -246,7 +246,6 @@ impl Instance {
         if !self.bundle.join("record.json").is_file() {
             return Err("Task is being removed".into());
         }
-        self.bump_lifecycle();
         self.start_monitored().await
     }
 

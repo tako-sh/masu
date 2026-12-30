@@ -184,6 +184,11 @@ impl Instance {
             }
         };
         intent.save(&self.bundle)?;
+        // Port forwards and probes belong to the current process. Repeating
+        // Start or resuming observation of that process must leave them live.
+        if !status.running {
+            self.bump_lifecycle();
+        }
         self.reset_monitor(intent);
         match self.task.start().await {
             Ok(status) => {
