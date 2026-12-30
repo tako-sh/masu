@@ -203,6 +203,16 @@ impl Task {
         self.stop_locked(Duration::ZERO).await.map_err(message)?;
         self.inner.delete_stopped().await.map_err(message)
     }
+
+    /// User removal must never signal a process. The launcher also refuses
+    /// deletion if a pending handoff left the task scope occupied.
+    pub(crate) async fn remove_stopped(&self) -> Response<()> {
+        let _guard = self.inner.operations.lock().await;
+        if self.inspect().running {
+            return Err("stop the container before removing it".into());
+        }
+        self.inner.delete_stopped().await.map_err(message)
+    }
 }
 
 impl Live {

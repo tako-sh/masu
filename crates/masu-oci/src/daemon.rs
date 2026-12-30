@@ -100,6 +100,28 @@ struct Runtime {
     installs: RwLock<()>,
 }
 
+#[derive(Clone, Copy)]
+enum Removal {
+    Force,
+    Stopped,
+    Unstarted,
+}
+
+impl Removal {
+    fn check(self, status: &crate::task::Status, restarting: bool) -> Result<()> {
+        if matches!(self, Self::Force) {
+            return Ok(());
+        }
+        if status.running || restarting {
+            return Err("stop the container before removing it".into());
+        }
+        if matches!(self, Self::Unstarted) && status.exit_code.is_some() {
+            return Err("task has already started".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Record {
     spec: Spec,
@@ -332,17 +354,29 @@ impl Runtime {
         inv.quarantine.insert(id.to_owned());
     }
 
-    async fn remove(&self, id: &str) -> Result<()> {
+    async fn remove(&self, id: &str, removal: Removal) -> Result<()> {
         let Some(item) = self.find(id) else {
             return Ok(());
         };
         let _control = item.control.lock().await;
-        if self.find(id).is_none() {
+        if !self
+            .find(id)
+            .is_some_and(|current| Arc::ptr_eq(&current, &item))
+        {
             return Ok(());
         }
+        // Start, Stop and the restart monitor take the same gate. Check here
+        // before invalidating any observer or changing the recorded intent.
+        removal.check(
+            &item.task.inspect(),
+            item.monitor.lock().unwrap().restarting,
+        )?;
         item.bump_lifecycle();
         item.cancel_monitor()?;
-        item.task.remove().await?;
+        match removal {
+            Removal::Force => item.task.remove().await?,
+            Removal::Stopped | Removal::Unstarted => item.task.remove_stopped().await?,
+        }
         let record = item.bundle.join("record.json");
         if record.exists() {
             fs::remove_file(record).map_err(error)?;
@@ -416,7 +450,7 @@ impl Runtime {
             .map(|item| item.id.clone())
             .collect();
         for id in expired {
-            if let Err(e) = self.remove(&id).await {
+            if let Err(e) = self.remove(&id, Removal::Force).await {
                 tracing::warn!(%id,%e,"Could not remove abandoned installation job");
             }
         }
@@ -588,7 +622,10 @@ impl Runtime {
                 Request::Evict(_) | Request::Gc(_) if !inventory.quarantine.is_empty() => {
                     return Err("Image collection suspended for unreconciled tasks".into());
                 }
-                Request::Inspect(id) | Request::Remove(id) | Request::Stop(id, _)
+                Request::Inspect(id)
+                | Request::Remove(id)
+                | Request::RemoveStopped(id)
+                | Request::Stop(id, _)
                     if inventory.quarantine.contains(id) =>
                 {
                     return Err("Task recovery incomplete".into());
@@ -609,9 +646,7 @@ impl Runtime {
                 if let Err(e) = task.start().await {
                     // Only a confirmed create miss is safe for the CLI to retry.
                     // Preserve evidence when launch may already have succeeded.
-                    if task.inspect()["state"] == "created" {
-                        let _ = self.remove(&id).await;
-                    }
+                    let _ = self.remove(&id, Removal::Unstarted).await;
                     return Err(format!("starting {} ({id}): {e}", task.record.spec.name));
                 }
                 return Ok(Value::String(id));
@@ -624,7 +659,8 @@ impl Runtime {
                     item.stop(grace).await?
                 }
             }
-            Request::Remove(id) => self.remove(&id).await?,
+            Request::Remove(id) => self.remove(&id, Removal::Force).await?,
+            Request::RemoveStopped(id) => self.remove(&id, Removal::Stopped).await?,
             Request::Inspect(id) => {
                 return Ok(self.find(&id).map_or(Value::Null, |item| item.inspect()));
             }
@@ -884,6 +920,21 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn stale_removal_cannot_stop_a_new_run_or_cancel_a_pending_restart() {
+        let mut status = crate::task::Status::default();
+        Removal::Unstarted.check(&status, false).unwrap();
+        status.exit_code = Some(0);
+        Removal::Stopped.check(&status, false).unwrap();
+        assert!(Removal::Unstarted.check(&status, false).is_err());
+        assert!(Removal::Stopped.check(&status, true).is_err());
+        status.exit_code = None;
+        status.running = true;
+        assert!(Removal::Stopped.check(&status, false).is_err());
+        assert!(Removal::Unstarted.check(&status, false).is_err());
+        Removal::Force.check(&status, false).unwrap();
+    }
 
     #[test]
     fn names_and_short_ids_must_resolve_unambiguously() {

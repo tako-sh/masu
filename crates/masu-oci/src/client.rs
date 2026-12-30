@@ -100,8 +100,13 @@ pub async fn terminate(id: &str) -> Result<(), String> {
 pub async fn stop(id: &str, grace: u64) -> Result<(), String> {
     call(Request::Stop(id.into(), grace)).await
 }
+/// Force teardown of a managed service, including a still-running process.
 pub async fn remove(id: &str) -> Result<(), String> {
     call(Request::Remove(id.into())).await
+}
+/// Check the stopped precondition in the same critical section as deletion.
+pub async fn remove_stopped(id: &str) -> Result<(), String> {
+    call(Request::RemoveStopped(id.into())).await
 }
 pub async fn inspect(id: &str) -> Result<Value, String> {
     call(Request::Inspect(id.into())).await

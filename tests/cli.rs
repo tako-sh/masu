@@ -141,7 +141,7 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
             json!(id)
         })
         .await;
-        for (request, reply) in [("Wait", json!(17)), ("Remove", Value::Null)] {
+        for (request, reply) in [("Wait", json!(17)), ("RemoveStopped", Value::Null)] {
             respond(&socket, |msg| {
                 assert_eq!(msg, json!({request:id}));
                 reply
@@ -154,6 +154,37 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     assert_eq!(output.stdout, b"hello\n");
     assert_eq!(output.stderr, b"warning\n");
+}
+
+#[tokio::test]
+async fn rm_requests_guarded_removal_and_never_falls_back_to_force() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("masu-oci");
+    fs::create_dir(&runtime).unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    let mut cmd = cli(temp.path());
+    cmd.args(["rm", "web"]);
+    let id = "a".repeat(64);
+    let serve = async {
+        respond(&socket, |msg| {
+            assert_eq!(msg, json!({"ResolveTask":"web"}));
+            json!(id)
+        })
+        .await;
+        respond_raw(&socket, |msg| {
+            assert_eq!(msg, json!({"RemoveStopped":id}));
+            json!({"Err":"stop the container before removing it"})
+        })
+        .await;
+    };
+    let (output, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(cmd.output(), serve)
+    })
+    .await
+    .unwrap();
+    let output = output.unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("stop the container"));
 }
 
 #[tokio::test]

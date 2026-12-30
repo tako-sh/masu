@@ -105,7 +105,7 @@ pub async fn run(
     let (exit, printed) = tokio::join!(wait, logs(&id, finished, stdout, stderr));
     let exit = exit?;
     if args.rm {
-        client::remove(&id).await?;
+        client::remove_stopped(&id).await?;
     }
     printed?;
     Ok(u8::try_from(exit).unwrap_or(1))

@@ -111,14 +111,7 @@ async fn dispatch(
         }
         Command::Start { container } => client::start(&id(&container).await?).await?,
         Command::Stop { container, time } => client::stop(&id(&container).await?, time).await?,
-        Command::Rm { container } => {
-            let id = id(&container).await?;
-            let info = client::inspect(&id).await?;
-            if !matches!(info["state"].as_str(), Some("exited" | "created")) {
-                return Err("stop the container before removing it".into());
-            }
-            client::remove(&id).await?;
-        }
+        Command::Rm { container } => client::remove_stopped(&id(&container).await?).await?,
     }
     stdout.flush().await?;
     Ok(0)

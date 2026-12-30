@@ -17,6 +17,7 @@ pub(crate) enum Request {
     Stop(String, u64),
     Terminate(String),
     Remove(String),
+    RemoveStopped(String),
     Inspect(String),
     ProbeTcp {
         id: String,
