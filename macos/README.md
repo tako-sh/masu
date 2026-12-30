@@ -32,7 +32,7 @@ One guest agent handles concurrent commands and forwarded ports. Builds use a se
 
 The [manual workflow](https://github.com/tako-sh/roka/actions/workflows/macos.yml) builds both halves. The Mac job runs the host tests, cross-compiles both executables for ARM64 with the Apple SDK and checks their ad hoc signatures. The ARM64 job boots Debian under QEMU and builds and runs a probe from a read-only shared directory. On runners with vhost-vsock it also checks concurrent launches, `exec`, port forwarding and cleanup after disconnection. GitHub’s hosted Mac runner lacks nested virtualization, so an actual Apple Silicon boot still needs hardware validation.
 
-On a supported Mac, run `bash smoke.sh` from the extracted bundle. The test uses a disposable home directory, pulls Alpine, builds a local image, checks persistence across a reboot, serves a file on localhost:18081, and verifies shutdown protection. Linux benchmarks exclude VM overhead.
+On a supported Mac with Python 3, run `bash smoke.sh` from the extracted bundle. The test uses a disposable home directory, pulls Alpine, builds a local image and checks persistence across a reboot. It disconnects a foreground client, reuses localhost:18081 after guest cleanup, checks that repeating `start` preserves a download in progress and verifies shutdown protection. Linux benchmarks exclude VM overhead.
 
 ## Measure on your Mac
 
@@ -42,7 +42,7 @@ Run `python3 benchmark.py > benchmarks-macos.json` inside the unpacked bundle. U
 - `cached_copy_4096_files` and `edited_copy_4096_files` measure a shared VirtioFS tree with 64 directories of 64 files each. Each pair changes an ignored file, then changes eight bytes in a selected file while keeping the timestamp. Both measurements include building and loading the image. The benchmark checks the image ID after each edit and compares the final result with an uncached build. Fixture creation and the final check are outside the timings.
 - `memory_mib` samples 0, 1, 10 and 50 sleeping containers, a four-command burst with 50 still running, and the empty VM after the idle reclaim window. Each phase reports five readings, the median and p95. Guest usage is Linux MemTotal minus MemAvailable, including apps. Host RSS covers the controller and helper. The separate VM service RSS is reported only when one new service is identifiable. These figures overlap and should never be added together.
 
-For automated measurements, opt in on the manual macOS preview workflow on master. The benchmark job needs a dedicated Apple Silicon runner labelled `roka-bench` with hardware virtualization. Use a disposable runner restricted to trusted workflows. Download `benchmarks-macos` for the JSON. Regular preview builds need no dedicated runner.
+For automated measurements, opt in on the manual macOS preview workflow on master. The benchmark job runs the packaged smoke test before collecting measurements. It needs a dedicated Apple Silicon runner labelled `roka-bench` with hardware virtualization. Use a disposable runner restricted to trusted workflows. Download `benchmarks-macos` for the JSON. Regular preview builds need no dedicated runner.
 
 ### Compare with OrbStack
 
