@@ -74,6 +74,8 @@ Just need the image? Export it without starting the runtime.
 roka build . -t hello --oci ../hello-image
 ```
 
+Keep exports outside the build context or exclude them in `.dockerignore` so the next `COPY .` skips the previous image.
+
 You can also use `--docker-tar FILE` or `--push REGISTRY/NAME:TAG`. Add `--load` to keep a local copy too.
 
 Use UTF-8 filenames in the build context. A COPY walk reports an unsupported name with its raw bytes escaped. Keep inputs stable during the build. For a local directory COPY, Roka can rebuild an edited layer in one source pass by recovering the unchanged beginning of the tar from the previous layer. It verifies those bytes against the current input. If it needs a second read, both reads must agree.

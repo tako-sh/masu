@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Instant;
 
 use crate::cli::BuildArgs;
@@ -97,16 +98,29 @@ pub async fn run(args: BuildArgs) -> Result<()> {
         return Ok(());
     }
     let image = build(opts).await?;
+    // Check only successful local exports. New paths now exist, so canonicalize
+    // can resolve symlinks and parent components without guessing.
+    let warn_nested = |path: &Path| {
+        if inside_context(&args.context, path) {
+            eprintln!(
+                "warning: {} is inside the build context. COPY . may include it on the next build. Export outside the context or exclude the output in .dockerignore.",
+                path.display()
+            );
+        }
+    };
     if let Some(dir) = &args.oci {
         let tag = args.tag.clone().unwrap_or_else(|| "roka:local".into());
         export_oci_layout(&image, dir, &tag)?;
+        warn_nested(dir);
     }
     if let Some(path) = &args.docker_tar {
         let tags: Vec<String> = args.tag.clone().into_iter().collect();
         export_docker_archive(&image, path, &tags)?;
+        warn_nested(path);
     }
     if let Some(dir) = &args.bundle {
-        export_bundle(&image, dir)?;
+        let bundle = export_bundle(&image, dir)?;
+        warn_nested(&bundle);
     }
     if load {
         use roka_oci::client;
@@ -141,6 +155,13 @@ pub async fn run(args: BuildArgs) -> Result<()> {
     Ok(())
 }
 
+fn inside_context(context: &Path, output: &Path) -> bool {
+    match (context.canonicalize(), output.canonicalize()) {
+        (Ok(root), Ok(path)) => path.starts_with(root),
+        _ => false,
+    }
+}
+
 fn report(
     config_id: &str,
     layers: &[roka_builder::Layer],
@@ -163,4 +184,29 @@ fn report(
         started.elapsed().as_secs_f64()
     );
     println!("{output_id}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inside_context;
+    use std::fs;
+
+    #[test]
+    fn export_warning_resolves_directories_files_and_symlinked_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let sibling = tmp.path().join("project-out");
+        fs::create_dir_all(project.join("out")).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        fs::write(project.join("out/image.tar"), b"").unwrap();
+        std::os::unix::fs::symlink(&project, sibling.join("alias")).unwrap();
+        assert!(inside_context(&project, &project));
+        assert!(inside_context(&project, &project.join("out")));
+        assert!(inside_context(
+            &project,
+            &sibling.join("alias/out/image.tar")
+        ));
+        assert!(!inside_context(&project, &project.join("../project-out")));
+        assert!(!inside_context(&project, &project.join("missing")));
+    }
 }
