@@ -1,10 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
-#[cfg(target_os = "linux")]
-use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-#[cfg(target_os = "linux")]
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -315,7 +311,7 @@ pub fn append_fs_entry<W: Write>(
             uid: owner.0,
             gid: owner.1,
             mtime,
-            xattrs: read_xattrs(source, true),
+            xattrs: read_xattrs(source, None),
             ..Default::default()
         })?;
         return Ok(());
@@ -337,7 +333,7 @@ pub fn append_fs_entry<W: Write>(
             uid: owner.0,
             gid: owner.1,
             mtime,
-            xattrs: read_xattrs(source, true),
+            xattrs: read_xattrs(source, None),
             ..Default::default()
         })?;
         return Ok(());
@@ -371,7 +367,7 @@ pub fn append_fs_entry<W: Write>(
         .map_err(|e| BuildError::new(format!("open {}: {e}", source.display())))?;
     let size = meta.len();
     let content_mode = mode & 0o7777;
-    let mut entry = Entry {
+    let entry = Entry {
         path: dest.to_string(),
         kind: EntryKind::Regular,
         mode: content_mode,
@@ -379,15 +375,10 @@ pub fn append_fs_entry<W: Write>(
         gid: owner.1,
         mtime,
         size,
-        xattrs: read_xattrs(source, false),
+        xattrs: read_xattrs(source, Some(&file)),
         ..Default::default()
     };
-    if entry.xattrs.is_empty() {
-        // Keep the fast path allocation-free for the common case.
-    }
-    // O_TRUNC is not used; reading the source is enough.
     writer.write_file(&entry, file)?;
-    let _ = &mut entry;
     Ok(())
 }
 
@@ -471,66 +462,42 @@ pub fn write_delta(
     Ok(Some(builder.finish()?))
 }
 
-pub fn read_xattrs(path: &Path, symlink: bool) -> Vec<(String, Vec<u8>)> {
+// A regular file is already open for the tar body. Read attributes from
+// that same inode without resolving the path again. Directories and links
+// still need the no-follow path operations.
+fn read_xattrs(path: &Path, file: Option<&File>) -> Vec<(String, Vec<u8>)> {
     #[cfg(target_os = "linux")]
     {
-        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        use rustix::fs::{fgetxattr, flistxattr, lgetxattr, llistxattr};
+
+        let list = |buf: &mut [u8]| match file {
+            Some(file) => flistxattr(file, buf),
+            None => llistxattr(path, buf),
+        };
+        let get = |name: &str, buf: &mut [u8]| match file {
+            Some(file) => fgetxattr(file, name, buf),
+            None => lgetxattr(path, name, buf),
+        };
+        let Ok(size @ 1..=1_048_576) = list(&mut []) else {
             return Vec::new();
         };
-        let list_fn: unsafe extern "C" fn(
-            *const libc::c_char,
-            *mut libc::c_char,
-            libc::size_t,
-        ) -> isize = if symlink {
-            libc::llistxattr
-        } else {
-            libc::listxattr
-        };
-        let get_fn: unsafe extern "C" fn(
-            *const libc::c_char,
-            *const libc::c_char,
-            *mut libc::c_void,
-            libc::size_t,
-        ) -> isize = if symlink {
-            libc::lgetxattr
-        } else {
-            libc::getxattr
-        };
-        let size = unsafe { list_fn(cpath.as_ptr(), std::ptr::null_mut(), 0) };
-        if size <= 0 || size > 1024 * 1024 {
+        let mut names = vec![0; size];
+        let Ok(actual) = list(&mut names) else {
             return Vec::new();
-        }
-        let mut names = vec![0u8; size as usize];
-        let actual = unsafe { list_fn(cpath.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
-        if actual <= 0 {
-            return Vec::new();
-        }
-        names.truncate(actual as usize);
+        };
         let mut out = Vec::new();
-        for raw in names.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        for raw in names[..actual].split(|b| *b == 0).filter(|s| !s.is_empty()) {
             let Ok(name) = std::str::from_utf8(raw) else {
                 continue;
             };
             if !name.starts_with("user.") {
                 continue;
             }
-            let Ok(cname) = CString::new(name) else {
+            let Ok(len @ 1..=1_048_576) = get(name, &mut []) else {
                 continue;
             };
-            let len = unsafe { get_fn(cpath.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
-            if len <= 0 {
-                continue;
-            }
-            let mut value = vec![0u8; len as usize];
-            let got = unsafe {
-                get_fn(
-                    cpath.as_ptr(),
-                    cname.as_ptr(),
-                    value.as_mut_ptr().cast(),
-                    value.len(),
-                )
-            };
-            if got == len {
+            let mut value = vec![0; len];
+            if get(name, &mut value) == Ok(len) {
                 out.push((name.to_string(), value));
             }
         }
@@ -538,7 +505,7 @@ pub fn read_xattrs(path: &Path, symlink: bool) -> Vec<(String, Vec<u8>)> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (path, symlink);
+        let _ = (path, file);
         Vec::new()
     }
 }
@@ -585,6 +552,28 @@ mod tests {
         let (_, changed, _) = emit(size, 1, true).unwrap();
         let result = changed.materialize(&id, || emit(size, 2, false));
         assert!(result.is_err_and(|err| err.to_string().contains("inputs changed")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_attributes_follow_the_open_file_and_links_do_not_follow_the_target() {
+        use rustix::fs::{XattrFlags, fsetxattr};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("src");
+        let file = File::create(&path).unwrap();
+        match fsetxattr(&file, "user.test", b"a\0b", XattrFlags::empty()) {
+            Err(rustix::io::Errno::OPNOTSUPP) => return,
+            result => result.unwrap(),
+        }
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(read_xattrs(&link, None).is_empty());
+        fs::rename(&path, dir.path().join("original")).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        assert_eq!(
+            read_xattrs(&path, Some(&file)),
+            vec![("user.test".into(), b"a\0b".to_vec())]
+        );
     }
 
     #[test]
