@@ -190,10 +190,18 @@ impl<W: Write> TarBuilder<W> {
 
 #[derive(Default)]
 pub struct LinkTracker {
+    overlapping_sources: bool,
     links: HashMap<(u64, u64, u64, u64), String>,
 }
 
 impl LinkTracker {
+    pub fn for_copy(overlapping_sources: bool) -> Self {
+        Self {
+            overlapping_sources,
+            ..Self::default()
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -288,21 +296,25 @@ pub fn append_fs_entry<W: Write>(
             source.display()
         )));
     }
-    let key = (meta.dev(), meta.ino(), owner.0, owner.1);
-    if let Some(first) = links.links.get(&key) {
-        writer.add_empty(&Entry {
-            path: dest.to_string(),
-            kind: EntryKind::Hardlink,
-            link: first.clone(),
-            mode,
-            uid: owner.0,
-            gid: owner.1,
-            mtime,
-            ..Default::default()
-        })?;
-        return Ok(());
+    // One directory walk cannot visit a singly-linked inode twice. Multiple
+    // source arguments may select the same file under different names.
+    if meta.nlink() > 1 || links.overlapping_sources {
+        let key = (meta.dev(), meta.ino(), owner.0, owner.1);
+        if let Some(first) = links.links.get(&key) {
+            writer.add_empty(&Entry {
+                path: dest.to_string(),
+                kind: EntryKind::Hardlink,
+                link: first.clone(),
+                mode,
+                uid: owner.0,
+                gid: owner.1,
+                mtime,
+                ..Default::default()
+            })?;
+            return Ok(());
+        }
+        links.links.insert(key, dest.to_string());
     }
-    links.links.insert(key, dest.to_string());
     let file = File::open(source)
         .map_err(|e| BuildError::new(format!("open {}: {e}", source.display())))?;
     let size = meta.len();

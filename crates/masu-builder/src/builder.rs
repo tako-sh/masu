@@ -1681,9 +1681,10 @@ impl<'a> Engine<'a> {
             file_sources = copy_sources;
         }
         let mut builder = TarBuilder::for_copy(&self.workspace_path);
-        let mut links = LinkTracker::new();
+        let overlapping = archive_sources.len() + file_sources.len() > 1;
+        let mut links = LinkTracker::for_copy(overlapping);
         let mut emitted = 0usize;
-        let mut seen = BTreeMap::new();
+        let mut seen = overlapping.then(BTreeMap::new);
         for (item_root, rel) in archive_sources.iter().rev() {
             let extract_dir = tempfile::tempdir_in(&self.workspace_path)?;
             fs::set_permissions(extract_dir.path(), fs::Permissions::from_mode(0o755))?;

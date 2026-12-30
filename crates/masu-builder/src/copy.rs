@@ -395,7 +395,7 @@ pub fn emit_source(
     mode: &CopyMode,
     ids: IdMap2,
     emitted: &mut usize,
-    seen: &mut BTreeMap<String, bool>,
+    seen: &mut Option<BTreeMap<String, bool>>,
     depth: u32,
 ) -> Result<()> {
     if depth > 256 {
@@ -459,7 +459,7 @@ pub fn emit_source(
     }
     let is_dir = meta.is_dir();
     if !dest.is_empty() {
-        match seen.get(dest).copied() {
+        match seen.as_ref().and_then(|paths| paths.get(dest)).copied() {
             Some(false) => {
                 // A later source owns this path with a non-directory. Do not
                 // emit this entry or descend into an overwritten directory.
@@ -472,7 +472,9 @@ pub fn emit_source(
             None => {
                 layer::append_fs_entry(writer, &source, &meta, dest, owner, mode.mode, links)?;
                 *emitted += 1;
-                seen.insert(dest.to_string(), is_dir);
+                if let Some(paths) = seen {
+                    paths.insert(dest.to_string(), is_dir);
+                }
             }
         }
     }

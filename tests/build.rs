@@ -267,6 +267,32 @@ async fn copy_rejects_non_utf8_names_in_every_directory_walk() {
 }
 
 #[tokio::test]
+async fn copy_tracks_hardlinks_and_overlapping_inputs() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let src = context.join("src");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::write(src.join("sub/file"), b"single").unwrap();
+    fs::write(src.join("original"), b"linked").unwrap();
+    fs::hard_link(src.join("original"), src.join("alias")).unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY src/ /single/\nCOPY src/ src/sub/ /multiple/\n",
+    )
+    .unwrap();
+    let image = build(options(&context, &dir.path().join("store")))
+        .await
+        .unwrap();
+    let out = dir.path().join("image");
+    image.materialize_rootfs(&out).unwrap();
+    let inode = |name: &str| fs::metadata(out.join(name)).unwrap().ino();
+    assert_eq!(inode("single/alias"), inode("single/original"));
+    assert_eq!(inode("multiple/file"), inode("multiple/sub/file"));
+    assert_ne!(inode("multiple/file"), inode("single/sub/file"));
+}
+
+#[tokio::test]
 async fn copy_spill_preserves_bytes_links_and_cached_identity() {
     let dir = tempfile::tempdir().unwrap();
     let context = dir.path().join("project");
