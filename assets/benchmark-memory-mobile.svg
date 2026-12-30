@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1368" height="864" viewBox="0 0 1368 864" font-family="Arial, Helvetica, sans-serif">
+<defs><radialGradient id="bg"><stop stop-color="#2b1930"/><stop offset="1" stop-color="#170f20"/></radialGradient></defs>
+<rect width="100%" height="100%" fill="url(#bg)"/>
+<rect x="39" y="123" width="1290.00" height="3" fill="#56475e" rx="3"/>
+<rect x="39" y="747" width="1290.00" height="3" fill="#56475e" rx="3"/>
+<text x="39" y="87" font-size="44" font-weight="600" text-anchor="start" fill="#c9bdd4">Engine</text>
+<text x="39" y="210" font-size="47" font-weight="600" text-anchor="start" fill="#a4dfce">Masu</text>
+<text x="39" y="363" font-size="47" font-weight="600" text-anchor="start" fill="#fff4ea">Podman</text>
+<text x="39" y="516" font-size="47" font-weight="600" text-anchor="start" fill="#fff4ea">Docker</text>
+<text x="39" y="669" font-size="47" font-weight="600" text-anchor="start" fill="#fff4ea">nerdctl</text>
+<text x="306" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">1 container</text>
+<rect x="306" y="232" width="300.00" height="18" fill="#453749" rx="3"/>
+<rect x="306" y="232" width="21.28" height="18" fill="#a4dfce" rx="3"/>
+<text x="306" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">10.7</text>
+<rect x="306" y="385" width="300.00" height="18" fill="#453749" rx="3"/>
+<rect x="306" y="385" width="34.50" height="18" fill="#f39885" rx="3"/>
+<text x="306" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">17.4</text>
+<text x="606" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">1.6×</text>
+<rect x="306" y="538" width="300.00" height="18" fill="#453749" rx="3"/>
+<rect x="306" y="538" width="300.00" height="18" fill="#f39885" rx="3"/>
+<text x="306" y="516" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">151.2</text>
+<text x="606" y="516" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">14.1×</text>
+<rect x="306" y="691" width="300.00" height="18" fill="#453749" rx="3"/>
+<rect x="306" y="691" width="208.12" height="18" fill="#f39885" rx="3"/>
+<text x="306" y="669" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">104.9</text>
+<text x="606" y="669" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">9.8×</text>
+<text x="660" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">10 containers</text>
+<rect x="660" y="232" width="300.00" height="18" fill="#453749" rx="3"/>
+<rect x="660" y="232" width="16.42" height="18" fill="#a4dfce" rx="3"/>
+<text x="660" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">10.9</text>
+<rect x="660" y="385" width="300.00" height="18" fill="#453749" rx="3"/>
+<rect x="660" y="385" width="247.80" height="18" fill="#f39885" rx="3"/>
+<text x="660" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">164.5</text>
+<text x="960" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">15.1×</text>
+<rect x="660" y="538" width="300.00" height="18" fill="#453749" rx="3"/>
+<rect x="660" y="538" width="281.79" height="18" fill="#f39885" rx="3"/>
+<text x="660" y="516" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">187.1</text>
+<text x="960" y="516" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">17.2×</text>
+<rect x="660" y="691" width="300.00" height="18" fill="#453749" rx="3"/>
+<rect x="660" y="691" width="300.00" height="18" fill="#f39885" rx="3"/>
+<text x="660" y="669" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">199.1</text>
+<text x="960" y="669" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">18.3×</text>
+<text x="1014" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">50 containers</text>
+<rect x="1014" y="232" width="300.00" height="18" fill="#453749" rx="3"/>
+<rect x="1014" y="232" width="4.36" height="18" fill="#a4dfce" rx="3"/>
+<text x="1014" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">11.8</text>
+<rect x="1014" y="385" width="300.00" height="18" fill="#453749" rx="3"/>
+<rect x="1014" y="385" width="300.00" height="18" fill="#f39885" rx="3"/>
+<text x="1014" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">815.8</text>
+<text x="1314" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">68.9×</text>
+<rect x="1014" y="538" width="300.00" height="18" fill="#453749" rx="3"/>
+<rect x="1014" y="538" width="125.22" height="18" fill="#f39885" rx="3"/>
+<text x="1014" y="516" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">340.5</text>
+<text x="1314" y="516" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">28.7×</text>
+<rect x="1014" y="691" width="300.00" height="18" fill="#453749" rx="3"/>
+<rect x="1014" y="691" width="231.37" height="18" fill="#f39885" rx="3"/>
+<text x="1014" y="669" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">629.2</text>
+<text x="1314" y="669" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">53.1×</text>
+<text x="39" y="818" font-size="39" font-weight="400" text-anchor="start" fill="#c9bdd4">Engine PSS in MiB</text>
+<text x="1329" y="818" font-size="39" font-weight="400" text-anchor="end" fill="#c9bdd4">Lower is better · Ratios vs Masu</text>
+</svg>

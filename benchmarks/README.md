@@ -6,9 +6,10 @@ Choose a branch or tag in [Run workflow](https://github.com/tako-sh/masu/actions
 gh workflow run benchmarks.yml --ref master -f suite=all
 gh run list -w benchmarks.yml
 gh run download RUN_ID -n benchmarks -D target/bench
+python3 benchmarks/readme.py target/bench/benchmarks.json
 ```
 
-The job summary shows medians. `benchmarks.json` includes the commit, versions, per-VM samples, `timing_ms` and `engine_pss_mib`. Only update the README with a complete run. Keep the measured commit and run link with the results. The setup script installs system software on disposable GitHub-hosted runners.
+The job summary shows medians. `benchmarks.json` includes the commit, versions, per-VM samples, `timing_ms` and `engine_pss_mib`. The last command refreshes the Performance section and all four SVG charts from a complete run. Review the changes before committing. The setup script installs system software on disposable GitHub-hosted runners.
 
 ## Timing
 

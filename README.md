@@ -10,25 +10,27 @@ It's still experimental. Masu currently runs on Linux (amd64 and arm64) and supp
 
 ## Performance
 
-After warmup, Masu 0.1.0 had a median startup time of **26.4 ms**, about a quarter of Docker's. Docker won the first launch (113 ms vs. 442 ms). Both used the same local image.
+With the engine running and the image already local, Masu started its first container in **22.1 ms**. Docker took **127.5 ms**. Those are medians from three fresh Linux VMs.
+
+After warmup, Masu took **27.8 ms** to start a container and **4.4 ms** to run a command inside one.
 
 <p>
   <picture>
-    <source media="(max-width: 700px)" srcset="assets/benchmark-speed-mobile.webp">
-    <img src="assets/benchmark-speed.webp" alt="Median startup, run --rm and exec times after warmup. Masu took 26.4, 64.4 and 4.2 ms respectively." width="100%">
+    <source media="(max-width: 700px)" srcset="assets/benchmark-speed-mobile.svg">
+    <img src="assets/benchmark-speed.svg" alt="Masu median startup, run --rm and exec times were 27.8, 70.0 and 4.4 ms." width="100%">
   </picture>
 </p>
 
-Masu used **10.5 MiB of RAM** with one sleeping container and **11.6 MiB** with 50. Podman was lightest at idle (0.6 MiB). On these machines, it started a separate `pasta` network helper for each container.
+Masu used **10.7 MiB of RAM** with one sleeping container and **11.8 MiB** with 50. That counts the engine and its helpers, excluding the apps.
 
 <p>
   <picture>
-    <source media="(max-width: 700px)" srcset="assets/benchmark-memory-mobile.webp">
-    <img src="assets/benchmark-memory.webp" alt="With 50 containers, engine memory was 11.6 MiB for Masu, 815.8 for Podman, 341.5 for Docker and 629.9 for nerdctl." width="100%">
+    <source media="(max-width: 700px)" srcset="assets/benchmark-memory-mobile.svg">
+    <img src="assets/benchmark-memory.svg" alt="Masu used 10.7, 10.9 and 11.8 MiB with 1, 10 and 50 containers." width="100%">
   </picture>
 </p>
 
-RAM covers the engine and its helpers, excluding the apps. Masu and Podman ran rootless. Docker and nerdctl ran as root. [How we measured it](https://github.com/tako-sh/masu/tree/0b968cdc999790b94618b186bfeb2586c45bc88e/benchmarks)
+Masu and Podman ran rootless. Docker and nerdctl ran as root. [How we measured it](benchmarks) · [Run at `5c995c7`](https://github.com/tako-sh/masu/actions/runs/52644233892)
 
 ## Install
 
