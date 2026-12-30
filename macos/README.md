@@ -28,6 +28,6 @@ The preview runs ARM64 images. Builds share the selected project folder read-onl
 
 ## Validation
 
-The [manual workflow](https://github.com/tako-sh/masu/actions/workflows/macos.yml) builds both halves. The Mac job compiles the CLI and signs the VM helper. The ARM64 job boots Debian under QEMU and builds and runs a probe from a read-only shared directory. On runners with vhost-vsock it also exercises the command bridge. GitHub’s hosted Mac runner lacks nested virtualization, so an actual Apple Silicon boot still needs hardware validation.
+The [manual workflow](https://github.com/tako-sh/masu/actions/workflows/macos.yml) builds both halves. The Mac job runs the host tests, cross-compiles both executables for ARM64 with the Apple SDK and checks their ad hoc signatures. The ARM64 job boots Debian under QEMU and builds and runs a probe from a read-only shared directory. On runners with vhost-vsock it also exercises the command bridge. GitHub’s hosted Mac runner lacks nested virtualization, so an actual Apple Silicon boot still needs hardware validation.
 
 On a supported Mac, run `bash smoke.sh` from the extracted bundle. The test uses a disposable home directory, pulls Alpine, builds a local image, checks persistence across a reboot, serves a file on localhost:18081, and verifies shutdown protection. Linux benchmarks exclude VM overhead.
