@@ -3,14 +3,14 @@ resolver = "3"
 members = ["crates/masu-builder", "crates/masu-oci", "crates/masu-run"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/tako-sh/masu"
 
 [workspace.dependencies]
-masu-oci = { path = "crates/masu-oci", version = "=0.1.1" }
-masu-builder = { path = "crates/masu-builder", version = "=0.1.1" }
+masu-oci = { path = "crates/masu-oci", version = "=0.2.0" }
+masu-builder = { path = "crates/masu-builder", version = "=0.2.0" }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
