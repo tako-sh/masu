@@ -31,7 +31,7 @@ Keep `roka`, `roka-vm` and `guest/` together. From your project, try `roka build
 - `roka machine stop` asks Linux to shut down. Remove stopped containers first. Their records are boot-local, so Roka keeps the VM alive while any container or command exists. An empty machine shuts down after five minutes.
 - The VM has up to four CPUs and a 2 GiB memory target. After 30 idle seconds with no containers and less than 512 MiB in use, Roka asks the guest to return 1 GiB to macOS. The next command restores the full target. Images and build cache live on a 32 GiB sparse ext4 disk at `~/.roka/data.img`. The OS disk is replaced at boot. Stop the machine before upgrading the bundle. Check `~/.roka/machine.log` for boot errors.
 
-The VM runs ARM64 images. Builds share the selected project folder read-only over VirtioFS while the command runs. Choose a project directory that contains only files you trust the guest to read. Use a Dockerfile inside it. Host-side archive exports and custom store paths are unavailable. The VM has its own registry settings. Commands use a private socket and vsock, with no SSH server or network control endpoint.
+The VM runs ARM64 images. Builds share the selected project folder read-only over VirtioFS while the command runs. Choose a project directory that contains only files you trust the guest to read. Use a Dockerfile inside it. Use `roka save IMAGE -o image.tar` for a host-side OCI archive. Use `roka load -i image.tar -t NAME` to import one. Only a temporary copy of the archive is shared with the guest during import. Direct build exports, host bind mounts, custom store paths and `run --job` require Linux. The VM has its own registry settings. Commands use a private socket and vsock, with no SSH server or network control endpoint.
 
 One guest agent handles concurrent commands and forwarded ports. Builds use a separate process. The runtime forwards connections only to live containers with a matching published port.
 
@@ -39,7 +39,7 @@ One guest agent handles concurrent commands and forwarded ports. Builds use a se
 
 CI builds the host and guest in parallel. The Mac job runs the host tests, cross-compiles both executables for ARM64 with the Apple SDK and checks their ad hoc signatures. The ARM64 job boots Debian under QEMU and builds and runs a probe from a read-only shared directory. On runners with vhost-vsock it also checks concurrent launches, `exec`, port forwarding and cleanup after disconnection. GitHub’s hosted Mac runner lacks nested virtualization, so an actual Apple Silicon boot still needs hardware validation.
 
-On a supported Mac with Python 3, run `bash smoke.sh` from the extracted bundle. The test uses a disposable home directory, pulls Alpine, builds a local image and checks persistence across a reboot. It disconnects a foreground client, reuses localhost:18081 after guest cleanup, checks that repeating `start` preserves a download in progress and verifies shutdown protection. Linux benchmarks exclude VM overhead.
+On a supported Mac with Python 3, run `bash smoke.sh` from the extracted bundle. The test uses a disposable home directory, pulls Alpine, builds a local image, checks archive transfer and binary exec, and checks persistence across a reboot. It disconnects a foreground client, reuses localhost:18081 after guest cleanup, checks that repeating `start` preserves a download in progress and verifies shutdown protection. Linux benchmarks exclude VM overhead.
 
 ## Measure on your Mac
 

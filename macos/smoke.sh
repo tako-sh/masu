@@ -21,6 +21,10 @@ mkdir "$root/project"
 printf 'FROM alpine:latest\nCOPY hello /hello\nCMD ["cat", "/hello"]\n' > "$root/project/Dockerfile"
 echo "hello from the Mac" > "$root/project/hello"
 "$roka" build "$root/project" -t smoke
+"$roka" save smoke -o "$root/smoke.tar"
+"$roka" load -i "$root/smoke.tar" -t restored
+test "$("$roka" run --rm restored)" = "hello from the Mac"
+"$roka" image rm restored
 test "$("$roka" run --rm smoke)" = "hello from the Mac"
 "$roka" machine stop
 test "$("$roka" run --rm smoke)" = "hello from the Mac"
@@ -44,6 +48,7 @@ done
 if "$roka" machine stop; then echo "Stopped an active VM" >&2; exit 1; fi
 test "$(curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:18081/hello)" = "hello from the Mac"
 "$roka" exec "$name" cat /hello
+test "$(printf stream | "$roka" exec -i "$name" cat)" = stream
 # Keep the response larger than the bridge buffers. Repeating start must
 # preserve the existing connection, even if a new one would also work.
 "$roka" exec "$name" dd if=/dev/zero of=/tmp/stream bs=1048576 count=8

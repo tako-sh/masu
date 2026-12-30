@@ -69,6 +69,7 @@ pub(crate) enum Command {
         all: bool,
         /// Emit the complete list as JSON
         #[arg(long)]
+        #[serde(default)]
         json: bool,
     },
     /// Show the state of a container
@@ -412,4 +413,16 @@ fn publish_requires_two_nonzero_tcp_ports() {
     for bad in ["0:80", "80:65536", "-1:40", "9000", "1:2:3"] {
         assert!(port(bad).is_err())
     }
+}
+
+#[test]
+fn guest_preserves_the_original_list_request() {
+    let cmd: Command = serde_json::from_str(r#"{"Ps":{"all":true}}"#).unwrap();
+    assert!(matches!(
+        cmd,
+        Command::Ps {
+            all: true,
+            json: false
+        }
+    ));
 }

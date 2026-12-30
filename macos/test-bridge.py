@@ -53,6 +53,8 @@ with connect("Memory") as sock, sock.makefile("rb") as reader:
     assert count == 0
     assert 0 < mem["available_kib"] <= mem["total_kib"]
 assert b"PORTS" in command({"Ps": {"all": False}})
+assert json.loads(command({"Ps": {"all": True, "json": True}})) == []
+assert command({"Save": {"image": "probe"}})[257:262] == b"ustar"
 run = dict(detach=False, rm=True, name=None, publish=[], env=[], user=None, memory=None,
            cpus=None, read_only=False, image="probe", command=[])
 assert command({"Run": run}).strip().isdigit()
@@ -83,6 +85,7 @@ web = dict(run, detach=True, rm=False, name="web", publish=[[18081, 8080]],
            command=["/probe", "ready"])
 assert len(command({"Run": web}, [18081]).strip()) == 64
 assert command({"Exec": {"container": "web", "command": ["/probe"]}}).strip().isdigit()
+assert command({"Exec": {"container": "web", "command": ["/probe"], "stream": True}}).strip().isdigit()
 with connect("State") as sock, sock.makefile("rb") as reader:
     assert json.loads(payload(reader)) == {"containers": 1, "ports": [18081]}
 with connect({"Forward": 18081}) as sock, sock.makefile("rb") as reader:
