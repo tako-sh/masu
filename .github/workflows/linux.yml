@@ -25,6 +25,7 @@ on:
       - tests/compatibility/**
       - systemd/*.service
       - systemd/test-install.sh
+      - systemd/install-network-helpers.sh
       - crates/**
       - src/**
       - Cargo.toml
@@ -73,7 +74,7 @@ jobs:
           install -m 755 target/release/{roka,roka-runtime,roka-run} "dist/$name/"
           install -m 644 LICENSE README.md "dist/$name/"
           install -Dm 644 assets/readme-banner.webp "dist/$name/assets/readme-banner.webp"
-          install -m 644 systemd/{*.service,README.md} "dist/$name/systemd/"
+          install -m 644 systemd/{*.service,README.md,install-network-helpers.sh} "dist/$name/systemd/"
           cd dist
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"

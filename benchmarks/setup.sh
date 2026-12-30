@@ -70,6 +70,7 @@ if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) 
 fi
 
 if $runtime_only; then
+    bash "$GITHUB_WORKSPACE/engine/systemd/install-network-helpers.sh"
     echo "$HOME/.local/bin" >> "$GITHUB_PATH"
     "$GITHUB_WORKSPACE/engine/roka" system install
     exit 0

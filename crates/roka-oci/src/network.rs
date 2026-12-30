@@ -71,7 +71,7 @@ mod plan;
 #[cfg(target_os = "linux")]
 mod ports;
 #[cfg(target_os = "linux")]
-pub use manager::NetworkManager;
+pub use manager::{NetworkManager, check_bridge_helpers};
 #[cfg(target_os = "linux")]
 pub use owner::serve_owner;
 #[cfg(target_os = "linux")]

@@ -119,6 +119,7 @@ fn command(command: &mut Command) -> Result<Vec<u8>, String> {
 
 fn helper(name: &str) -> Result<PathBuf, String> {
     [
+        "/usr/local/libexec/roka",
         "/usr/lib/podman",
         "/usr/libexec/podman",
         "/usr/bin",
@@ -128,6 +129,23 @@ fn helper(name: &str) -> Result<PathBuf, String> {
     .map(|base| Path::new(base).join(name))
     .find(|exe| exe.is_file())
     .ok_or_else(|| format!("Missing {name} executable"))
+}
+
+/// A bridge needs a helper with an actual nftables driver. Older builds
+/// accept NETAVARK_FW=nftables but report an error when asked to use it.
+pub fn check_bridge_helpers() -> Result<(), String> {
+    let path = helper("netavark")?;
+    let help = Command::new(&path).arg("--help").output().map_err(err)?;
+    if !help.status.success()
+        || !String::from_utf8_lossy(&help.stdout).contains("--firewall-driver")
+    {
+        return Err(format!(
+            "{} needs nftables support. Install Netavark 1.10 or newer and matching Aardvark DNS",
+            path.display()
+        ));
+    }
+    helper("aardvark-dns")?;
+    Ok(())
 }
 
 fn netavark(root: &Path, action: &str, lease: &Lease) -> Result<(), String> {

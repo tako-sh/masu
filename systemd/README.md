@@ -7,7 +7,7 @@ Roka runs as a regular Linux user. The CLI connects to a private Unix socket. Ea
 - Native Linux amd64 or arm64 with user namespaces, rootless OverlayFS, TUN, nftables, cgroup v2 and a running systemd user manager. The manager needs delegated CPU, memory and PID controllers. Use a recent systemd with `DelegateSubgroup` and `systemd-run --expand-environment`.
 - Subordinate ranges in `/etc/subuid` and `/etc/subgid`, the `newuidmap` and `newgidmap` helpers, and util-linux with `unshare --map-auto`.
 - slirp4netns, iproute2, nftables with FIB support, coreutils, libseccomp, Bubblewrap and Skopeo. The kernel needs veth support.
-- For named networks and service DNS, also install Netavark and Aardvark DNS.
+- For named networks and service DNS, install Netavark 1.10 or later with nftables support and a matching Aardvark DNS.
 - [umoci 0.6.0](https://github.com/opencontainers/umoci/releases/tag/v0.6.0) at `/usr/bin/umoci` or `/usr/local/libexec/roka/umoci`. Roka checks this version before unpacking images.
 - For source builds only, a recent Rust toolchain, C/C++ build tools, pkg-config, CMake and libseccomp development files (Debian package `libseccomp-dev`).
 
@@ -17,6 +17,8 @@ On Ubuntu 24.04, an administrator can install the packaged dependencies with the
 sudo apt-get install uidmap util-linux dbus-user-session slirp4netns iproute2 nftables \
   bubblewrap skopeo libseccomp2 netavark aardvark-dns
 ```
+
+Ubuntu 24.04 ships Netavark 1.4, which lacks the nftables driver. If you need named networks on that system, run `bash systemd/install-network-helpers.sh` from the package or checkout before starting services. The script verifies pinned Debian 13 packages for amd64 or arm64, then uses sudo to install just Netavark and Aardvark DNS 1.14 under `/usr/local/libexec/roka/`. These take precedence for Roka only. They require glibc 2.39 or newer. Check `roka doctor` for a bridge warning. Direct networking works without these helpers.
 
 Confirm that the user manager can run services with `systemctl --user list-units`. If controllers are missing, ask the administrator to set `Delegate=cpu memory pids cpuset` in a `[Service]` drop-in for `user@<uid>.service` and start a fresh login session. On hosts restricting unprivileged user namespaces, the local policy must permit `unshare` and `bwrap`. Roka recognizes administrator-provided helpers in `/usr/local/libexec/roka/userns/`. Put that directory on your PATH for builds if using those helpers.
 
