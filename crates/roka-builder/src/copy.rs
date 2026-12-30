@@ -58,12 +58,15 @@ pub fn expand_source(root: &Path, raw: &str, follow_final: bool) -> Result<Vec<E
         .collect()
 }
 
-fn logical_child(parent: &str, child: &str) -> String {
+fn child_path(parent: &str, child: &str) -> String {
     if parent.is_empty() {
-        child.to_string()
-    } else {
-        format!("{parent}/{child}")
+        return child.to_string();
     }
+    let mut path = String::with_capacity(parent.len() + 1 + child.len());
+    path.push_str(parent);
+    path.push('/');
+    path.push_str(child);
+    path
 }
 
 /// Resolve symlinks in a path relative to an image/context root. Symlink
@@ -256,7 +259,7 @@ fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<(String, String)>> {
                     } else {
                         format!("{dir}/{name}")
                     };
-                    let child_logical = logical_child(dir_logical, &name);
+                    let child_logical = child_path(dir_logical, &name);
                     if !last {
                         let Some(resolved) = resolve_path_below(root, &child, true, false)? else {
                             continue;
@@ -275,7 +278,7 @@ fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<(String, String)>> {
                 } else {
                     format!("{dir}/{part}")
                 };
-                let child_logical = logical_child(dir_logical, part);
+                let child_logical = child_path(dir_logical, part);
                 if let Some(resolved) = resolve_path_below(root, &child, !last, false)? {
                     if !last && !root.join(&resolved).is_dir() {
                         continue;
@@ -419,40 +422,22 @@ pub fn emit_source(
     } else {
         logical_rel
     };
-    if mode.context
+    let excluded = mode.context
         && !rel.is_empty()
-        && let Some(ignore) = &mode.ignore
-        && ignore.excluded(Path::new(ignore_rel))
-    {
-        let is_dir = fs::symlink_metadata(&source).is_ok_and(|m| m.is_dir());
-        if is_dir && ignore.has_includes() {
-            for name in sorted_names(&source)? {
-                let child_rel = if rel.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{rel}/{name}")
-                };
-                let child_dest = join_dest(dest, &name)?;
-                let child_logical = logical_child(ignore_rel, &name);
-                emit_source(
-                    writer,
-                    links,
-                    root,
-                    &child_rel,
-                    &child_logical,
-                    &child_dest,
-                    mode,
-                    ids,
-                    emitted,
-                    seen,
-                    depth + 1,
-                )?;
-            }
-        }
+        && mode
+            .ignore
+            .as_ref()
+            .is_some_and(|rules| rules.excluded(Path::new(ignore_rel)));
+    // An include pattern can bring back children of an excluded directory.
+    // Use the same traversal for both, skipping only the parent's tar entry.
+    if excluded && !mode.ignore.as_ref().is_some_and(DockerIgnore::has_includes) {
         return Ok(());
     }
-    let meta = fs::symlink_metadata(&source)
-        .map_err(|e| BuildError::new(format!("inspect COPY source /{rel}: {e}")))?;
+    let meta = match fs::symlink_metadata(&source) {
+        Ok(meta) => meta,
+        Err(_) if excluded => return Ok(()),
+        Err(e) => return Err(BuildError::new(format!("inspect COPY source /{rel}: {e}"))),
+    };
     let owner = match mode.owner {
         Some(owner) => owner,
         None if mode.preserve_owner && ids.uids > 1 && ids.gids > 1 => {
@@ -460,13 +445,13 @@ pub fn emit_source(
         }
         None => (0, 0),
     };
-    if dest.is_empty() && !meta.is_dir() {
+    if !excluded && dest.is_empty() && !meta.is_dir() {
         return Err(BuildError::new(
             "a file cannot be copied to the image root directly",
         ));
     }
     let is_dir = meta.is_dir();
-    if !dest.is_empty() {
+    if !excluded && !dest.is_empty() {
         match seen.as_ref().and_then(|paths| paths.get(dest)).copied() {
             Some(false) => {
                 // A later source owns this path with a non-directory. Do not
@@ -492,21 +477,20 @@ pub fn emit_source(
             }
         }
     }
-    if meta.is_dir() {
+    if is_dir {
+        // Usually the logical (ignore-rule) path is the same as the source.
+        // Only allocate a second string when traversing a resolved alias.
+        let alias = ignore_rel != rel;
         for name in sorted_names(&source)? {
-            let child_rel = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel}/{name}")
-            };
+            let child_rel = child_path(rel, &name);
             let child_dest = join_dest(dest, &name)?;
-            let child_logical = logical_child(ignore_rel, &name);
+            let child_logical = alias.then(|| child_path(ignore_rel, &name));
             emit_source(
                 writer,
                 links,
                 root,
                 &child_rel,
-                &child_logical,
+                child_logical.as_deref().unwrap_or(&child_rel),
                 &child_dest,
                 mode,
                 ids,
@@ -531,11 +515,7 @@ pub fn join_dest(parent: &str, child: &str) -> Result<String> {
             "invalid image destination path '{child}'"
         )));
     }
-    if parent.is_empty() {
-        Ok(child.to_string())
-    } else {
-        Ok(format!("{parent}/{child}"))
-    }
+    Ok(child_path(parent, child))
 }
 
 pub fn filename_of(rel: &str) -> Result<&str> {

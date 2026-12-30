@@ -1023,6 +1023,30 @@ async fn named_context_dockerignore_filters_resolved_symlink_logical_path() {
 }
 
 #[tokio::test]
+async fn copy_reincludes_children_by_logical_name_below_a_directory_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let extra = dir.path().join("extra");
+    fs::create_dir(&context).unwrap();
+    fs::create_dir_all(extra.join("real/sub")).unwrap();
+    unix_fs::symlink("real", extra.join("alias")).unwrap();
+    fs::write(extra.join("real/sub/keep"), b"wanted").unwrap();
+    fs::write(extra.join("real/sub/omit"), b"skipped").unwrap();
+    fs::write(extra.join(".dockerignore"), "alias/sub\n!alias/sub/keep\n").unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY --from=extra /alias /out/\n",
+    )
+    .unwrap();
+    let mut opts = options(&context, &dir.path().join("store"));
+    opts.named_contexts.insert("extra".into(), extra);
+    let image = build(opts).await.unwrap();
+    let (_, _, entries) = read_bundle(&export_bundle(&image, &dir.path().join("bundle")).unwrap());
+    assert!(entries.iter().any(|e| e.0 == "out/sub/keep"));
+    assert!(!entries.iter().any(|e| e.0 == "out/sub/omit"));
+}
+
+#[tokio::test]
 async fn repeated_multistage_build_skips_extraction_and_rechecks_context_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
