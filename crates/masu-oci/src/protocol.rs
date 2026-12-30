@@ -25,6 +25,7 @@ pub(crate) enum Request {
     MachineState,
     ForwardPort(u16),
     Import(PathBuf, String),
+    ReuseImage(String, Option<String>),
     Pull(String, Option<String>),
     Tag(String, String),
     Image(String),

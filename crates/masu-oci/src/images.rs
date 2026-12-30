@@ -260,6 +260,30 @@ impl Store {
         image
     }
 
+    fn reuse(&self, id: &str, tag: Option<&str>) -> io::Result<bool> {
+        parse_id(id)?;
+        // Keep the prepared image leased across any tag change. Only a
+        // missing object is a cache miss. Corrupt records fail closed.
+        let _image = match self.acquire(id) {
+            Ok(image) => image,
+            Err(err)
+                if err.kind() == ErrorKind::NotFound
+                    && !self.objects.join(parse_id(id)?).try_exists()? =>
+            {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some(name) = tag {
+            check(
+                name.starts_with(crate::client::TAG_PREFIX),
+                "expected a local tag",
+            )?;
+            self.alias(id, name)?;
+        }
+        Ok(true)
+    }
+
     fn alias(&self, source: &str, name: &str) -> io::Result<()> {
         check(
             !name.is_empty()
@@ -274,6 +298,9 @@ impl Store {
         // Named CLI tags can follow a rebuild. Pinned deployment aliases
         // remain immutable, and existing tasks hold the original image ID.
         let mutable = name.starts_with(crate::client::TAG_PREFIX);
+        if mutable && self.id(name).is_ok_and(|id| id == image.id[7..]) {
+            return Ok(());
+        }
         if !mutable && target.try_exists()? {
             let previous = self.load(name)?;
             // Equivalent rebuilds can share a Compose fingerprint despite
@@ -389,6 +416,10 @@ pub async fn tag(source: &str, alias: &str) -> Api<()> {
     let source = source.to_owned();
     let alias = alias.to_owned();
     blocking(move || Store::open()?.alias(&source, &alias)).await
+}
+
+pub(crate) async fn reuse(id: String, tag: Option<String>) -> Api<bool> {
+    blocking(move || Store::open()?.reuse(&id, tag.as_deref())).await
 }
 
 pub async fn import_archive(path: &Path, id: &str) -> Api<String> {

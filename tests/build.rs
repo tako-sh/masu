@@ -811,3 +811,35 @@ async fn copy_only_rebuilds_release_unreferenced_layers_during_another_export() 
     drop(first);
     assert_eq!(fs::read_dir(store.join("blobs/sha256")).unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn large_local_copies_reuse_verified_bytes_and_repair_corruption() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("src");
+    fs::create_dir(&context).unwrap();
+    let store = dir.path().join("cache");
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY input /data\n",
+    )
+    .unwrap();
+    fs::write(context.join("input"), vec![42; 256 * 1024]).unwrap();
+    let opts = options(&context, &store);
+    let first = build(opts.clone()).await.unwrap();
+    let path = first.blob_path(&first.layers[0].digest);
+    let original = File::open(&path).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let repeated = build(opts.clone()).await.unwrap();
+    assert_eq!(first.config_id, repeated.config_id);
+    assert_eq!(
+        original.metadata().unwrap().ino(),
+        fs::metadata(&path).unwrap().ino()
+    );
+    fs::write(&path, vec![0; bytes.len()]).unwrap();
+    let repaired = build(opts.clone()).await.unwrap();
+    assert_eq!(first.config_id, repaired.config_id);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::write(context.join("input"), vec![41; 256 * 1024]).unwrap();
+    assert_ne!(first.config_id, build(opts).await.unwrap().config_id);
+}

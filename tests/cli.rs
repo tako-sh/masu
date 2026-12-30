@@ -56,9 +56,15 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     let tag = "tag:docker.io/library/demo:latest";
     let load = async {
         respond(&socket, |msg| {
+            image = msg["ReuseImage"][0].as_str().unwrap().to_owned();
+            assert_eq!(msg, json!({"ReuseImage":[image,tag]}));
+            Value::Bool(false)
+        })
+        .await;
+        respond(&socket, |msg| {
             let archive = msg["Import"][0].as_str().unwrap();
             assert!(Path::new(archive).is_file());
-            image = msg["Import"][1].as_str().unwrap().to_owned();
+            assert_eq!(msg["Import"][1], image);
             assert!(image.starts_with("sha256:"));
             json!(image)
         })
@@ -76,6 +82,17 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+
+    let reuse = respond(&socket, |msg| {
+        assert_eq!(msg, json!({"ReuseImage":[image,tag]}));
+        Value::Bool(true)
+    });
+    let (status, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(build.output(), reuse)
+    })
+    .await
+    .unwrap();
+    assert!(status.unwrap().status.success());
 
     let id = "a".repeat(64);
     let dir = home.join(".local/share/masu-runtime/logs").join(&id);

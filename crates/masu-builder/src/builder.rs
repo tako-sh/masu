@@ -1721,8 +1721,27 @@ impl<'a> Engine<'a> {
         let diff_id = builder.finish()?;
         // A new tar can conflict with existing paths even if the COPY
         // destination hasn't changed. Only defer a previously validated merge.
-        let validation = (!self.opts.no_cache && stage.base_count > 0 && copy_key.is_none())
-            .then(|| self.filesystem_key(stage, json!(["copy-merge-v0", diff_id])));
+        // Local COPY always walks the current context. A content receipt
+        // covers the normalized tar (including paths, ownership and modes)
+        // and its exact parents. Avoid keeping blobs for tiny file edits.
+        let reuse = !self.opts.no_cache
+            && copy_key.is_none()
+            && fs::metadata(&tar_path)?.len() >= 128 * 1024;
+        let compressed =
+            reuse.then(|| self.filesystem_key(stage, json!(["copy-content-v1", diff_id])));
+        if let Some(key) = &compressed
+            && let Some(Some(layer)) = self.store.read_step(key)
+            && layer.diff_id == diff_id
+            && layer.is_zstd()
+            && self.store.verify_blob(&layer)
+        {
+            self.append_layer(stage, layer, false, Some(&tar_path))?;
+            self.record_history(stage, if is_add { "add" } else { "copy" }, true);
+            return Ok(());
+        }
+        let validation =
+            (!self.opts.no_cache && stage.base_count > 0 && copy_key.is_none() && !reuse)
+                .then(|| self.filesystem_key(stage, json!(["copy-merge-v0", diff_id])));
         let validated = validation
             .as_ref()
             .is_some_and(|key| self.store.read_step(key) == Some(None));
@@ -1731,7 +1750,7 @@ impl<'a> Engine<'a> {
         }
         let layer = self.store.store_layer_from_tar(&tar_path, &diff_id)?;
         self.append_layer(stage, layer, false, Some(&tar_path))?;
-        if let Some(key) = &copy_key {
+        if let Some(key) = copy_key.as_ref().or(compressed.as_ref()) {
             self.store
                 .write_step(key, stage.layers.last(), CacheKind::Application)?;
         } else if !validated && let Some(key) = &validation {
@@ -1751,7 +1770,7 @@ impl<'a> Engine<'a> {
         // An empty receipt certifies that this exact parent tree needed no
         // symlink resolution or implicit directory adjustment. It says
         // nothing about the source, which is still read on every build.
-        let key = (!self.opts.no_cache && stage.base_count > 0)
+        let key = (!self.opts.no_cache)
             .then(|| self.filesystem_key(stage, json!(["copy-dest-v0", joined, *as_dir])));
         let rel = joined.trim_start_matches('/');
         if let Some(key) = &key

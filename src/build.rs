@@ -74,13 +74,27 @@ pub async fn run(args: BuildArgs) -> Result<()> {
         export_bundle(&image, dir)?;
     }
     if load {
-        let tmp = tempfile::tempdir()?;
-        let path = export_bundle(&image, tmp.path())?;
-        let id = masu_oci::client::import_archive(&path, &image.config_id).await
-            .map_err(|e| format!("loading image: {e}. Check masu-runtime.service or use --oci DIR for a standalone export"))?;
-        if let Some(tag) = tag {
-            masu_oci::client::image_tag(&id, &masu_oci::client::local_tag(&tag.canonical_name()))
-                .await?;
+        use masu_oci::client;
+        let name = tag.map(|tag| client::local_tag(&tag.canonical_name()));
+        let loading = |e: String| {
+            format!(
+                "loading image: {e}. Check masu-runtime.service or use --oci DIR for a standalone export"
+            )
+        };
+        // The immutable config digest covers both configuration and ordered
+        // layer diff IDs. Never skip admission for an unknown image.
+        if !client::reuse_image(&image.config_id, name.as_deref())
+            .await
+            .map_err(loading)?
+        {
+            let tmp = tempfile::tempdir()?;
+            let path = export_bundle(&image, tmp.path())?;
+            let id = client::import_archive(&path, &image.config_id)
+                .await
+                .map_err(loading)?;
+            if let Some(name) = name {
+                client::image_tag(&id, &name).await?;
+            }
         }
     }
     let mut output_id = image.config_id.clone();

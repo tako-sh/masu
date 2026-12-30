@@ -398,3 +398,26 @@ fn updating_a_cli_tag_keeps_the_running_image_and_pins_the_latest_build() -> io:
     assert_eq!(store(root).acquire(&tag)?.id, second);
     Ok(())
 }
+
+#[test]
+fn reuse_requires_the_exact_admitted_config_and_a_complete_rootfs() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let tag = crate::client::local_tag("app:latest");
+    let missing = format!("sha256:{}", "a".repeat(64));
+    assert!(!store(root).reuse(&missing, Some(&tag))?);
+    let id = seed(root, "first")?;
+    assert!(store(root).reuse(&id, Some(&tag))?);
+    let tag_path = store(root).alias_path(&tag);
+    let old = File::open(&tag_path)?;
+    assert!(store(root).reuse(&id, Some(&tag))?);
+    assert_eq!(old.metadata()?.ino(), fs::metadata(&tag_path)?.ino());
+    assert!(store(root).reuse(&id, Some("immutable")).is_err());
+    let new = seed(root, "second")?;
+    assert!(store(root).reuse(&new, Some(&tag))?);
+    assert_eq!(store(root).acquire(&tag)?.id, new);
+    let path = store(root).acquire(&new)?.rootfs;
+    fs::remove_dir(path)?;
+    assert!(store(root).reuse(&new, None).is_err());
+    Ok(())
+}

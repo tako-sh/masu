@@ -626,6 +626,7 @@ impl Runtime {
                         .collect(),
                 ));
             }
+            Request::ReuseImage(id, tag) => return images::reuse(id, tag).await.map(Value::Bool),
             Request::Import(path, id) => {
                 return images::import_archive(&path, &id).await.map(Value::String);
             }

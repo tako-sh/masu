@@ -141,6 +141,10 @@ pub fn local_tag(reference: &str) -> String {
 pub async fn image_tag(source: &str, alias: &str) -> Result<(), String> {
     call(Request::Tag(source.into(), alias.into())).await
 }
+pub async fn reuse_image(id: &str, tag: Option<&str>) -> Result<bool, String> {
+    call(Request::ReuseImage(id.into(), tag.map(String::from))).await
+}
+
 pub async fn import_archive(path: &Path, id: &str) -> Result<String, String> {
     call(Request::Import(
         path.canonicalize().map_err(error)?,

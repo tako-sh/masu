@@ -310,7 +310,9 @@ impl Store {
         let size = file.metadata()?.len();
         let digest = format!("sha256:{}", hex::encode(digest));
         self.pin_blob(&digest)?;
-        self.install_blob_file(temp, &digest, size)?;
+        // A miss can be an existing, corrupt blob of the same length. Swap
+        // in verified bytes atomically so concurrent readers keep a valid FD.
+        temp.persist(self.blob_path(&digest)).map_err(|e| e.error)?;
         Ok(Layer {
             diff_id: diff_id.to_string(),
             digest,
