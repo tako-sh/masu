@@ -40,6 +40,8 @@ pub(super) struct Lease {
     pub request: Value,
     pub native: Option<String>,
     links: Vec<Attachment>,
+    #[serde(default)]
+    pub direct: bool,
 }
 
 impl Lease {
@@ -190,15 +192,45 @@ pub(super) fn build(
     let mut nameservers = Vec::new();
     let mut native = None;
     let mut native_ip = None;
-    let fallback = [Network {
-        name: format!("task-{id}"),
-        ..Network::default()
-    }];
-    let specs = if spec.networks.is_empty() {
-        &fallback[..]
-    } else {
-        &spec.networks
-    };
+    // Standalone links never share a subnet with project bridges (10.128/9)
+    // or native service gateways. Probe collisions under the lease lock.
+    if spec.networks.is_empty() {
+        let first = u32::from_str_radix(&id[..8], 16).map_err(|_| "Invalid task ID")?;
+        let ip = (0..(1 << 19))
+            .map(|n| Ipv4Addr::from(0x0a60_0002 | ((first.wrapping_add(n) & 0x7ffff) << 2)))
+            .find(|ip| !leases.values().any(|l| l.state.ip == *ip))
+            .ok_or("No free standalone subnet")?;
+        let hostname = spec.hostname.as_deref().unwrap_or(&id[..12]);
+        if !token(hostname) {
+            return Err("Invalid container hostname".into());
+        }
+        let upstreams = if spec.dns.is_empty() {
+            vec!["10.0.2.3".into()]
+        } else {
+            spec.dns
+                .iter()
+                .map(|s| {
+                    s.parse::<IpAddr>()
+                        .map(|ip| ip.to_string())
+                        .map_err(|_| "Invalid DNS address")
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        return Ok(Lease {
+            state: NetworkState {
+                namespace,
+                ip,
+                ports: spec.ports.clone(),
+                resolv_conf: resolver(spec, &upstreams)?,
+                hosts: hosts(spec, hostname, ip, Ipv4Addr::from(u32::from(ip) - 1))?,
+            },
+            direct: true,
+            request: json!({"container_id":id}),
+            native: None,
+            links,
+        });
+    }
+    let specs = &spec.networks;
     let mut seen = HashSet::new();
     for (idx, net) in specs.iter().enumerate() {
         if !seen.insert(&net.name) {
@@ -275,10 +307,11 @@ pub(super) fn build(
         ports: spec.ports.clone(),
         ip: main.ip,
         resolv_conf: resolver(spec, &nameservers)?,
-        hosts: hosts(spec, hostname, main)?,
+        hosts: hosts(spec, hostname, main.ip, main.bridge.gateway)?,
     };
     Ok(Lease {
         state,
+        direct: false,
         request,
         native,
         links,
@@ -305,10 +338,15 @@ fn resolver(spec: &NetworkSpec, servers: &[String]) -> Result<String, String> {
     Ok(out)
 }
 
-fn hosts(spec: &NetworkSpec, name: &str, main: &Attachment) -> Result<String, String> {
+fn hosts(
+    spec: &NetworkSpec,
+    name: &str,
+    ip: Ipv4Addr,
+    gateway: Ipv4Addr,
+) -> Result<String, String> {
     let mut out = format!(
         "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n{} {name}\n",
-        main.ip
+        ip
     );
     for entry in &spec.extra_hosts {
         let (host, value) = entry
@@ -318,7 +356,7 @@ fn hosts(spec: &NetworkSpec, name: &str, main: &Attachment) -> Result<String, St
             return Err("Invalid extra_hosts name".into());
         }
         let ip = if value == "host-gateway" {
-            IpAddr::V4(main.bridge.gateway)
+            IpAddr::V4(gateway)
         } else {
             value
                 .trim_matches(['[', ']'])
@@ -345,6 +383,26 @@ mod tests {
 
     fn plan(id: u64, spec: &NetworkSpec, leases: &HashMap<String, Lease>) -> Result<Lease, String> {
         build(&format!("{id:064x}"), spec, PathBuf::from("/netns"), leases)
+    }
+
+    #[test]
+    fn standalone_links_reserve_disjoint_subnets_until_removal() {
+        let spec = NetworkSpec {
+            extra_hosts: vec!["gateway:host-gateway".into()],
+            ..Default::default()
+        };
+        let mut leases = HashMap::new();
+        let first = plan(1, &spec, &leases).unwrap();
+        assert!(first.direct && first.links.is_empty());
+        assert_eq!(first.state.ip, Ipv4Addr::new(10, 96, 0, 2));
+        assert!(first.state.hosts.contains("10.96.0.1 gateway"));
+        assert_eq!(first.state.resolv_conf, "nameserver 10.0.2.3\n");
+        leases.insert("one".into(), first);
+        let second = plan(2, &spec, &leases).unwrap();
+        assert_eq!(second.state.ip, Ipv4Addr::new(10, 96, 0, 6));
+        assert!(crate::network::direct::valid(second.state.ip));
+        assert!(!crate::network::direct::valid(Ipv4Addr::new(10, 128, 0, 2)));
+        assert!(!crate::network::direct::valid(Ipv4Addr::new(10, 96, 0, 1)));
     }
 
     #[test]

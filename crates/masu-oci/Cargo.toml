@@ -22,3 +22,7 @@ tempfile = "3"
 libc = "0.2"
 rustix = { version = "1.1", features = ["event", "fs", "mount", "process", "net", "thread"] }
 oci-spec = { version = "0.10", default-features = false, features = ["image"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rtnetlink = "0.24"
+futures-util = "0.3"

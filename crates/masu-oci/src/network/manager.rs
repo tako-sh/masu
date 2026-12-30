@@ -1,5 +1,5 @@
 use super::{
-    NetworkSpec, owner,
+    NetworkSpec, direct, owner,
     plan::{self, Lease, NetworkState},
     ports,
 };
@@ -18,19 +18,23 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{Arc, Mutex as Lock},
 };
 use tokio::{sync::Mutex, task::JoinSet};
 
-/// One writer serializes shared bridge, nftables and Aardvark mutations.
+/// Only project networks serialize shared bridge and Aardvark mutations.
 /// Blocking namespace helpers run outside the async executor.
 #[derive(Clone)]
-pub struct NetworkManager(Arc<Mutex<Manager>>);
+pub struct NetworkManager(Arc<Manager>);
 
 struct Manager {
     root: PathBuf,
-    leases: HashMap<String, Lease>,
-    active: HashMap<String, JoinSet<()>>,
+    leases: Lock<HashMap<String, Lease>>,
+    active: Lock<HashMap<String, JoinSet<()>>>,
+    projects: Arc<Mutex<()>>,
+    // Serialize duplicate operations on a task. Stripes bound the number
+    // of simultaneous namespace workers without retaining per-task locks.
+    gates: [Arc<Mutex<()>>; 16],
 }
 
 fn err(e: io::Error) -> String {
@@ -126,48 +130,6 @@ fn helper(name: &str) -> Result<PathBuf, String> {
     .ok_or_else(|| format!("Missing {name} executable"))
 }
 
-// Cold executable faults and the first nftables module loads can dominate
-// launch. Overlap both with normal startup and image preparation. Neither
-// operation holds the network gate or delays readiness. Real setup remains
-// authoritative even when a kernel ignores the hint or lacks --check.
-impl NetworkManager {
-    pub(crate) fn prepare_helpers() {
-        tokio::task::spawn_blocking(|| {
-            use rustix::fs::{Advice, fadvise};
-            use std::num::NonZeroU64;
-
-            let Ok(path) = helper("netavark") else { return };
-            let Ok(file) = File::open(path) else { return };
-            let Ok(meta) = file.metadata() else { return };
-            // Linux caps each WILLNEED request at the device readahead window.
-            // Bound the hint even if the installed binary has debug symbols.
-            const WINDOW: u64 = 128 * 1024;
-            for offset in (0..meta.len().min(16 * 1024 * 1024)).step_by(WINDOW as usize) {
-                if fadvise(&file, offset, NonZeroU64::new(WINDOW), Advice::WillNeed).is_err() {
-                    break;
-                }
-            }
-        });
-        tokio::spawn(async {
-            // In the private owner netns, check the expressions Netavark uses.
-            // nft --check aborts the transaction without installing any rules.
-            let mut nft = tokio::process::Command::new("nft");
-            const CHECK: &str = concat!(
-                "add table inet masu_check; ",
-                "add chain inet masu_check nat { type nat hook postrouting priority srcnat; }; ",
-                "add rule inet masu_check nat ct state established fib daddr type local masquerade"
-            );
-            nft.args(["--check", CHECK])
-                .env_remove("NOTIFY_SOCKET")
-                .kill_on_drop(true);
-            match tokio::time::timeout(std::time::Duration::from_secs(3), nft.output()).await {
-                Ok(Ok(result)) if result.status.success() => {}
-                _ => tracing::debug!("nftables check unavailable, deferring to Netavark"),
-            }
-        });
-    }
-}
-
 fn netavark(root: &Path, action: &str, lease: &Lease) -> Result<(), String> {
     // Keep the same serialized request for setup and teardown, even after
     // recovery. No image settings, container environment or secrets enter it.
@@ -213,6 +175,7 @@ impl NetworkManager {
         {
             return Err("Runtime must join the managed rootless network namespace".into());
         }
+        direct::initialize()?;
         let dir = root.join("networks");
         owner::private_dir(&dir).map_err(err)?;
         owner::private_dir(&root.join("netavark")).map_err(err)?;
@@ -240,40 +203,71 @@ impl NetworkManager {
             if lease.state.namespace != task.join("netns") || lease.request["container_id"] != id {
                 return Err("Wrong network lease identity".into());
             }
+            if lease.direct
+                && (!direct::valid(lease.state.ip)
+                    || leases
+                        .values()
+                        .any(|other: &Lease| other.state.ip == lease.state.ip))
+            {
+                return Err("Invalid standalone network lease".into());
+            }
             leases.insert(id, lease);
         }
-        Ok(Self(Arc::new(Mutex::new(Manager {
+        Ok(Self(Arc::new(Manager {
             root,
-            leases,
-            active: HashMap::new(),
-        }))))
+            leases: Lock::new(leases),
+            active: Lock::default(),
+            projects: Arc::default(),
+            gates: std::array::from_fn(|_| Arc::default()),
+        })))
     }
 
     async fn run<T: Send + 'static>(
         &self,
         id: &str,
-        op: impl FnOnce(&mut Manager, &str) -> Result<T, String> + Send + 'static,
+        direct: Option<bool>,
+        op: impl FnOnce(&Manager, &str) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
         check_id(id)?;
         let id = id.to_owned();
-        // Queue concurrent cold starts without consuming a blocking thread per waiter.
-        let mut manager = self.0.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || op(&mut manager, &id))
-            .await
-            .map_err(|e| e.to_string())?
+        let manager = self.0.clone();
+        let slot = usize::from_str_radix(&id[..1], 16).map_err(|e| e.to_string())?;
+        let gate = manager.gates[slot].clone().lock_owned().await;
+        let standalone = manager
+            .leases
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|l| l.direct)
+            .or(direct)
+            .unwrap_or(true);
+        let project = if standalone {
+            None
+        } else {
+            Some(manager.projects.clone().lock_owned().await)
+        };
+        tokio::task::spawn_blocking(move || {
+            let _guards = (gate, project);
+            op(&manager, &id)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     pub async fn setup(&self, id: &str, spec: &NetworkSpec) -> Result<NetworkState, String> {
         let spec = spec.clone();
-        self.run(id, move |m, id| m.setup(id, &spec)).await
+        self.run(id, Some(spec.networks.is_empty()), move |m, id| {
+            m.setup(id, &spec)
+        })
+        .await
     }
 
     pub async fn restore(&self, id: &str) -> Result<NetworkState, String> {
-        self.run(id, Manager::restore).await
+        self.run(id, None, Manager::restore).await
     }
 
     pub async fn remove(&self, id: &str) -> Result<(), String> {
-        self.run(id, Manager::remove).await
+        self.run(id, None, Manager::remove).await
     }
 }
 
@@ -298,26 +292,36 @@ fn reserve(root: &Path, id: &str, state: &mut NetworkState) -> Result<Vec<ports:
 }
 
 impl Manager {
-    fn setup(&mut self, id: &str, spec: &NetworkSpec) -> Result<NetworkState, String> {
-        if self.leases.contains_key(id) {
+    fn setup(&self, id: &str, spec: &NetworkSpec) -> Result<NetworkState, String> {
+        if self.leases.lock().unwrap().contains_key(id) {
             return self.restore(id);
         }
         let dir = self.root.join("networks").join(id);
-        let mut lease = plan::build(id, spec, dir.join("netns"), &self.leases)?;
-        relay(&lease)?;
-        owner::private_dir(&dir).map_err(err)?;
+        let mut lease = {
+            let mut leases = self.leases.lock().unwrap();
+            let lease = plan::build(id, spec, dir.join("netns"), &leases)?;
+            leases.insert(id.to_owned(), lease.clone());
+            lease
+        };
         let result = (|| {
+            relay(&lease)?;
+            owner::private_dir(&dir).map_err(err)?;
             let routes = reserve(&self.root, id, &mut lease.state)?;
-            // Serialize each document into one write. The network gate is
-            // shared by all starts and File otherwise writes every JSON token.
             let journal = serde_json::to_vec(&lease).map_err(|e| e.to_string())?;
-            let request = serde_json::to_vec(&lease.request).map_err(|e| e.to_string())?;
+
             fs::write(dir.join("lease.tmp"), journal).map_err(err)?;
-            fs::write(dir.join("request.json"), request).map_err(err)?;
+            if !lease.direct {
+                let request = serde_json::to_vec(&lease.request).map_err(|e| e.to_string())?;
+                fs::write(dir.join("request.json"), request).map_err(err)?;
+            }
             fs::rename(dir.join("lease.tmp"), dir.join("lease.json")).map_err(err)?;
             let ns = &lease.state.namespace;
             File::create_new(ns).map_err(err)?;
-            netavark(&self.root, "setup", &lease)?;
+            if lease.direct {
+                direct::configure(lease.state.ip, Some(ns))?;
+            } else {
+                netavark(&self.root, "setup", &lease)?;
+            }
             if !mounted(ns) {
                 return Err("Task namespace did not persist".into());
             }
@@ -328,10 +332,10 @@ impl Manager {
             )
             .map_err(err)?;
             fs::rename(dir.join("ready.tmp"), dir.join("ready")).map_err(err)?;
-            self.active.insert(id.to_owned(), listeners);
+            self.active.lock().unwrap().insert(id.to_owned(), listeners);
             Ok(lease.state.clone())
         })();
-        self.leases.insert(id.to_owned(), lease);
+        self.leases.lock().unwrap().insert(id.to_owned(), lease);
         if let Err(error) = result {
             return match self.remove(id) {
                 Ok(()) => Err(error),
@@ -341,9 +345,11 @@ impl Manager {
         result
     }
 
-    fn restore(&mut self, id: &str) -> Result<NetworkState, String> {
+    fn restore(&self, id: &str) -> Result<NetworkState, String> {
         let mut state = self
             .leases
+            .lock()
+            .unwrap()
             .get(id)
             .ok_or("No task network lease")?
             .state
@@ -359,28 +365,28 @@ impl Manager {
         }
         // The private relay is owned by the proxy. It may be restarting while
         // existing tasks are adopted. Isolation rules remain in the owner.
-        if !self.active.contains_key(id) {
+        if !self.active.lock().unwrap().contains_key(id) {
             let routes = reserve(&self.root, id, &mut state)?;
             self.active
+                .lock()
+                .unwrap()
                 .insert(id.to_owned(), ports::forward(routes).map_err(err)?);
         }
         Ok(state)
     }
 
-    fn remove(&mut self, id: &str) -> Result<(), String> {
-        if let Some(mut listeners) = self.active.remove(id) {
+    fn remove(&self, id: &str) -> Result<(), String> {
+        let listeners = self.active.lock().unwrap().remove(id);
+        if let Some(mut listeners) = listeners {
             tokio::runtime::Handle::current().block_on(listeners.shutdown());
         }
         // A crash can happen between the first reservation and publication
         // of the lease. Release is idempotent even for an unknown task.
-        if self
-            .leases
-            .get(id)
-            .is_none_or(|l| !l.state.ports.is_empty())
-        {
+        let lease = self.leases.lock().unwrap().get(id).cloned();
+        if lease.as_ref().is_none_or(|l| !l.state.ports.is_empty()) {
             ports::release(&self.root, id).map_err(err)?;
         }
-        let Some(lease) = self.leases.get(id) else {
+        let Some(lease) = lease else {
             return Ok(());
         };
         let ns = &lease.state.namespace;
@@ -394,7 +400,9 @@ impl Manager {
                 }
                 fs::remove_file(marker).map_err(err)?;
             }
-            if let Err(e) = netavark(&self.root, "teardown", lease)
+            if lease.direct {
+                direct::configure(lease.state.ip, None)?;
+            } else if let Err(e) = netavark(&self.root, "teardown", &lease)
                 && (complete || !detached(&self.root, ns, id)?)
             {
                 return Err(e);
@@ -403,8 +411,12 @@ impl Manager {
                 .map_err(|e| e.to_string())?;
         }
         let dir = self.root.join("networks").join(id);
-        fs::remove_dir_all(&dir).map_err(err)?;
-        self.leases.remove(id);
+        if let Err(e) = fs::remove_dir_all(&dir)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(err(e));
+        }
+        self.leases.lock().unwrap().remove(id);
         Ok(())
     }
 }

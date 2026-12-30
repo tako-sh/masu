@@ -229,11 +229,15 @@ impl Runtime {
     }
 
     async fn clean(&self, id: &str, bundle: &Path) -> Result<()> {
-        self.network.remove(id).await?;
+        // The task has stopped. Its network and writable layer are independent.
+        // Join both before releasing the name, even if one teardown fails.
         let dir = bundle.to_owned();
-        tokio::task::spawn_blocking(move || spec::cleanup(&dir))
-            .await
-            .map_err(|_| "OCI writable layer cleanup failed")??;
+        let (network, layer) = tokio::join!(
+            self.network.remove(id),
+            tokio::task::spawn_blocking(move || spec::cleanup(&dir))
+        );
+        network?;
+        layer.map_err(|_| "OCI writable layer cleanup failed")??;
         // Never recurse into a live rootfs mount. Only tear down our own bundle.
         if bundle.join("rootfs").exists() {
             fs::remove_dir(bundle.join("rootfs")).map_err(error)?;
@@ -709,7 +713,6 @@ pub async fn serve() -> Result<()> {
         inventory: Mutex::default(),
         installs: RwLock::new(()),
     });
-    NetworkManager::prepare_helpers();
     runtime.recover().await?;
     let path = root.join("control.sock");
     if path.exists() {

@@ -31,7 +31,9 @@ fn main() -> ExitCode {
 fn execute(command: Command) -> Result<ExitCode> {
     #[cfg(target_os = "macos")]
     use machine::host::run;
-    tokio::runtime::Runtime::new()
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .map_err(Into::into)
         .and_then(|rt| rt.block_on(run(command)))
 }

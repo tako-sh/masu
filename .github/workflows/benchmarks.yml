@@ -66,6 +66,8 @@ jobs:
       - run: bash benchmarks/setup.sh
       - if: matrix.kind == 'timing'
         run: python3 -u benchmarks/compare.py
+      - if: matrix.kind == 'timing' && matrix.replica == 1
+        run: bash benchmarks/network.sh
       - if: matrix.kind != 'timing'
         run: python3 -u benchmarks/memory.py
       - if: failure()

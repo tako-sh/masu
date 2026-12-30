@@ -44,6 +44,8 @@ pub fn native_gateway(id: &str) -> Result<Ipv4Addr, String> {
 }
 
 #[cfg(target_os = "linux")]
+mod direct;
+#[cfg(target_os = "linux")]
 mod manager;
 #[cfg(target_os = "linux")]
 mod owner;
