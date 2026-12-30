@@ -14,7 +14,59 @@ use tempfile::NamedTempFile;
 use crate::tarwrite::HashingWriter;
 use crate::{BuildError, Result};
 
-pub(crate) type LayerEncoder = zstd::stream::write::Encoder<'static, HashingWriter<NamedTempFile>>;
+/// Compression for newly created OCI layers. Inherited layers keep their format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LayerCompression {
+    /// Zstandard level 3.
+    #[default]
+    Zstd,
+    /// Gzip with a zero modification time.
+    Gzip,
+}
+
+impl LayerCompression {
+    pub(crate) fn media_type(self) -> &'static str {
+        match self {
+            Self::Zstd => MEDIA_TAR_ZSTD,
+            Self::Gzip => MEDIA_TAR_GZIP,
+        }
+    }
+
+    // Retain pre-existing Zstandard receipts. Gzip needs its own blobs and
+    // COPY prefix hints, even when the uncompressed diff ID is identical.
+    pub(crate) fn cache_key(self, input: &serde_json::Value) -> String {
+        match self {
+            Self::Zstd => Store::json_cache_key(input),
+            Self::Gzip => Store::json_cache_key(&serde_json::json!(["gzip", input])),
+        }
+    }
+
+    pub(crate) fn linked_copy_key(self, diff_id: &str) -> String {
+        self.cache_key(&serde_json::json!(["copy-linked-v1", diff_id]))
+    }
+}
+
+pub(crate) enum LayerEncoder {
+    Zstd(zstd::stream::write::Encoder<'static, HashingWriter<NamedTempFile>>),
+    Gzip(flate2::write::GzEncoder<HashingWriter<NamedTempFile>>),
+}
+
+impl Write for LayerEncoder {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Zstd(writer) => writer.write(data),
+            Self::Gzip(writer) => writer.write(data),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Zstd(writer) => writer.flush(),
+            Self::Gzip(writer) => writer.flush(),
+        }
+    }
+}
 
 const DEFAULT_MIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -295,33 +347,68 @@ impl Store {
         Ok((path, file))
     }
 
+    pub(crate) fn cached_copy(
+        &self,
+        key: &str,
+        diff_id: &str,
+        compression: LayerCompression,
+    ) -> Option<Layer> {
+        let layer = self.read_step(key)??;
+        (layer.diff_id == diff_id
+            && layer.media_type == compression.media_type()
+            && self.verify_blob(&layer))
+        .then_some(layer)
+    }
+
     /// Compress a raw layer tar into the blob store with Zstandard level 3.
     pub fn store_layer_from_tar(&self, tar_path: &Path, diff_id: &str) -> Result<Layer> {
-        self.store_layer_from_reader(File::open(tar_path)?, diff_id)
+        self.store_layer_from_tar_with_compression(tar_path, diff_id, LayerCompression::default())
+    }
+
+    /// Store a raw layer tar with the requested compression. The caller
+    /// supplies the SHA-256 diff ID of the uncompressed tar.
+    pub fn store_layer_from_tar_with_compression(
+        &self,
+        tar_path: &Path,
+        diff_id: &str,
+        compression: LayerCompression,
+    ) -> Result<Layer> {
+        self.store_layer_from_reader(File::open(tar_path)?, diff_id, compression)
     }
 
     pub(crate) fn store_layer_from_reader(
         &self,
         mut source: impl Read,
         diff_id: &str,
+        compression: LayerCompression,
     ) -> Result<Layer> {
         validate_digest(diff_id)?;
-        let mut encoder = self.layer_encoder()?;
+        let mut encoder = self.layer_encoder(compression)?;
         io::copy(&mut source, &mut encoder)?;
         self.finish_layer(encoder, diff_id)
     }
 
-    pub(crate) fn layer_encoder(&self) -> Result<LayerEncoder> {
-        let temp = NamedTempFile::new_in(self.blobs_dir())?;
-        Ok(zstd::stream::write::Encoder::new(
-            HashingWriter::new(temp),
-            3,
-        )?)
+    pub(crate) fn layer_encoder(&self, compression: LayerCompression) -> Result<LayerEncoder> {
+        let writer = HashingWriter::new(NamedTempFile::new_in(self.blobs_dir())?);
+        Ok(match compression {
+            LayerCompression::Zstd => {
+                LayerEncoder::Zstd(zstd::stream::write::Encoder::new(writer, 3)?)
+            }
+            LayerCompression::Gzip => LayerEncoder::Gzip(
+                flate2::GzBuilder::new()
+                    .mtime(0)
+                    .write(writer, flate2::Compression::default()),
+            ),
+        })
     }
 
     pub(crate) fn finish_layer(&self, encoder: LayerEncoder, diff_id: &str) -> Result<Layer> {
         validate_digest(diff_id)?;
-        let (mut temp, digest, size) = encoder.finish()?.finish();
+        let (writer, compression) = match encoder {
+            LayerEncoder::Zstd(inner) => (inner.finish()?, LayerCompression::Zstd),
+            LayerEncoder::Gzip(inner) => (inner.finish()?, LayerCompression::Gzip),
+        };
+        let (mut temp, digest, size) = writer.finish();
         temp.flush()?;
         temp.as_file().sync_all()?;
         let digest = format!("sha256:{}", hex::encode(digest));
@@ -331,7 +418,7 @@ impl Store {
             diff_id: diff_id.to_string(),
             digest,
             size,
-            media_type: MEDIA_TAR_ZSTD.to_string(),
+            media_type: compression.media_type().to_string(),
         })
     }
 
@@ -441,6 +528,16 @@ mod tests {
         let decoded = zstd::stream::decode_all(&compressed[..]).unwrap();
         assert_eq!(decoded, bytes);
         assert!(store.verify_blob(&layer));
+        let gzip = store
+            .store_layer_from_tar_with_compression(&raw, &diff_id, LayerCompression::Gzip)
+            .unwrap();
+        assert!(gzip.is_gzip());
+        assert!(store.verify_blob(&gzip));
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(store.open_blob(&gzip.digest).unwrap())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, bytes);
         // Tampering is detected by bounded reads and cache verification.
         fs::write(store.blob_path(&layer.digest), b"bad").unwrap();
         assert!(!store.verify_blob(&layer));

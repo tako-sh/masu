@@ -5,6 +5,10 @@
 //! layers, and exports OCI layouts, Docker archives or release bundles.
 //! It has no Docker, BuildKit or daemon dependency.
 //!
+//! Use [`ImageBuilder`] and [`LayerBuilder`] to assemble images directly from
+//! byte buffers, local files and directories. Both entry points support
+//! [`LayerCompression`] for new layers and registry-side base layer reuse.
+//!
 //! Use [`build_and_push`] to publish directly or [`build_and_push_platforms`]
 //! for an OCI index. Dockerfiles with metadata changes and `COPY --link`
 //! can reuse base layers in the registry without downloading their contents.
@@ -29,6 +33,7 @@ mod dockerignore;
 mod error;
 mod exec;
 mod layer;
+mod layer_builder;
 mod output;
 mod plan;
 mod platform;
@@ -39,12 +44,13 @@ mod tarwrite;
 mod unpack;
 
 pub use builder::{
-    BuildOptions, BuiltImage, NamedBaseImage, NetworkMode, PushedImage, build, build_and_push,
-    build_and_push_platforms, helper_main, load_ignore,
+    BuildOptions, BuiltImage, ImageBuilder, NamedBaseImage, NetworkMode, PushedImage, build,
+    build_and_push, build_and_push_platforms, helper_main, load_ignore,
 };
 pub use error::{BuildError, Result};
+pub use layer_builder::LayerBuilder;
 pub use output::{export_bundle, export_docker_archive, export_oci_layout};
 pub use platform::Platform;
 pub use reference::ImageRef;
 pub use registry::push_images;
-pub use store::{Layer, Store};
+pub use store::{Layer, LayerCompression, Store};

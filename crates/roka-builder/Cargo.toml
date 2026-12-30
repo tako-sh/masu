@@ -1,6 +1,6 @@
 [package]
 name = "roka-builder"
-description = "A daemonless Dockerfile builder for Linux"
+description = "Build OCI images on Linux from Dockerfiles, local files and byte buffers without a daemon"
 license.workspace = true
 repository.workspace = true
 version.workspace = true

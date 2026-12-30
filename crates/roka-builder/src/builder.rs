@@ -1,3 +1,6 @@
+mod image;
+pub use image::ImageBuilder;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
@@ -22,7 +25,7 @@ use crate::plan::{BaseSpec, Plan, parse_arg};
 use crate::platform::Platform;
 use crate::reference::ImageRef;
 use crate::registry::{BaseImage, RegistryClient};
-use crate::store::{CacheKind, Layer, Store};
+use crate::store::{CacheKind, Layer, LayerCompression, Store};
 use crate::tarwrite::TarWriter;
 use crate::unpack::{self, IdMap2};
 use crate::{BuildError, Result};
@@ -49,6 +52,14 @@ pub struct BuildOptions {
     pub target: Option<String>,
     pub build_args: BTreeMap<String, String>,
     pub no_cache: bool,
+    /// Compression for newly created layers. Base layers keep their original encoding.
+    #[serde(default)]
+    pub compression: LayerCompression,
+    /// Require registry-side reuse of base layers. Manifests and configs may
+    /// still be fetched. Any stage that needs a registry base filesystem fails.
+    /// Only valid with [`build_and_push`] or [`build_and_push_platforms`].
+    #[serde(default)]
+    pub remote_only: bool,
     /// Ignore cached tags and re-resolve base image references.
     pub pull: bool,
     pub network: NetworkMode,
@@ -57,13 +68,13 @@ pub struct BuildOptions {
     /// Extra image labels from the build front-end (Compose build.labels).
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
-    /// Named local build contexts for COPY --from=<name> and RUN mounts.
+    /// Named local build contexts for `COPY --from=<name>` and `RUN` mounts.
     #[serde(default)]
     pub named_contexts: BTreeMap<String, PathBuf>,
     /// Image metadata for named contexts that refer to a built service image.
     #[serde(default)]
     pub named_context_bases: BTreeMap<String, NamedBaseImage>,
-    /// Build secrets available to RUN --mount=type=secret,id=<id>.
+    /// Build secrets available to `RUN --mount=type=secret,id=<id>`.
     /// Values are host paths (not secret bytes) so helper requests stay clean.
     #[serde(default)]
     pub secrets: BTreeMap<String, PathBuf>,
@@ -89,6 +100,8 @@ impl BuildOptions {
             target: None,
             build_args: BTreeMap::new(),
             no_cache: false,
+            compression: LayerCompression::default(),
+            remote_only: false,
             pull: false,
             network: NetworkMode::Default,
             store: None,
@@ -135,9 +148,9 @@ impl BuiltImage {
     }
 }
 
-fn build_store(opts: &BuildOptions) -> Result<Store> {
-    match &opts.store {
-        Some(root) => Store::new(root.clone()),
+fn build_store(root: Option<&Path>) -> Result<Store> {
+    match root {
+        Some(root) => Store::new(root.to_path_buf()),
         None => Store::from_env(),
     }
 }
@@ -156,6 +169,7 @@ pub struct PushedImage {
 pub(crate) struct RemoteBase {
     pub reference: ImageRef,
     pub layer_count: usize,
+    pub remote_only: bool,
 }
 
 // Keep partial images internal, including across the rootless helper boundary.
@@ -175,15 +189,19 @@ pub async fn build(opts: BuildOptions) -> Result<BuiltImage> {
 /// Use `build` and `push_images` when you also need a local export.
 pub async fn build_and_push(opts: BuildOptions, destination: &ImageRef) -> Result<PushedImage> {
     crate::registry::validate_destination(destination)?;
-    let prepared = prepare(opts, true).await?;
-    let manifest_digest = publish(std::slice::from_ref(&prepared), destination).await?;
-    let image = prepared.image;
-    Ok(PushedImage {
-        manifest_digest,
-        config_id: image.config_id,
-        layers: image.layers,
-        platform: image.platform,
-    })
+    prepare(opts, true).await?.push(destination).await
+}
+
+impl PreparedImage {
+    async fn push(self, destination: &ImageRef) -> Result<PushedImage> {
+        let manifest_digest = publish(std::slice::from_ref(&self), destination).await?;
+        Ok(PushedImage {
+            manifest_digest,
+            config_id: self.image.config_id,
+            layers: self.image.layers,
+            platform: self.image.platform,
+        })
+    }
 }
 
 /// Build the requested platforms in order and return the published digest.
@@ -232,10 +250,19 @@ async fn publish(prepared: &[PreparedImage], destination: &ImageRef) -> Result<S
     registry.push_images(destination, images).await
 }
 
+fn start_build(root: Option<&Path>, remote_only: bool, push_only: bool) -> Result<Store> {
+    if remote_only && !push_only {
+        return Err(BuildError::new(
+            "--remote-only requires a push-only build without local exports",
+        ));
+    }
+    build_store(root)?.begin_build()
+}
+
 async fn prepare(opts: BuildOptions, push_only: bool) -> Result<PreparedImage> {
     // Hold a parent lease across the rootless helper's exit and the transfer
     // of its serialized image. File locks don't survive serialization.
-    let store = build_store(&opts)?.begin_build()?;
+    let store = start_build(opts.store.as_deref(), opts.remote_only, push_only)?;
     for base in opts.named_context_bases.values() {
         for layer in &base.layers {
             store.pin_blob(&layer.digest)?;
@@ -345,7 +372,7 @@ pub fn helper_main() -> ! {
             .enable_all()
             .build()
             .map_err(|e| format!("start runtime: {e}"))?;
-        let store = build_store(&opts)?.join_build(lease)?;
+        let store = build_store(opts.store.as_deref())?.join_build(lease)?;
         store.retry_retired();
         runtime.block_on(build_core(opts, store, push_only))
     })();
@@ -643,14 +670,9 @@ impl CopyDestination {
     ) -> Result<()> {
         let Some(key) = &self.key else { return Ok(()) };
         if let Some((layer, checkpoints)) = layer.zip(checkpoints) {
-            let hint = CopyHint {
-                digest: layer.digest.clone(),
-                checkpoints,
-            };
-            if self.previous.contains(&hint) {
+            if !CopyHint::update(layer, checkpoints, &mut self.previous) {
                 return Ok(());
             }
-            hint.remember(&mut self.previous);
         } else if self.last_used.is_some() {
             return Ok(());
         }
@@ -756,38 +778,24 @@ fn run_build(
         stages.push(Some(stage));
     }
     let target = stages
-        .last_mut()
-        .and_then(Option::as_mut)
+        .pop()
+        .flatten()
         .ok_or_else(|| BuildError::new("Dockerfile has no build stages"))?;
-    if !opts.labels.is_empty() {
-        let mut labels = target
-            .config
-            .get("Labels")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        for (key, value) in &opts.labels {
-            labels.insert(key.clone(), Value::String(value.clone()));
-        }
-        target.config.insert("Labels".into(), Value::Object(labels));
-    }
-    let diff_ids: Vec<String> = target.layers.iter().map(|l| l.diff_id.clone()).collect();
-    let config = build_image_config(&opts.platform, &target.config, &target.history, &diff_ids)?;
-    let config_bytes = serde_json::to_vec(&config).map_err(|e| BuildError::new(e.to_string()))?;
-    let config_id = format!("sha256:{}", crate::store::sha256_hex(&config_bytes));
-    let layers = target.layers.clone();
-    let image = BuiltImage {
-        store: engine.store.clone(),
-        config_id,
-        config,
-        config_bytes,
-        layers,
-        platform: opts.platform,
-    };
-    let remote = target.base_reference.take().map(|reference| RemoteBase {
+    let image = finish_image(
+        engine.store.clone(),
+        opts.platform,
+        target.config,
+        target.history,
+        target.layers,
+        opts.labels,
+    )?;
+    let remote = target.base_reference.map(|reference| RemoteBase {
         reference,
         layer_count: target.base_count,
+        remote_only: opts.remote_only,
     });
+    // Stage trees must unmount before the workspace is removed.
+    drop(target.tree);
     drop(stages);
     drop(workspace);
     Ok(PreparedImage { image, remote })
@@ -890,24 +898,116 @@ fn parse_health_duration(raw: &str) -> Result<u64> {
     }
     Ok(total)
 }
-fn build_image_config(
-    platform: &Platform,
-    config: &Map<String, Value>,
-    history: &[Value],
-    diff_ids: &[String],
-) -> Result<Value> {
+
+fn finish_image(
+    store: Store,
+    platform: Platform,
+    mut config: Map<String, Value>,
+    history: Vec<Value>,
+    layers: Vec<Layer>,
+    labels: BTreeMap<String, String>,
+) -> Result<BuiltImage> {
+    if !labels.is_empty() {
+        let mut merged = config
+            .get("Labels")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        merged.extend(
+            labels
+                .into_iter()
+                .map(|(key, value)| (key, Value::String(value))),
+        );
+        config.insert("Labels".into(), Value::Object(merged));
+    }
+    let diff_ids: Vec<_> = layers.iter().map(|l| &l.diff_id).collect();
     let mut root = Map::new();
     root.insert("architecture".into(), json!(platform.arch));
     root.insert("os".into(), json!("linux"));
-    root.insert("config".into(), Value::Object(config.clone()));
+    root.insert("config".into(), Value::Object(config));
     root.insert(
         "rootfs".into(),
         json!({"type": "layers", "diff_ids": diff_ids}),
     );
     if !history.is_empty() {
-        root.insert("history".into(), Value::Array(history.to_vec()));
+        root.insert("history".into(), Value::Array(history));
     }
-    Ok(Value::Object(root))
+    let config = Value::Object(root);
+    let config_bytes = serde_json::to_vec(&config).map_err(|e| BuildError::new(e.to_string()))?;
+    let config_id = format!("sha256:{}", crate::store::sha256_hex(&config_bytes));
+    Ok(BuiltImage {
+        store,
+        config_id,
+        config,
+        config_bytes,
+        layers,
+        platform,
+    })
+}
+
+fn scratch_config() -> Map<String, Value> {
+    Map::from_iter([
+        (
+            "Env".into(),
+            json!(["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]),
+        ),
+        ("WorkingDir".into(), json!("/")),
+    ])
+}
+
+fn base_config(base: &Value) -> (Map<String, Value>, Vec<Value>) {
+    let mut config = base
+        .get("config")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for legacy in [
+        "Image",
+        "Hostname",
+        "Domainname",
+        "AttachStdin",
+        "AttachStdout",
+        "AttachStderr",
+        "Tty",
+        "OpenStdin",
+        "StdinOnce",
+    ] {
+        config.remove(legacy);
+    }
+    config.retain(|_, value| !value.is_null());
+    let history = base
+        .get("history")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    (config, history)
+}
+
+fn env_vec(config: &Map<String, Value>) -> Vec<String> {
+    config
+        .get("Env")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+fn set_env(config: &mut Map<String, Value>, pairs: impl IntoIterator<Item = (String, String)>) {
+    let mut env = env_vec(config);
+    for (key, value) in pairs {
+        let prefix = format!("{key}=");
+        if let Some(existing) = env.iter_mut().find(|entry| entry.starts_with(&prefix)) {
+            *existing = format!("{key}={value}");
+        } else {
+            env.push(format!("{key}={value}"));
+        }
+    }
+    config.insert(
+        "Env".into(),
+        Value::Array(env.into_iter().map(Value::String).collect()),
+    );
 }
 
 impl<'a> Engine<'a> {
@@ -931,11 +1031,7 @@ impl<'a> Engine<'a> {
         };
         match &plan_stage.base {
             BaseSpec::Scratch => {
-                state.config.insert(
-                    "Env".into(),
-                    json!(["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]),
-                );
-                state.config.insert("WorkingDir".into(), json!("/"));
+                state.config = scratch_config();
             }
             BaseSpec::Stage(source) => {
                 let previous = stages
@@ -960,33 +1056,8 @@ impl<'a> Engine<'a> {
                         reference.canonical_name()
                     ))
                 })?;
-                let mut config = base
-                    .config
-                    .get("config")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                for legacy in [
-                    "Image",
-                    "Hostname",
-                    "Domainname",
-                    "AttachStdin",
-                    "AttachStdout",
-                    "AttachStderr",
-                    "Tty",
-                    "OpenStdin",
-                    "StdinOnce",
-                ] {
-                    config.remove(legacy);
-                }
-                config.retain(|_, value| !value.is_null());
+                let (mut config, history) = base_config(&base.config);
                 state.onbuild = take_onbuild(&mut config)?;
-                let history = base
-                    .config
-                    .get("history")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
                 state.layers = base.layers.clone();
                 state.base_count = state.layers.len();
                 if self.deferred.is_some() {
@@ -1001,33 +1072,8 @@ impl<'a> Engine<'a> {
                         "unsupported FROM named build context '{name}': image metadata is unavailable"
                     ))
                 })?;
-                let mut config = base
-                    .config
-                    .get("config")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                for legacy in [
-                    "Image",
-                    "Hostname",
-                    "Domainname",
-                    "AttachStdin",
-                    "AttachStdout",
-                    "AttachStderr",
-                    "Tty",
-                    "OpenStdin",
-                    "StdinOnce",
-                ] {
-                    config.remove(legacy);
-                }
-                config.retain(|_, value| !value.is_null());
+                let (mut config, history) = base_config(&base.config);
                 state.onbuild = take_onbuild(&mut config)?;
-                let history = base
-                    .config
-                    .get("history")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
                 state.layers = base.layers.clone();
                 state.base_count = state.layers.len();
                 state.config = config;
@@ -1044,24 +1090,9 @@ impl<'a> Engine<'a> {
         }));
     }
 
-    fn env_vec(&self, stage: &StageState) -> Vec<String> {
-        stage
-            .config
-            .get("Env")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
     fn vars(&self, stage: &StageState) -> BTreeMap<String, String> {
         let mut vars = BTreeMap::new();
-        for entry in self.env_vec(stage) {
+        for entry in env_vec(&stage.config) {
             if let Some((key, value)) = entry.split_once('=') {
                 vars.insert(key.to_string(), value.to_string());
             }
@@ -1100,7 +1131,7 @@ impl<'a> Engine<'a> {
             "no_proxy",
             "all_proxy",
         ];
-        let mut env = self.env_vec(stage);
+        let mut env = env_vec(&stage.config);
         let mut present: BTreeSet<String> = env
             .iter()
             .filter_map(|e| e.split_once('=').map(|(k, _)| k.to_string()))
@@ -1188,20 +1219,7 @@ impl<'a> Engine<'a> {
             "env" => {
                 let vars = self.vars(stage);
                 let pairs = parse_key_values(&instruction.args, &vars, true)?;
-                let mut env = self.env_vec(stage);
-                for (key, value) in pairs {
-                    let prefix = format!("{key}=");
-                    if let Some(existing) = env.iter_mut().find(|entry| entry.starts_with(&prefix))
-                    {
-                        *existing = format!("{key}={value}");
-                    } else {
-                        env.push(format!("{key}={value}"));
-                    }
-                }
-                stage.config.insert(
-                    "Env".into(),
-                    Value::Array(env.into_iter().map(Value::String).collect()),
-                );
+                set_env(&mut stage.config, pairs);
                 self.record_history(stage, keyword, false);
                 Ok(())
             }
@@ -1507,7 +1525,7 @@ impl<'a> Engine<'a> {
     }
 
     fn filesystem_key(&self, stage: &StageState, input: Value) -> String {
-        Store::json_cache_key(&json!([
+        self.opts.compression.cache_key(&json!([
             self.opts.platform.to_string(),
             self.ids.uids,
             self.ids.gids,
@@ -1524,6 +1542,9 @@ impl<'a> Engine<'a> {
         };
         let produced = receipt.is_some();
         if let Some(layer) = receipt {
+            if layer.media_type != self.opts.compression.media_type() {
+                return Ok(false);
+            }
             if !self.store.verify_blob(&layer) {
                 if layer.digest_hex().is_ok() {
                     let _ = fs::remove_file(self.store.blob_path(&layer.digest));
@@ -1821,6 +1842,7 @@ impl<'a> Engine<'a> {
             || (single_local.is_some() && stage.layers.is_empty() && stage.tree.is_none());
         let target = CopyTarget {
             store: &self.store,
+            compression: self.opts.compression,
             staging_dir: (!direct).then_some(self.workspace_path.as_path()),
         };
         let source = single_local
@@ -1962,16 +1984,13 @@ impl<'a> Engine<'a> {
             if flags.link {
                 // The normalized tar covers all inputs, including the resolved
                 // owner. It can be reused after changing the base image.
-                Store::json_cache_key(&json!(["copy-linked-v1", diff_id]))
+                self.opts.compression.linked_copy_key(&diff_id)
             } else {
                 self.filesystem_key(stage, json!(["copy-content-v1", diff_id]))
             }
         });
         if let Some(key) = &compressed
-            && let Some(Some(layer)) = self.store.read_step(key)
-            && layer.diff_id == diff_id
-            && layer.is_zstd()
-            && self.store.verify_blob(&layer)
+            && let Some(layer) = self.store.cached_copy(key, &diff_id, self.opts.compression)
         {
             self.append_cached(stage, layer)?;
             destination.remember(&self.store, stage.layers.last(), checkpoints)?;
@@ -2027,7 +2046,9 @@ impl<'a> Engine<'a> {
         // Optional prefix hints never authorize skipping source reads.
         let key = (!self.opts.no_cache).then(|| {
             if linked {
-                Store::json_cache_key(&json!(["copy-linked-dest-v1", joined, *as_dir]))
+                self.opts
+                    .compression
+                    .cache_key(&json!(["copy-linked-dest-v1", joined, *as_dir]))
             } else {
                 self.filesystem_key(stage, json!(["copy-dest-v0", joined, *as_dir]))
             }
@@ -2155,6 +2176,11 @@ impl<'a> Engine<'a> {
         source: Option<&ImageRef>,
     ) -> Result<ExtractedBase> {
         if let (Some(deferred), Some(source)) = (&self.deferred, source) {
+            if self.opts.remote_only && !layers.is_empty() {
+                return Err(BuildError::new(format!(
+                    "--remote-only cannot read files from {source}. Use COPY --link with a local source for independent files or disable --remote-only"
+                )));
+            }
             deferred
                 .runtime
                 .block_on(deferred.registry.ensure_layers(source, layers))?;
@@ -2279,7 +2305,9 @@ impl<'a> Engine<'a> {
         mut tar: impl std::io::Read + std::io::Seek,
     ) -> Result<()> {
         tar.rewind()?;
-        let layer = self.store.store_layer_from_reader(&mut tar, diff_id)?;
+        let layer = self
+            .store
+            .store_layer_from_reader(&mut tar, diff_id, self.opts.compression)?;
         if let Some(tree) = &stage.tree {
             tar.rewind()?;
             unpack::unpack_raw_tar(tar, &tree.root, self.ids)?;
@@ -2441,7 +2469,7 @@ impl<'a> Engine<'a> {
                 user_setting,
                 mount_key,
             ]);
-            Store::json_cache_key(&input)
+            self.opts.compression.cache_key(&input)
         });
         let kind = if instruction.dependency_step {
             CacheKind::Dependencies
@@ -2518,7 +2546,11 @@ impl<'a> Engine<'a> {
         trace(format!("write delta {:?}", delta_started.elapsed()));
         if let Some(diff_id) = delta {
             let store_started = std::time::Instant::now();
-            let layer = self.store.store_layer_from_tar(&tar_path, &diff_id)?;
+            let layer = self.store.store_layer_from_tar_with_compression(
+                &tar_path,
+                &diff_id,
+                self.opts.compression,
+            )?;
             trace(format!("store delta layer {:?}", store_started.elapsed()));
             stage.layers.push(layer.clone());
             if let Some(key) = &cache_key {

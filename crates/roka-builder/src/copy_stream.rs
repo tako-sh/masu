@@ -10,7 +10,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::store::{LayerEncoder, Store, validate_digest};
+use crate::store::{Layer, LayerCompression, LayerEncoder, Store, validate_digest};
 use crate::{BuildError, Result};
 
 const COPY_CACHE_MIN: u64 = 128 * 1024;
@@ -28,6 +28,18 @@ pub(crate) struct CopyHint {
 }
 
 impl CopyHint {
+    pub(crate) fn update(layer: &Layer, checkpoints: Vec<u32>, history: &mut Vec<Self>) -> bool {
+        let hint = Self {
+            digest: layer.digest.clone(),
+            checkpoints,
+        };
+        if history.contains(&hint) {
+            return false;
+        }
+        hint.remember(history);
+        true
+    }
+
     pub(crate) fn remember(self, history: &mut Vec<Self>) {
         // At most 64 KiB of checkpoint words in memory per destination.
         history.insert(0, self);
@@ -49,7 +61,8 @@ struct Prefix<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct CopyTarget<'a> {
     pub store: &'a Store,
-    // A merge needs a seekable tar. Independent layers can stream to zstd.
+    pub compression: LayerCompression,
+    // A merge needs a seekable tar. Independent layers can stream directly.
     pub staging_dir: Option<&'a Path>,
 }
 
@@ -59,7 +72,9 @@ impl CopyTarget<'_> {
             let spool = tempfile::spooled_tempfile_in(8 * 1024 * 1024, dir);
             Ok(Scratch::Stage(BufWriter::with_capacity(128 * 1024, spool)))
         } else {
-            Ok(Scratch::Compress(Box::new(self.store.layer_encoder()?)))
+            Ok(Scratch::Compress(Box::new(
+                self.store.layer_encoder(self.compression)?,
+            )))
         }
     }
 }
@@ -92,8 +107,8 @@ impl Write for Scratch {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        // Only finish_layer ends the compressed stream. Flushing the zstd
-        // frame here would change the blob relative to a staged COPY.
+        // Only finish_layer ends the compressed stream. Flushing here
+        // would change the blob relative to a staged COPY.
         if let Self::Stage(spool) = self {
             spool.flush()?;
         }
@@ -200,12 +215,21 @@ impl<'a> CopyWriter<'a> {
     fn restore_prefix(&self, prefix: &Prefix<'_>, out: &mut Scratch) -> Option<()> {
         let hex = validate_digest(prefix.digest).ok()?;
         let file = File::open(self.target.store.blobs_dir().join(hex)).ok()?;
-        let mut decoder = zstd::Decoder::new(file).ok()?;
-        // Cap decoder memory even for a damaged frame header. Roka writes
-        // level-3 layers with a smaller window.
-        decoder.window_log_max(23).ok()?;
         let mut writer = crate::tarwrite::HashingWriter::new(out);
-        io::copy(&mut decoder.take(prefix.length), &mut writer).ok()?;
+        match self.target.compression {
+            LayerCompression::Zstd => {
+                let mut decoder = zstd::Decoder::new(file).ok()?;
+                // Cap decoder memory even for a damaged frame header.
+                // Our level-3 layers use a smaller window.
+                decoder.window_log_max(23).ok()?;
+                io::copy(&mut decoder.take(prefix.length), &mut writer)
+            }
+            LayerCompression::Gzip => {
+                let decoder = flate2::read::GzDecoder::new(file);
+                io::copy(&mut decoder.take(prefix.length), &mut writer)
+            }
+        }
+        .ok()?;
         let (_, actual, copied) = writer.finish();
         (copied == prefix.length && actual == prefix.hash).then_some(())
     }
@@ -298,6 +322,7 @@ mod tests {
     fn target(store: &Store) -> CopyTarget<'_> {
         CopyTarget {
             store,
+            compression: LayerCompression::Zstd,
             staging_dir: None,
         }
     }
@@ -372,21 +397,32 @@ mod tests {
 
     #[test]
     fn edits_replay_the_exact_prefix_without_another_walk() -> Result<()> {
+        for compression in [LayerCompression::Zstd, LayerCompression::Gzip] {
+            replay_edits(compression)?;
+        }
+        Ok(())
+    }
+
+    fn replay_edits(compression: LayerCompression) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::new(dir.path().to_owned())?;
+        let direct = CopyTarget {
+            compression,
+            ..target(&store)
+        };
         let original = vec![1; BLOCK * 3 + 11];
-        let first = publish(&store, emit(target(&store), &[], &original)?)?;
+        let first = publish(&store, emit(direct, &[], &original)?)?;
         for at in [0, BLOCK - 1, BLOCK, 2 * BLOCK + 7, original.len() - 1] {
             let mut changed = original.clone();
             changed[at] = 2;
-            let stream = emit(target(&store), std::slice::from_ref(&first), &changed)?;
+            let stream = emit(direct, std::slice::from_ref(&first), &changed)?;
             let edited = publish(&store, stream)?;
-            let clean = publish(&store, emit(target(&store), &[], &changed)?)?;
+            let clean = publish(&store, emit(direct, &[], &changed)?)?;
             assert_eq!(edited.digest, clean.digest);
         }
         let stage = CopyTarget {
-            store: &store,
             staging_dir: Some(dir.path()),
+            ..direct
         };
         // Shorter than the old input, exactly aligned, and a new block.
         for len in [BLOCK - 1, BLOCK, 2 * BLOCK + 11, 4 * BLOCK] {

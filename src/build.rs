@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::cli::BuildArgs;
+use crate::cli::{BuildArgs, Compression};
 use roka_builder::{
-    BuildOptions, ImageRef, NetworkMode, Platform, Result, build, build_and_push,
+    BuildOptions, ImageRef, LayerCompression, NetworkMode, Platform, Result, build, build_and_push,
     build_and_push_platforms, export_bundle, export_docker_archive, export_oci_layout,
 };
 
@@ -59,6 +59,11 @@ pub async fn run(args: BuildArgs) -> Result<()> {
     opts.target = args.target.clone();
     opts.build_args = build_args;
     opts.no_cache = args.no_cache;
+    opts.compression = match args.compression {
+        Compression::Zstd => LayerCompression::Zstd,
+        Compression::Gzip => LayerCompression::Gzip,
+    };
+    opts.remote_only = args.remote_only;
     opts.pull = args.pull;
     opts.network = network;
     opts.store = args.store.clone();

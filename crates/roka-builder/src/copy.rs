@@ -367,7 +367,7 @@ fn collect_dirs_including_root(
 
 // A linked COPY must replace any lower-layer symlink along the destination
 // with a directory. Emit the parents before their children, once per layer.
-fn emit_link_parents(
+pub(crate) fn emit_link_parents(
     writer: &mut TarWriter<impl std::io::Write>,
     dest: &str,
     owner: Option<(u64, u64)>,

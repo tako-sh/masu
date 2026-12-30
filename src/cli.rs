@@ -72,6 +72,14 @@ pub(crate) enum ImageCommand {
     },
 }
 
+#[derive(Clone, Copy, Default, clap::ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Compression {
+    #[default]
+    Zstd,
+    Gzip,
+}
+
 #[derive(Args, serde::Serialize, serde::Deserialize)]
 pub struct BuildArgs {
     /// Build context directory
@@ -97,6 +105,11 @@ pub struct BuildArgs {
     /// Skip reading and saving cached step results, keeping base images available
     #[arg(long)]
     pub(crate) no_cache: bool,
+
+    /// Compress new layers with this format. Base layers keep their original encoding
+    #[arg(long, value_enum, default_value = "zstd")]
+    #[serde(default)]
+    pub(crate) compression: Compression,
 
     /// Re-resolve mutable base image tags
     #[arg(long)]
@@ -141,6 +154,11 @@ pub struct BuildArgs {
     /// Push the image or index. COPY --link allows registry-side base layer reuse
     #[arg(long, value_name = "REGISTRY/NAME:TAG")]
     pub(crate) push: Option<String>,
+
+    /// Fail if publishing would require downloading any base layer contents
+    #[arg(long, requires = "push", conflicts_with_all = ["load", "oci", "docker_tar", "bundle"])]
+    #[serde(default)]
+    pub(crate) remote_only: bool,
 }
 
 #[derive(Args, serde::Serialize, serde::Deserialize)]

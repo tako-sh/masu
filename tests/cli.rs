@@ -48,6 +48,67 @@ async fn respond_raw(socket: &UnixListener, handler: impl FnOnce(Value) -> Value
 }
 
 #[tokio::test]
+async fn remote_only_requires_push_and_excludes_local_output() {
+    let temp = tempfile::tempdir().unwrap();
+    for args in [
+        vec![],
+        vec!["--push", "localhost:1/demo:v1", "--load"],
+        vec!["--push", "localhost:1/demo:v1", "--oci", "layout"],
+        vec!["--push", "localhost:1/demo:v1", "--docker-tar", "image.tar"],
+        vec!["--push", "localhost:1/demo:v1", "--bundle", "bundle"],
+    ] {
+        let output = cli(temp.path())
+            .current_dir(temp.path())
+            .args(["build", "--remote-only"])
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("--remote-only"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn build_compression_selects_the_oci_layer_format() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let context = home.join("app");
+    fs::create_dir(&context).unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY hello /hello\n",
+    )
+    .unwrap();
+    fs::write(context.join("hello"), "hello").unwrap();
+    for encoding in ["gzip", "zstd"] {
+        let output = cli(home)
+            .current_dir(home)
+            .args(["build", "app", "--oci", "layout", "--compression", encoding])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let read = |path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
+        let index = read(home.join("layout/index.json"));
+        let digest = index["manifests"][0]["digest"].as_str().unwrap();
+        let manifest = read(
+            home.join("layout/blobs/sha256")
+                .join(digest.strip_prefix("sha256:").unwrap()),
+        );
+        assert_eq!(
+            manifest["layers"][0]["mediaType"],
+            format!("application/vnd.oci.image.layer.v1.tar+{encoding}")
+        );
+    }
+}
+
+#[tokio::test]
 async fn multi_platform_build_requires_a_single_registry_output() {
     let temp = tempfile::tempdir().unwrap();
     let platforms = "linux/amd64,linux/arm64";

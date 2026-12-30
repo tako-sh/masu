@@ -1029,6 +1029,13 @@ pub async fn push_images(images: &[BuiltImage], reference: &ImageRef) -> Result<
         .await
 }
 
+impl RemoteBase {
+    fn can_mount_into(&self, destination: &ImageRef) -> bool {
+        self.reference.api_endpoint() == destination.api_endpoint()
+            && self.reference.repository != destination.repository
+    }
+}
+
 impl RegistryClient {
     pub(crate) async fn push_images<'a>(
         &self,
@@ -1040,9 +1047,23 @@ impl RegistryClient {
             descriptor: Value,
             bytes: Vec<u8>,
         }
+        // A locally generated layer can also be a later platform's base.
+        // Resolve its transfer policy before deduplicating the uploads.
+        let mut sources = HashMap::new();
+        for &(image, base) in &images {
+            let Some(base) = base else { continue };
+            let mountable = base.can_mount_into(reference);
+            for layer in image.layers.iter().take(base.layer_count) {
+                if mountable {
+                    sources.insert(&layer.digest, base);
+                } else {
+                    sources.entry(&layer.digest).or_insert(base);
+                }
+            }
+        }
         let mut pending = Vec::new();
         let mut pushed = HashSet::new();
-        for (image, base) in images {
+        for (image, _) in images {
             // Keep only the in-flight uploads alive, even for a long chain.
             // A config needs no data from the layer uploads.
             let mut uploads = stream::FuturesUnordered::new();
@@ -1053,16 +1074,14 @@ impl RegistryClient {
                 &scope,
                 None,
             ));
-            for (index, layer) in image.layers.iter().enumerate() {
+            for layer in &image.layers {
                 if !pushed.insert(&layer.digest) {
                     continue;
                 }
                 if uploads.len() == MAX_CONCURRENT_UPLOADS {
                     uploads.try_next().await?;
                 }
-                let source = base
-                    .filter(|b| index < b.layer_count)
-                    .map(|b| (&b.reference, layer));
+                let source = sources.get(&layer.digest).map(|&base| (base, layer));
                 let body = PushBody::File(image.store.blob_path(&layer.digest), layer.size);
                 uploads.push(self.upload_blob(reference, &layer.digest, body, &scope, source));
             }
@@ -1143,12 +1162,10 @@ impl RegistryClient {
         url: &reqwest::Url,
         digest: &str,
         scope: &str,
-        source: Option<&ImageRef>,
+        base: Option<&RemoteBase>,
     ) -> Result<Response> {
-        if let Some(source) = source
-            && source.api_endpoint() == reference.api_endpoint()
-            && source.repository != reference.repository
-        {
+        if let Some(base) = base.filter(|b| b.can_mount_into(reference)) {
+            let source = &base.reference;
             let mut mount = url.clone();
             mount
                 .query_pairs_mut()
@@ -1165,6 +1182,12 @@ impl RegistryClient {
                     &scopes,
                 )
                 .await?;
+            if base.remote_only && response.status() != StatusCode::CREATED {
+                return Err(BuildError::new(format!(
+                    "--remote-only could not mount base layer {digest} from {source} into {reference} (HTTP {})",
+                    response.status()
+                )));
+            }
             // Distribution returns 201 for a mount or 202 with a ready
             // upload session. Some implementations reject mount parameters.
             if !matches!(
@@ -1177,6 +1200,11 @@ impl RegistryClient {
             ) {
                 return Ok(response);
             }
+        } else if let Some(base) = base.filter(|b| b.remote_only) {
+            return Err(BuildError::new(format!(
+                "--remote-only requires base layer {digest} in {reference}, and a mount from {} is unavailable",
+                base.reference
+            )));
         }
         self.push_request(
             reference,
@@ -1195,7 +1223,7 @@ impl RegistryClient {
         digest: &str,
         body: PushBody,
         scope: &str,
-        source: Option<(&ImageRef, &Layer)>,
+        source: Option<(&RemoteBase, &Layer)>,
     ) -> Result<()> {
         let origin = registry_origin(reference.api_endpoint());
         let check_url = format!("{origin}/v2/{}/blobs/{digest}", reference.repository);
@@ -1229,7 +1257,7 @@ impl RegistryClient {
                 &upload_url,
                 digest,
                 scope,
-                source.map(|(image, _)| image),
+                source.map(|(base, _)| base),
             )
             .await?;
         let status = response.status();
@@ -1250,8 +1278,8 @@ impl RegistryClient {
             .join(location)
             .map_err(|_| BuildError::new("invalid registry upload location"))?;
         target.query_pairs_mut().append_pair("digest", digest);
-        if let Some((source, layer)) = source {
-            self.prepare_upload_layer(source, layer).await?;
+        if let Some((base, layer)) = source {
+            self.prepare_upload_layer(&base.reference, layer).await?;
         }
         let response = if target.origin() == upload_url.origin() {
             self.push_request(
@@ -1754,6 +1782,147 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn programmatic_push_mounts_the_base_and_compresses_only_new_layers() {
+        use crate::{ImageBuilder, LayerBuilder, LayerCompression};
+
+        let f = Fixture::new("").await;
+        let dest = f.dest("team/sdk");
+        let builder = ImageBuilder::new()
+            .base(f.source.clone())
+            .store(f.dir.path().join("sdk"))
+            .platform(f.base.platform.clone())
+            .layer(LayerBuilder::new().data("/new", b"in memory", 0o644))
+            .compression(LayerCompression::Gzip)
+            .remote_only(true);
+        f.data.lock().unwrap().mount_status = Some(202);
+        let error = builder.clone().push(&dest).await.unwrap_err();
+        assert!(error.to_string().contains("--remote-only"), "{error}");
+        assert_eq!(f.downloads(), 0);
+
+        f.data.lock().unwrap().mount_status = None;
+        let image = builder.push(&dest).await.unwrap();
+        assert_eq!(f.downloads(), 0);
+        assert_eq!(image.layers.len(), 2);
+        assert_eq!(image.layers[0], f.base.layers[0]);
+        assert_eq!(image.layers[1].media_type, MEDIA_TAR_GZIP);
+        let data = f.data.lock().unwrap();
+        assert!(
+            data.files
+                .contains_key(&format!("/v2/team/sdk/blobs/{}", f.base.layers[0].digest))
+        );
+        let manifest: Value =
+            serde_json::from_slice(&data.files["/v2/team/sdk/manifests/out"]).unwrap();
+        assert_eq!(manifest["layers"][0]["mediaType"], MEDIA_TAR_ZSTD);
+        assert_eq!(manifest["layers"][1]["mediaType"], MEDIA_TAR_GZIP);
+        let bytes = &data.files[&format!("/v2/team/sdk/blobs/{}", image.layers[1].digest)];
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
+        let mut entry = tar.entries().unwrap().next().unwrap().unwrap();
+        assert_eq!(entry.path().unwrap().to_str(), Some("new"));
+        assert_eq!(std::io::read_to_string(&mut entry).unwrap(), "in memory");
+    }
+
+    #[tokio::test]
+    async fn remote_only_rejects_local_builds_and_base_access_before_download() {
+        let f = Fixture::new("").await;
+        let mut opts = f.options("cold", "COPY app /data");
+        opts.remote_only = true;
+        let error = build(opts.clone()).await.unwrap_err();
+        assert!(error.to_string().contains("push-only"), "{error}");
+        assert!(f.data.lock().unwrap().requests.is_empty());
+
+        let dest = f.dest("team/app");
+        let error = build_and_push(opts, &dest).await.unwrap_err();
+        assert!(error.to_string().contains("--remote-only"), "{error}");
+        assert!(error.to_string().contains("COPY --link"), "{error}");
+        assert_eq!(f.downloads(), 0);
+
+        // An external source needs its own filesystem even with an
+        // independent destination. Check this with and without cached bytes.
+        for name in ["cold", "warm"] {
+            if name == "warm" {
+                build(f.options(name, "")).await.unwrap();
+                f.data.lock().unwrap().requests.clear();
+            }
+            let mut opts = f.options(
+                name,
+                &format!(
+                    "FROM scratch\nCOPY --link --from={} /data/seed /app",
+                    f.source
+                ),
+            );
+            opts.remote_only = true;
+            let error = build_and_push(opts, &dest).await.unwrap_err();
+            assert!(error.to_string().contains("--remote-only"), "{error}");
+            assert_eq!(f.downloads(), 0);
+            let data = f.data.lock().unwrap();
+            assert!(!data.requests.iter().any(|s| s.starts_with("PUT ")));
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_only_never_falls_back_to_uploading_a_base_layer() {
+        let f = Fixture::new("").await;
+        let dest = f.dest("team/app");
+        let digest = &f.base.layers[0].digest;
+        for (name, status) in [("cold", 202), ("warm", 405)] {
+            let mut opts = f.options(name, "ENV EDIT=one");
+            if name == "warm" {
+                build(opts.clone()).await.unwrap();
+            }
+            {
+                let mut data = f.data.lock().unwrap();
+                data.requests.clear();
+                data.mount_status = Some(status);
+            }
+            opts.remote_only = true;
+            let error = build_and_push(opts, &dest).await.unwrap_err();
+            assert!(error.to_string().contains("--remote-only"), "{error}");
+            assert!(error.to_string().contains(digest), "{error}");
+            assert!(error.to_string().contains(&status.to_string()), "{error}");
+            assert_eq!(f.downloads(), 0);
+            let data = f.data.lock().unwrap();
+            assert!(
+                !data
+                    .files
+                    .contains_key(&format!("/v2/team/app/blobs/{digest}"))
+            );
+            assert!(!data.files.contains_key("/v2/team/app/manifests/out"));
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_only_allows_cross_registry_pushes_only_for_existing_base_layers() {
+        let f = Fixture::new("").await;
+        let (port, data) = spawn_mock_registry();
+        let dest = ImageRef::parse(&format!("127.0.0.1:{port}/out:v2")).unwrap();
+        let mut opts = f.options("mirror", "COPY --link app /app");
+        opts.remote_only = true;
+        let error = build_and_push(opts.clone(), &dest).await.unwrap_err();
+        assert!(error.to_string().contains("--remote-only"), "{error}");
+        assert_eq!(f.downloads(), 0);
+        let digest = &f.base.layers[0].digest;
+        {
+            let mut target = data.lock().unwrap();
+            assert!(!target.files.contains_key("/v2/out/manifests/v2"));
+            assert!(!target.requests.iter().any(|s| s.contains("?mount=")));
+            let bytes =
+                f.data.lock().unwrap().files[&format!("/v2/upstream/base/blobs/{digest}")].clone();
+            target
+                .files
+                .insert(format!("/v2/out/blobs/{digest}"), bytes);
+        }
+        let image = build_and_push(opts, &dest).await.unwrap();
+        assert_eq!(f.downloads(), 0);
+        assert_eq!(image.layers[0], f.base.layers[0]);
+        assert!(
+            data.lock()
+                .unwrap()
+                .files
+                .contains_key(&format!("/v2/out/blobs/{}", image.layers[1].digest))
+        );
+    }
+
+    #[tokio::test]
     async fn mount_fallback_uses_the_offered_session_and_checks_downloads() {
         let f = Fixture::new("").await;
         for (index, status) in [202, 405].into_iter().enumerate() {
@@ -1864,6 +2033,7 @@ mod tests {
             "ARG TARGETARCH\nCOPY --link app /config\nENV TARGET=$TARGETARCH",
         );
         opts.pull = true;
+        opts.remote_only = true;
         let digest = build_and_push_platforms(opts.clone(), &platforms, &dest)
             .await
             .unwrap();
@@ -1905,6 +2075,22 @@ mod tests {
                 );
             }
         }
+        // amd64 emits the same bytes that arm64 inherits. The remote base
+        // must still be mounted when the local layer appears first.
+        fs::write(
+            opts.context.join("Dockerfile"),
+            format!(
+                "FROM scratch AS amd64\nCOPY seed /data/seed\nFROM {} AS arm64\nFROM $TARGETARCH\n",
+                f.source
+            ),
+        )
+        .unwrap();
+        f.data.lock().unwrap().mount_status = Some(202);
+        let error = build_and_push_platforms(opts.clone(), &platforms, &f.dest("team/overlap"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("--remote-only"), "{error}");
+        assert_eq!(f.downloads(), 0);
         f.data.lock().unwrap().requests.clear();
         let invalid = [
             platforms[0].clone(),
