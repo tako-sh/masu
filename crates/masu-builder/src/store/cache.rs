@@ -14,6 +14,7 @@ use super::{
     write_json_atomic,
 };
 use crate::Result;
+use crate::copy_stream::CopyHint;
 
 const RETIRED: &str = "retired-";
 const DEFAULT_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
@@ -65,6 +66,10 @@ pub(crate) struct BaseRecord {
 struct StepRecord {
     kind: CacheKind,
     layer: Option<Layer>,
+    // Only the content receipt owns the blob. A prefix hint may
+    // go stale after eviction and does not extend the lifetime of a layer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    copy: Vec<CopyHint>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -285,10 +290,16 @@ impl Store {
     }
 
     pub fn read_step(&self, key: &str) -> Option<Option<Layer>> {
-        self.read_step_with_usage(key).map(|(layer, _)| layer)
+        self.read_step_with_usage(key)
+            .map(|(record, _)| record.layer)
     }
 
-    pub(crate) fn read_step_with_usage(&self, key: &str) -> Option<(Option<Layer>, SystemTime)> {
+    pub(crate) fn read_copy_destination(&self, key: &str) -> Option<(SystemTime, Vec<CopyHint>)> {
+        let (record, used) = self.read_step_with_usage(key)?;
+        record.layer.is_none().then_some((used, record.copy))
+    }
+
+    fn read_step_with_usage(&self, key: &str) -> Option<(StepRecord, SystemTime)> {
         // Pin the result in the same critical section as the lookup. A
         // concurrent sweep may then evict the receipt without racing reuse.
         let _guard = self.guard_gc().ok()?;
@@ -304,7 +315,7 @@ impl Store {
                 .ok()?;
         }
         touch(&path);
-        Some((record.layer, used))
+        Some((record, used))
     }
 
     pub(crate) fn write_step(
@@ -313,14 +324,30 @@ impl Store {
         layer: Option<&Layer>,
         kind: CacheKind,
     ) -> Result<()> {
-        let _guard = self.guard_gc()?;
-        write_json_atomic(
-            &self.step_path(key),
-            &StepRecord {
+        self.write_record(
+            key,
+            StepRecord {
                 kind,
                 layer: layer.cloned(),
+                copy: Vec::new(),
             },
         )
+    }
+
+    pub(crate) fn write_copy_destination(&self, key: &str, copy: Vec<CopyHint>) -> Result<()> {
+        self.write_record(
+            key,
+            StepRecord {
+                kind: CacheKind::Application,
+                layer: None,
+                copy,
+            },
+        )
+    }
+
+    fn write_record(&self, key: &str, record: StepRecord) -> Result<()> {
+        let _guard = self.guard_gc()?;
+        write_json_atomic(&self.step_path(key), &record)
     }
 
     // Called with the per-base lock held. Keep oversized trees private so
@@ -673,6 +700,29 @@ mod tests {
             .map(|d| allocated(&store.blobs_dir().join(d).metadata().unwrap()))
             .sum();
         store.maintenance((records + blobs) * 5 / 4).unwrap();
+    }
+
+    #[test]
+    fn copy_hints_are_optional_and_do_not_pin_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let path = store.step_path("dest");
+        fs::write(&path, br#"{"kind":"Application","layer":null}"#).unwrap();
+        let (_, mut hints) = store.read_copy_destination("dest").unwrap();
+        assert!(hints.is_empty());
+
+        let blob = layer(&store, 42);
+        CopyHint {
+            digest: blob.digest.clone(),
+            checkpoints: vec![42, 7],
+        }
+        .remember(&mut hints);
+        store.write_copy_destination("dest", hints).unwrap();
+        store.maintenance(DEFAULT_LIMIT).unwrap();
+        assert!(!store.blob_exists(&blob));
+        let (_, hints) = store.read_copy_destination("dest").unwrap();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].checkpoints, [42, 7]);
     }
 
     #[test]

@@ -13,15 +13,17 @@ use serde_json::{Map, Value, json};
 use tempfile::{NamedTempFile, SpooledData};
 
 use crate::copy;
+use crate::copy_stream::{CopyData, CopyHint, CopyTarget, CopyWriter};
 use crate::dockerfile::{self, Instruction};
 use crate::dockerignore::DockerIgnore as IgnoreRules;
 use crate::exec::{self, MountSpec};
-use crate::layer::{self, CopyData, CopyScratch, LinkTracker, TarBuilder};
+use crate::layer::{self, LinkTracker, TarBuilder};
 use crate::plan::{BaseSpec, Plan, parse_arg};
 use crate::platform::Platform;
 use crate::reference::ImageRef;
 use crate::registry::{BaseImage, RegistryClient};
 use crate::store::{CacheKind, Layer, Store};
+use crate::tarwrite::TarWriter;
 use crate::unpack::{self, IdMap2};
 use crate::{BuildError, Result};
 
@@ -623,6 +625,37 @@ impl StageState {
 struct DeferredPulls {
     runtime: tokio::runtime::Handle,
     registry: RegistryClient,
+}
+
+struct CopyDestination {
+    path: String,
+    key: Option<String>,
+    last_used: Option<SystemTime>,
+    previous: Vec<CopyHint>,
+}
+
+impl CopyDestination {
+    fn remember(
+        mut self,
+        store: &Store,
+        layer: Option<&Layer>,
+        checkpoints: Option<Vec<u32>>,
+    ) -> Result<()> {
+        let Some(key) = &self.key else { return Ok(()) };
+        if let Some((layer, checkpoints)) = layer.zip(checkpoints) {
+            let hint = CopyHint {
+                digest: layer.digest.clone(),
+                checkpoints,
+            };
+            if self.previous.contains(&hint) {
+                return Ok(());
+            }
+            hint.remember(&mut self.previous);
+        } else if self.last_used.is_some() {
+            return Ok(());
+        }
+        store.write_copy_destination(key, self.previous)
+    }
 }
 
 struct Engine<'a> {
@@ -1690,8 +1723,8 @@ impl<'a> Engine<'a> {
         {
             return Ok(());
         }
-        let (base_rel, last_used) =
-            self.copy_destination(stage, &joined, &mut as_dir, flags.link)?;
+        let destination = self.copy_destination(stage, &joined, &mut as_dir, flags.link)?;
+        let base_rel = &destination.path;
         let (source_root, preserve_owner, context_mode, source_ignore): (
             PathBuf,
             bool,
@@ -1833,15 +1866,24 @@ impl<'a> Engine<'a> {
         // RUN, a later merge or COPY --from needs to materialize the chain.
         let direct =
             flags.link || (single_local && stage.layers.is_empty() && stage.tree.is_none());
+        let target = CopyTarget {
+            store: &self.store,
+            staging_dir: (!direct).then_some(self.workspace_path.as_path()),
+        };
+        let source = if single_local && destination.key.is_some() {
+            let (root, rel, ..) = &file_sources[0];
+            fs::symlink_metadata(root.join(rel)).ok()
+        } else {
+            None
+        };
+        let directory = source.as_ref().is_some_and(fs::Metadata::is_dir);
         let emit = |probe: bool| -> Result<_> {
-            let scratch = if probe {
-                CopyScratch::Probe(Vec::new())
-            } else if direct {
-                CopyScratch::Compress(Box::new(self.store.layer_encoder()?))
-            } else {
-                CopyScratch::stage(&self.workspace_path)
-            };
-            let mut builder = TarBuilder::for_copy(scratch);
+            let mut builder = TarWriter::new(CopyWriter::new(
+                target,
+                probe,
+                directory,
+                &destination.previous,
+            )?);
             let overlapping = archive_sources.len() + file_sources.len() > 1;
             let mut links = LinkTracker::for_copy(overlapping);
             let mut emitted = 0usize;
@@ -1863,12 +1905,12 @@ impl<'a> Engine<'a> {
                     context: false,
                 };
                 copy::emit_source(
-                    builder.writer(),
+                    &mut builder,
                     &mut links,
                     extract_dir.path(),
                     "",
                     "",
-                    &base_rel,
+                    base_rel,
                     &mode,
                     self.ids,
                     &mut emitted,
@@ -1893,7 +1935,7 @@ impl<'a> Engine<'a> {
                         Some(name) => name.clone(),
                         None => copy::filename_of(rel)?.to_string(),
                     };
-                    copy::join_dest(&base_rel, &name)?
+                    copy::join_dest(base_rel, &name)?
                 } else {
                     if base_rel.is_empty() {
                         return Err(BuildError::new(
@@ -1920,7 +1962,7 @@ impl<'a> Engine<'a> {
                     context: context_mode && !is_heredoc,
                 };
                 copy::emit_source(
-                    builder.writer(),
+                    &mut builder,
                     &mut links,
                     item_root,
                     rel,
@@ -1938,26 +1980,27 @@ impl<'a> Engine<'a> {
                     "COPY failed: no source files were copied (sources may be excluded by .dockerignore)",
                 ));
             }
-            builder.finish_scratch()
+            Ok(builder.finish()?)
         };
-        // A recent edit to the source root suggests a miss. Stage those
-        // copies immediately. This hint can miss nested changes or restored
-        // timestamps, so always hash the full normalized tar before reuse.
-        let probe = !self.opts.no_cache
-            && single_local
-            && stage.tree.is_none()
-            && matches!((file_sources.as_slice(), last_used),
-                ([(root, rel, ..)], Some(used)) if fs::symlink_metadata(root.join(rel))
-                    .and_then(|meta| meta.modified())
-                    .is_ok_and(|time| time <= used)
-            );
-        let (diff_id, scratch, length) = emit(probe)?;
+        // A directory can now detect an edit mid-stream even when the root
+        // timestamp is unchanged. For files and legacy receipts the time
+        // remains a prediction only. Always hash the tar before reuse.
+        let probe = stage.tree.is_none()
+            && destination.last_used.is_some_and(|used| {
+                (directory && !destination.previous.is_empty())
+                    || source
+                        .as_ref()
+                        .is_some_and(|meta| meta.modified().is_ok_and(|time| time <= used))
+            });
+        let mut scratch = emit(probe)?;
+        let diff_id = scratch.diff_id();
+        let checkpoints = scratch.take_checkpoints();
         // A new tar can conflict with existing paths even if the COPY
         // destination hasn't changed. Only defer a previously validated merge.
         // Local COPY always walks the current context. A content receipt
         // covers the normalized tar (including paths, ownership and modes)
         // and its exact parents. Avoid keeping blobs for tiny file edits.
-        let reuse = !self.opts.no_cache && copy_key.is_none() && length >= layer::COPY_CACHE_MIN;
+        let reuse = !self.opts.no_cache && copy_key.is_none() && scratch.cacheable();
         let compressed = reuse.then(|| {
             if flags.link {
                 // The normalized tar covers all inputs, including the resolved
@@ -1974,6 +2017,7 @@ impl<'a> Engine<'a> {
             && self.store.verify_blob(&layer)
         {
             self.append_cached(stage, layer)?;
+            destination.remember(&self.store, stage.layers.last(), checkpoints)?;
             self.record_history(stage, if is_add { "add" } else { "copy" }, true);
             return Ok(());
         }
@@ -2009,6 +2053,7 @@ impl<'a> Engine<'a> {
         } else if !validated && let Some(key) = &validation {
             self.store.write_step(key, None, CacheKind::Application)?;
         }
+        destination.remember(&self.store, stage.layers.last(), checkpoints)?;
         self.record_history(stage, if is_add { "add" } else { "copy" }, true);
         Ok(())
     }
@@ -2019,10 +2064,10 @@ impl<'a> Engine<'a> {
         joined: &str,
         as_dir: &mut bool,
         linked: bool,
-    ) -> Result<(String, Option<SystemTime>)> {
-        // An empty receipt certifies that this exact parent tree needed no
-        // symlink resolution or implicit directory adjustment. It says
-        // nothing about the source, which is still read on every build.
+    ) -> Result<CopyDestination> {
+        // This receipt only certifies the absence of symlink resolution
+        // and implicit directory adjustments in this exact parent tree.
+        // Optional prefix hints never authorize skipping source reads.
         let key = (!self.opts.no_cache).then(|| {
             if linked {
                 Store::json_cache_key(&json!(["copy-linked-dest-v1", joined, *as_dir]))
@@ -2032,19 +2077,26 @@ impl<'a> Engine<'a> {
         });
         let rel = joined.trim_start_matches('/');
         if let Some(key) = &key
-            && let Some((None, used)) = self.store.read_step_with_usage(key)
+            && let Some((used, previous)) = self.store.read_copy_destination(key)
         {
-            return Ok((rel.to_owned(), Some(used)));
+            return Ok(CopyDestination {
+                path: rel.to_owned(),
+                key: Some(key.clone()),
+                last_used: Some(used),
+                previous,
+            });
         }
         // join_image_path has already normalized the destination. In an
         // empty image only / is a directory and there are no links to follow.
         // A linked copy also has an empty destination, even when earlier
         // instructions have already materialized the stage.
         if linked || (stage.layers.is_empty() && stage.tree.is_none()) {
-            if let Some(key) = &key {
-                self.store.write_step(key, None, CacheKind::Application)?;
-            }
-            return Ok((rel.to_owned(), None));
+            return Ok(CopyDestination {
+                path: rel.to_owned(),
+                key,
+                last_used: None,
+                previous: Vec::new(),
+            });
         }
         self.materialize_stage(stage)?;
         let root = &stage.tree.as_ref().expect("materialized").root;
@@ -2056,13 +2108,12 @@ impl<'a> Engine<'a> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        if let Some(key) = &key
-            && was_dir == *as_dir
-            && resolved == rel
-        {
-            self.store.write_step(key, None, CacheKind::Application)?;
-        }
-        Ok((resolved, None))
+        Ok(CopyDestination {
+            key: key.filter(|_| was_dir == *as_dir && resolved == rel),
+            path: resolved,
+            last_used: None,
+            previous: Vec::new(),
+        })
     }
 
     fn resolve_chown(&self, stage: &mut StageState, raw: &str) -> Result<(u64, u64)> {

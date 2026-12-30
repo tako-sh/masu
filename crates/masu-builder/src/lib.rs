@@ -23,6 +23,7 @@
 
 mod builder;
 mod copy;
+mod copy_stream;
 mod dockerfile;
 mod dockerignore;
 mod error;

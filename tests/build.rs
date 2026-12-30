@@ -353,13 +353,26 @@ async fn streamed_and_spilled_copies_produce_the_same_layer() {
     )
     .unwrap();
     let mut opts = options(&context, &store);
-    opts.no_cache = true;
-    let merged = build(opts).await.unwrap();
+    let merged = build(opts.clone()).await.unwrap();
     assert_eq!(merged.layers[1], image.layers[0]);
     let output = dir.path().join("merged");
     merged.materialize_rootfs(&output).unwrap();
     assert_eq!(fs::read(output.join("app/link")).unwrap(), bytes);
     assert_eq!(fs::read(output.join("parent")).unwrap(), b"parent");
+
+    // A late edit makes the replayed prefix itself exceed the 8 MiB
+    // spill threshold. Neither length nor timestamps signal this edit.
+    let tail = src.join("tail");
+    let time = fs::metadata(&tail).unwrap().modified().unwrap();
+    fs::write(&tail, b"more bytes").unwrap();
+    File::open(&tail).unwrap().set_modified(time).unwrap();
+    let edited = build(opts.clone()).await.unwrap();
+    assert_ne!(merged.layers[1], edited.layers[1]);
+    assert_eq!(build(opts.clone()).await.unwrap().layers, edited.layers);
+    opts.no_cache = true;
+    let fresh = build(opts).await.unwrap();
+    assert_eq!(fresh.layers, edited.layers);
+    assert_eq!(fresh.config_id, edited.config_id);
 }
 
 #[tokio::test]
