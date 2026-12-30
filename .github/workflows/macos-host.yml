@@ -1,9 +1,9 @@
 name: Apple Silicon host
 on:
   workflow_call:
-  push:
-    branches: [feat/macos]
-    paths: [macos/VM.swift, macos/build-host.sh, src/**, .github/workflows/macos-host.yml]
+  pull_request:
+    branches: [master]
+    paths: [macos/VM.swift, macos/build-host.sh, macos/entitlements.plist, src/**, Cargo.toml, Cargo.lock, .github/workflows/macos-host.yml]
 permissions:
   contents: read
 jobs:

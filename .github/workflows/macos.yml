@@ -1,9 +1,6 @@
 name: macOS preview
 on:
   workflow_dispatch:
-  push:
-    branches: [feat/macos]
-    paths: [macos/*guest.sh, macos/masu-bridge*, .github/workflows/macos.yml]
 permissions:
   contents: read
 jobs:
@@ -39,6 +36,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: "{linux-guest,macos-host}"
@@ -48,6 +48,10 @@ jobs:
           mkdir -p masu-macos-arm64/guest
           tar -C masu-macos-arm64 -xzf host.tgz
           tar -C masu-macos-arm64/guest -xzf guest.tgz
+          install -m644 LICENSE macos/{README.md,smoke.sh} masu-macos-arm64/
+          test -x masu-macos-arm64/masu
+          test -x masu-macos-arm64/masu-vm
+          test -s masu-macos-arm64/guest/root.img
           tar -cSzf masu-macos-arm64.tar.gz masu-macos-arm64
           sha256sum masu-macos-arm64.tar.gz > masu-macos-arm64.tar.gz.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
