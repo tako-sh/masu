@@ -36,6 +36,14 @@ pub struct TaskSummary {
     pub ports: Vec<(u16, u16)>,
 }
 
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PrunableImage {
+    /// Full sha256 config ID, suitable for an explicit keep pin.
+    pub id: String,
+    /// Allocated root filesystem bytes measured at publication.
+    pub allocated_bytes: u64,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Request {
     // Require a controller that can check readiness inside the task network.
@@ -74,6 +82,10 @@ pub(crate) enum Request {
     Image(String),
     Evict(String),
     Gc(Vec<String>),
+    PruneImages {
+        keep: Vec<String>,
+        apply: bool,
+    },
     CommitInstall(String),
     HasInstall {
         key: String,

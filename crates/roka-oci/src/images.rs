@@ -274,16 +274,21 @@ impl Store {
         }
     }
 
-    fn load_shared(&self, reference: &str, cache: Option<&TaskImages>) -> io::Result<Arc<Image>> {
-        let hex = self.id(reference)?;
-        let path = self.objects.join(&hex);
-        let lease = directory(&path)?;
-        lease.lock_shared()?;
+    fn record(&self, path: &Path) -> io::Result<Record> {
         let record: Record = serde_json::from_slice(&read(&path.join("record.json"), 1 << 20)?)?;
         check(
             record.version == 0 && record.mapping == self.map,
             "image UID/GID mapping changed, reimport required",
         )?;
+        Ok(record)
+    }
+
+    fn load_shared(&self, reference: &str, cache: Option<&TaskImages>) -> io::Result<Arc<Image>> {
+        let hex = self.id(reference)?;
+        let path = self.objects.join(&hex);
+        let lease = directory(&path)?;
+        lease.lock_shared()?;
+        let record = self.record(&path)?;
         let bytes = read(&path.join("config.json"), admission::METADATA)?;
         check(sha(&bytes) == hex, "stored image config digest mismatch")?;
         let rootfs = path.join("rootfs");
@@ -586,6 +591,14 @@ pub async fn copy_assets(reference: &str, source: &str) -> Api<File> {
 pub async fn gc(pins: &[String]) -> Api<()> {
     let pins = pins.to_vec();
     blocking(move || Store::open()?.collect(&pins, None)).await
+}
+
+pub(crate) async fn prune(
+    pins: Vec<String>,
+    keep: Vec<String>,
+    apply: bool,
+) -> Api<Vec<crate::protocol::PrunableImage>> {
+    blocking(move || Store::open()?.prune(&pins, &keep, apply)).await
 }
 
 pub async fn remove(reference: &str, pins: &[String]) -> Api<()> {

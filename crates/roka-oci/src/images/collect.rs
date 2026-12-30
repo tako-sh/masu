@@ -1,6 +1,7 @@
 //! Serialize visibility changes, then release the store lock before slow
 //! recursive deletion. A task pin covers a mounted lower even across restarts.
 use super::{Alias, Store, check, directory, parse_id, read};
+use crate::protocol::PrunableImage;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, TryLockError},
@@ -12,6 +13,12 @@ use std::{
 pub(super) struct Stage {
     temp: tempfile::TempDir,
     _lease: File,
+}
+
+enum Collection<'a> {
+    Gc,
+    Evict(&'a str),
+    Prune { keep: &'a [String], apply: bool },
 }
 
 impl Stage {
@@ -68,12 +75,41 @@ impl Store {
     }
 
     pub(super) fn collect(&self, pins: &[String], evict: Option<&str>) -> Result<()> {
+        self.sweep(pins, evict.map_or(Collection::Gc, Collection::Evict))?;
+        Ok(())
+    }
+
+    pub(super) fn prune(
+        &self,
+        pins: &[String],
+        keep: &[String],
+        apply: bool,
+    ) -> Result<Vec<PrunableImage>> {
+        self.sweep(pins, Collection::Prune { keep, apply })
+    }
+
+    fn sweep(&self, pins: &[String], action: Collection<'_>) -> Result<Vec<PrunableImage>> {
         self.lock.lock()?;
         let mut keep = self.pins(pins)?;
+        let mut report = Vec::new();
+        let evict = match action {
+            Collection::Gc => None,
+            Collection::Evict(reference) => Some(reference),
+            Collection::Prune { keep: external, .. } => {
+                // A typo in an explicit pin must abort before any removal.
+                for pin in external {
+                    let image = self
+                        .load(pin)
+                        .map_err(|e| Error::other(format!("cannot keep image {pin:?}: {e}")))?;
+                    keep.insert(parse_id(&image.id)?.to_owned());
+                }
+                None
+            }
+        };
         let victim = if let Some(reference) = evict {
             let id = match self.id(reference) {
                 Ok(id) => id,
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(report),
                 Err(e) => return Err(e),
             };
             check(!keep.contains(&id), "image is in use")?;
@@ -94,6 +130,12 @@ impl Store {
                 "corrupt image alias",
             )?;
             let id = parse_id(&alias.id)?.to_owned();
+            // The CLI has no deployment ledger. Leave every alias intact,
+            // including immutable release references older than the grace period.
+            if matches!(action, Collection::Prune { .. }) {
+                keep.insert(id);
+                continue;
+            }
             if evict.is_none()
                 && (alias.name.starts_with(crate::client::TAG_PREFIX) || recent(&entry.path())?)
             {
@@ -102,7 +144,7 @@ impl Store {
             aliases.entry(id).or_default().push(entry.path());
         }
         let mut garbage = Vec::new();
-        if victim.is_none() {
+        if matches!(action, Collection::Gc) {
             for entry in fs::read_dir(&self.staging)? {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -140,6 +182,13 @@ impl Store {
                 }
                 continue;
             }
+            if matches!(action, Collection::Prune { .. }) {
+                report.push(PrunableImage {
+                    id: format!("sha256:{id}"),
+                    allocated_bytes: self.record(&entry.path())?.allocated_bytes,
+                });
+                continue;
+            }
             let names = aliases.remove(&id).unwrap_or_default();
             if let Some(alias) = evict.filter(|v| parse_id(v).is_err())
                 && names.len() > 1
@@ -158,11 +207,27 @@ impl Store {
             fs::rename(entry.path(), trash.path().join("evicted"))?;
             garbage.push((dir, trash.keep()));
         }
+        if matches!(action, Collection::Prune { apply: true, .. }) && !report.is_empty() {
+            // Every record has been checked. New leases and publications
+            // require the store lock, still held through all the renames.
+            let trash = tempfile::Builder::new()
+                .prefix("incoming-")
+                .tempdir_in(&self.staging)?;
+            let dir = directory(trash.path())?;
+            dir.lock()?;
+            let trash = trash.keep();
+            for image in &report {
+                let id = parse_id(&image.id)?;
+                fs::rename(self.objects.join(id), trash.join(id))?;
+            }
+            garbage.push((dir, trash));
+        }
         self.lock.unlock()?;
         for (_lease, path) in garbage {
             fs::remove_dir_all(path)?;
         }
-        Ok(())
+        report.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(report)
     }
 }
 

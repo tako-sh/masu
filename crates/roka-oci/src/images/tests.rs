@@ -90,6 +90,74 @@ fn aliases_are_immutable_and_collection_honors_pins_and_open_leases() -> io::Res
 }
 
 #[test]
+fn prune_rechecks_leases_and_retains_all_aliases_recent_images_and_pins() -> io::Result<()> {
+    let _fds = crate::TEST_FDS.blocking_write();
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let first = seed(root, "first")?;
+    let second = seed(root, "second")?;
+    let task = seed(root, "stopped task")?;
+    let pinned = seed(root, "external release")?;
+    let leased = store(root).acquire(&seed(root, "leased")?)?;
+    let recent = seed(root, "just imported")?;
+    File::open(store(root).objects.join(&recent[7..]))?.set_modified(SystemTime::now())?;
+    let tag = crate::client::local_tag("app:latest");
+    let deployment = "localhost/release:v1";
+    for name in [tag.as_str(), deployment] {
+        store(root).alias(&seed(root, name)?, name)?;
+        File::open(store(root).alias_path(name))?.set_modified(SystemTime::UNIX_EPOCH)?;
+    }
+    let abandoned = store(root).staging.join("incoming-crash");
+    fs::create_dir(&abandoned)?;
+    let pins = [task.clone()];
+    let keep = [pinned.clone()];
+    let preview = store(root).prune(&pins, &keep, false)?;
+    let mut expected = [first.clone(), second.clone()];
+    expected.sort_unstable();
+    assert_eq!(
+        preview.iter().map(|row| row.id.clone()).collect::<Vec<_>>(),
+        expected
+    );
+    assert!(preview.iter().all(|row| row.allocated_bytes == 8192));
+    assert!(store(root).acquire(&first).is_ok());
+    assert!(abandoned.exists());
+
+    // The preview is never authority to delete a now-active image.
+    let busy = store(root).acquire(&second)?;
+    let removed = store(root).prune(&pins, &keep, true)?;
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].id, first);
+    assert_eq!(removed[0].allocated_bytes, 8192);
+    assert!(store(root).acquire(&first).is_err());
+    assert!(busy.rootfs.exists() && leased.rootfs.exists() && abandoned.exists());
+    for name in [&task[..], &pinned, &recent, &tag, deployment] {
+        store(root).acquire(name)?;
+    }
+    assert!(store(root).prune(&pins, &keep, false)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn invalid_explicit_pins_and_damaged_records_abort_before_pruning() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let id = seed(root, "candidate")?;
+    for missing in ["unknown".to_owned(), "a".repeat(64)] {
+        let err = store(root).prune(&[], &[missing], true).unwrap_err();
+        assert!(err.to_string().contains("cannot keep image"));
+        store(root).acquire(&id)?;
+    }
+    let old = seed(root, "damaged")?;
+    fs::write(
+        store(root).objects.join(&old[7..]).join("record.json"),
+        b"broken",
+    )?;
+    assert!(store(root).prune(&[], &[], true).is_err());
+    store(root).acquire(&id)?;
+    Ok(())
+}
+
+#[test]
 fn ignores_active_stage_and_counts_hard_links_once() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

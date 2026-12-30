@@ -25,6 +25,9 @@ pub(crate) enum Command {
     Build(BuildArgs),
     /// Download an image into the local runtime
     Pull { image: String },
+    /// Manage local runtime images
+    #[command(subcommand)]
+    Image(ImageCommand),
     /// Create and start a container
     Run(RunArgs),
     /// List running containers
@@ -54,6 +57,19 @@ pub(crate) enum Command {
     },
     /// Remove a stopped container
     Rm { container: String },
+}
+
+#[derive(Subcommand, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ImageCommand {
+    /// Report unused, untagged runtime images older than ten minutes
+    Prune {
+        /// Delete eligible images. The default is a dry run
+        #[arg(long)]
+        apply: bool,
+        /// Protect an external deployment by full image config ID or exact runtime alias (repeatable)
+        #[arg(long, value_name = "IMAGE")]
+        keep: Vec<String>,
+    },
 }
 
 #[derive(Args, serde::Serialize, serde::Deserialize)]

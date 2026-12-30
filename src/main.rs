@@ -95,6 +95,33 @@ async fn dispatch(
                 .write_all(format!("{}\n", container::pull(&image).await?).as_bytes())
                 .await?
         }
+        Command::Image(cli::ImageCommand::Prune { apply, keep }) => {
+            use std::fmt::Write;
+            let images = client::prune_images(&keep, apply).await?;
+            let mut report = String::new();
+            let mut total = 0u128;
+            for image in &images {
+                total += u128::from(image.allocated_bytes);
+                writeln!(report, "{}  {} bytes", image.id, image.allocated_bytes)?;
+            }
+            let action = if apply {
+                "Removed"
+            } else {
+                "Dry run. Would remove"
+            };
+            let count = images.len();
+            let suffix = if count == 1 { "" } else { "s" };
+            writeln!(
+                report,
+                "{action} {count} runtime image{suffix} ({total} allocated bytes)."
+            )?;
+            if !apply && !images.is_empty() {
+                report.push_str(
+                    "Use --keep IMAGE for each external deployment and --apply to delete.\n",
+                );
+            }
+            stdout.write_all(report.as_bytes()).await?;
+        }
         Command::Run(args) => return container::run(args, stdout, stderr, interrupt).await,
         Command::Ps { all } => {
             stdout

@@ -1,5 +1,5 @@
 //! Control operations never invoke a shell or expose environment values on argv.
-pub use crate::protocol::{LaunchResult, RuntimeInfo, TaskSummary};
+pub use crate::protocol::{LaunchResult, PrunableImage, RuntimeInfo, TaskSummary};
 use crate::{
     protocol::{self, Reply, Request},
     run_dir,
@@ -28,6 +28,7 @@ async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Str
         Request::Import(..)
         | Request::ImportLayout(..)
         | Request::Gc(..)
+        | Request::PruneImages { .. }
         | Request::GcInstalls(..) => 600,
         Request::Stop(_, grace) => grace.saturating_add(30),
         Request::CheckRuntimeWithTcp | Request::RuntimeInfo | Request::ProbeTcp { .. } => 5,
@@ -231,6 +232,17 @@ pub async fn remove_image(reference: &str) -> Result<(), String> {
 pub async fn gc(pins: &[String]) -> Result<(), String> {
     call(Request::Gc(pins.to_vec())).await
 }
+
+/// Preview or remove unused runtime roots. Retains all aliases. Supply full
+/// config IDs for external deployment pins that are unknown to the daemon.
+pub async fn prune_images(keep: &[String], apply: bool) -> Result<Vec<PrunableImage>, String> {
+    call(Request::PruneImages {
+        keep: keep.to_vec(),
+        apply,
+    })
+    .await
+}
+
 /// Publish a successful job's writes as a read-only layer keyed by its task ID.
 pub async fn commit_install(id: &str) -> Result<(), String> {
     call(Request::CommitInstall(id.into())).await

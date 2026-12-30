@@ -473,6 +473,37 @@ async fn ps_requests_a_compact_filtered_view_and_sorts_by_name() {
 }
 
 #[tokio::test]
+async fn image_prune_defaults_to_preview_and_forwards_all_explicit_pins() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("roka-oci");
+    fs::create_dir(&runtime).unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    let id = format!("sha256:{}", "b".repeat(64));
+    let rollback = format!("sha256:{}", "a".repeat(64));
+    for apply in [false, true] {
+        let mut cmd = cli(temp.path());
+        cmd.args(["image", "prune"]);
+        let mut keep = vec![];
+        if apply {
+            keep = vec![rollback.as_str(), "release:v1"];
+            cmd.args(["--apply", "--keep", keep[0], "--keep", keep[1]]);
+        }
+        let serve = respond(&socket, |msg| {
+            assert_eq!(msg, json!({"PruneImages":{"apply":apply, "keep":keep}}));
+            json!([{"id":id, "allocated_bytes":8192}])
+        });
+        let (output, ()) = tokio::join!(cmd.output(), serve);
+        let output = output.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(report.contains(&id) && report.contains("8192 allocated bytes"));
+        assert_eq!(report.contains("Dry run"), !apply);
+        assert_eq!(report.contains("--keep"), !apply);
+        assert_eq!(report.contains("Removed"), apply);
+    }
+}
+
+#[tokio::test]
 async fn doctor_checks_the_running_protocol_even_if_host_checks_fail() {
     let temp = tempfile::tempdir().unwrap();
     let runtime = temp.path().join("roka-oci");

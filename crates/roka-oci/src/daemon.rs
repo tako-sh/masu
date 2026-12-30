@@ -69,6 +69,17 @@ fn resolve_task<T>(
 }
 
 impl Inventory {
+    fn image_pins(&self) -> Result<Vec<String>> {
+        if !self.quarantine.is_empty() {
+            return Err("Image collection suspended for unreconciled tasks".into());
+        }
+        Ok(self
+            .tasks
+            .values()
+            .flat_map(|i| [i.image.id.clone(), i.record.spec.image.clone()])
+            .collect())
+    }
+
     fn register(&mut self, item: Arc<Instance>) {
         for port in &item.ports {
             if port.peer_address.is_none() && port.host >= 1024 {
@@ -706,9 +717,6 @@ impl Runtime {
         {
             let inventory = self.inventory.lock().unwrap();
             match &request {
-                Request::Evict(_) | Request::Gc(_) if !inventory.quarantine.is_empty() => {
-                    return Err("Image collection suspended for unreconciled tasks".into());
-                }
                 Request::Inspect(id)
                 | Request::Remove(id)
                 | Request::RemoveStopped(id)
@@ -888,10 +896,15 @@ impl Runtime {
             }
             Request::Tag(source, alias) => images::tag(&source, &alias).await?,
             Request::Image(reference) => return images::inspect(&reference).await,
-            Request::Evict(reference) => images::remove(&reference, &self.pins()).await?,
+            Request::Evict(reference) => images::remove(&reference, &self.pins()?).await?,
             Request::Gc(mut pins) => {
-                pins.extend(self.pins());
+                pins.extend(self.pins()?);
                 images::gc(&pins).await?
+            }
+            Request::PruneImages { keep, apply } => {
+                return images::prune(self.pins()?, keep, apply)
+                    .await
+                    .map(|images| json!(images));
             }
             Request::CommitInstall(id) => self.commit_install(&id).await?,
             Request::HasInstall { key, image, scope } => {
@@ -910,11 +923,8 @@ impl Runtime {
         Ok(Value::Null)
     }
 
-    fn pins(&self) -> Vec<String> {
-        self.snapshot()
-            .iter()
-            .flat_map(|i| [i.image.id.clone(), i.record.spec.image.clone()])
-            .collect()
+    fn pins(&self) -> Result<Vec<String>> {
+        self.inventory.lock().unwrap().image_pins()
     }
 
     // The VM guest can only target a loopback port published by a live task.
@@ -1066,6 +1076,14 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn quarantined_tasks_block_image_collection() {
+        let mut inventory = Inventory::default();
+        assert!(inventory.image_pins().unwrap().is_empty());
+        inventory.quarantine.insert("uncertain".into());
+        assert!(inventory.image_pins().unwrap_err().contains("suspended"));
+    }
 
     #[test]
     fn ps_filters_before_copying_labels_and_ports() {

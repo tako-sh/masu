@@ -124,6 +124,12 @@ Container records last for the current boot. After a reboot, Roka can reclaim a 
 
 If a foreground client disconnects, a `--rm` command can still complete. The supervisor [collects the container after exit](systemd/README.md#start-the-services). If Roka reports an unknown outcome, check the command's effects before retrying.
 
+### Reclaim local image space
+
+Run `roka image prune` to list unused image IDs and their allocated root filesystem bytes. Add `--apply` to recheck eligibility and delete those that qualify. The estimate can differ from the space returned to the filesystem.
+
+Roka keeps tagged images, other aliases, images held by running or stopped containers, active leases and images published in the last ten minutes. For a deployment or rollback that refers to an untagged image by ID, pass `--keep IMAGE` for each full config ID on **both** the preview and apply commands. Unknown pins abort the operation. Pruning leaves volumes, installations and the builder cache alone.
+
 ## Development
 
 Install [mise](https://mise.jdx.dev/) and Python 3. Linux also needs the [native build dependencies](systemd/README.md#prerequisites). Run these commands from the repo root to install Rust and the Git hooks, then check the whole repo.
