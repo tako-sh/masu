@@ -3,23 +3,17 @@ import asyncio
 import hashlib
 import json
 import os
-from pathlib import Path
 import random
 import secrets
 import shutil
 import socket
 import subprocess
-import sys
 import time
+from pathlib import Path
 
 PROBE = "localhost/roka-probe:test"
 BUILT = "localhost/roka-build:test"
-ENGINES = {
-    "Roka": ["roka"],
-    "Podman": ["podman"],
-    "Docker": ["docker"],
-    "nerdctl": ["nerdctl"],
-}
+ENGINES = ("Roka", "Podman", "Docker")
 ROUNDS = {"run": 24, "http": 12, "burst": 8, "exec": 24, "cached": 10, "rebuild": 10, "tree": 3}
 BUILD_MODES = ("cached", "rebuild", "tree")
 clock = time.monotonic_ns
@@ -43,9 +37,9 @@ def spawn(command):
 
 def run_probe(cli, mode):
     if mode == "exec":
-        command = [*cli, "exec", "bench-hold", "/probe"]
+        command = [cli, "exec", "bench-hold", "/probe"]
     else:
-        command = [*cli, "run", "--rm", PROBE, "/probe"]
+        command = [cli, "run", "--rm", PROBE, "/probe"]
     start = clock()
     children = [spawn(command) for _ in range(4 if mode == "burst" else 1)]
     stamps = [int(finish(child)) for child in children]
@@ -76,15 +70,15 @@ async def request(port, nonce, ready):
         pass
 
 
-async def http_ready(engine, cli):
+async def http_ready(cli):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     mapping = f"{port}:8080"
-    if engine != "Roka":  # Roka always binds loopback
+    if cli != "roka":  # Roka always binds loopback
         mapping = "127.0.0.1:" + mapping
     nonce = secrets.token_hex(8)
-    command = [*cli, "run", "--rm", "-p", mapping, PROBE, "/probe", nonce]
+    command = [cli, "run", "--rm", "-p", mapping, PROBE, "/probe", nonce]
     ready = asyncio.get_running_loop().create_future()
     pending = set()
     start = clock()
@@ -109,31 +103,22 @@ async def http_ready(engine, cli):
 def build(cli, mode):
     flags = [] if mode == "cached" else ["--no-cache"]
     context = "tree" if mode == "tree" else "context"
-    command = [*cli, "build", *flags, "--network", "none", "-t", BUILT, context]
+    command = [cli, "build", *flags, "--network", "none", "-t", BUILT, context]
     start = clock()
     finish(spawn(command), timeout=90)
     return {mode: clock() - start}
 
 
-def measure(engine, mode):
-    cli = ENGINES[engine]
+def measure(cli, mode):
     if mode == "http":
-        return asyncio.run(http_ready(engine, cli))
+        return asyncio.run(http_ready(cli))
     if mode in BUILD_MODES:
         return build(cli, mode)
     return run_probe(cli, mode)
 
 
-def invoke(engine, mode):
-    # nerdctl needs root. Launch its measurement worker outside the timed region.
-    if engine == "nerdctl":
-        return json.loads(subprocess.check_output(["sudo", "-n", sys.executable, __file__, mode]))
-    return measure(engine, mode)
-
-
 def control(engine, *args):
-    prefix = ["sudo", "-n"] if engine == "nerdctl" else []
-    return finish(spawn([*prefix, *ENGINES[engine], *args]))
+    return finish(spawn([engine.lower(), *args]))
 
 
 def prepare_context():
@@ -168,13 +153,10 @@ def prepare_context():
 
 def main():
     expected = prepare_context()
-    rng = random.Random(int(os.environ.get("RUNNER_INDEX", 1)))
+    rng = random.Random(int(os.environ.get("REPLICA", "1")))
     with open("results/samples.jsonl", "w", buffering=1) as f:
         for mode, count in ROUNDS.items():
             engines = list(ENGINES)
-            if mode in BUILD_MODES:
-                # Docker covers BuildKit. Standalone containerd has no builder.
-                engines.remove("nerdctl")
             if mode == "exec":
                 for engine in engines:
                     control(engine, "run", "-d", "--name", "bench-hold", PROBE, "/probe", "hold")
@@ -184,10 +166,8 @@ def main():
                 for engine in engines:
                     if i == -2:
                         print(f"  {engine}", flush=True)
-                    metrics = invoke(engine, mode)
-                    sample = dict(engine=engine, trial=i, mode=mode, ns=metrics)
+                    sample = {"engine": engine, "trial": i, "mode": mode, "ns": measure(engine.lower(), mode)}
                     print(json.dumps(sample), file=f)
-                    print("MEASUREMENT", json.dumps(sample))
             if mode == "exec":
                 for engine in engines:
                     control(engine, "stop", "-t", "2", "bench-hold")
@@ -201,7 +181,4 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 2:
-        print(json.dumps(measure("nerdctl", sys.argv[1])))
-    else:
-        main()
+    main()

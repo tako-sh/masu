@@ -1,10 +1,10 @@
 """Exercise the same guest vsock endpoint used by Virtualization.framework."""
-from concurrent.futures import ThreadPoolExecutor
 import json
 import socket
 import struct
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 
 def connect(request):
@@ -55,8 +55,11 @@ with connect("Memory") as sock, sock.makefile("rb") as reader:
 assert b"PORTS" in command({"Ps": {"all": False}})
 assert json.loads(command({"Ps": {"all": True, "json": True}})) == []
 assert command({"Save": {"image": "probe"}})[257:262] == b"ustar"
-run = dict(detach=False, rm=True, name=None, publish=[], env=[], user=None, memory=None,
-           cpus=None, read_only=False, image="probe", command=[])
+run = {
+    "detach": False, "rm": True, "name": None, "publish": [], "env": [],
+    "user": None, "memory": None, "cpus": None, "read_only": False,
+    "image": "probe", "command": [],
+}
 assert command({"Run": run}).strip().isdigit()
 # Share the agent and launch workers across simultaneous foreground clients.
 with ThreadPoolExecutor(max_workers=4) as pool:

@@ -1,14 +1,14 @@
 """Paired Linux COPY trials using private stores and standalone OCI exports."""
 import argparse
-from contextlib import ExitStack
 import fcntl
 import hashlib
 import json
-from pathlib import Path
 import random
 import statistics
 import subprocess
 import tempfile
+from contextlib import ExitStack
+from pathlib import Path
 
 
 def verify(layout, config):
@@ -99,7 +99,7 @@ def measure(root, timer, binaries, args, files):
                 layout = base / "oci"
                 command = [timer, binaries[index], "build", project,
                            "--store", base / "store", "--oci", layout]
-                result = subprocess.run(command, capture_output=True, text=True)
+                result = subprocess.run(command, capture_output=True, text=True, check=False)
                 if result.returncode:
                     raise RuntimeError(result.stderr)
                 config, ms, rss, blocks = result.stdout.split()
@@ -108,9 +108,10 @@ def measure(root, timer, binaries, args, files):
                     raise ValueError(f"Compared binaries differ on {mode} trial {trial}")
                 expected = digest
                 if trial >= 0:
-                    samples.append(dict(mode=mode, trial=trial, binary=index, ms=float(ms),
-                                        rss_mib=int(rss) / 1024, disk_mib=int(blocks) / 2048,
-                                        manifest=digest))
+                    samples.append({
+                        "mode": mode, "trial": trial, "binary": index, "ms": float(ms),
+                        "rss_mib": int(rss) / 1024, "disk_mib": int(blocks) / 2048, "manifest": digest,
+                    })
             if previous is not None and (previous == expected) != unchanged:
                 raise ValueError(f"Unexpected cache result on {mode} trial {trial}")
             if mode == "edited":
@@ -125,7 +126,7 @@ def measure(root, timer, binaries, args, files):
             stats = {k: statistics.median(s[k] for s in group)
                      for k in ("ms", "rss_mib", "disk_mib")}
             medians.append(dict(mode=mode, binary=index, **stats))
-    return dict(medians=medians, samples=samples)
+    return {"medians": medians, "samples": samples}
 
 
 if __name__ == "__main__":

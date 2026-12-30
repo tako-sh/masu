@@ -2,11 +2,11 @@
 import json
 import math
 import os
+import sys
 from pathlib import Path
 from statistics import median
-import sys
 
-from compare import BUILD_MODES, ENGINES, ROUNDS
+from compare import ENGINES, ROUNDS
 from memory import COUNTS
 
 REPLICAS = range(1, 4)
@@ -24,8 +24,7 @@ def plan(suite):
 
 def timing_samples(rows, collected):
     expected = {(engine, mode, trial)
-                for engine in ENGINES for mode, count in ROUNDS.items()
-                if engine != "nerdctl" or mode not in BUILD_MODES
+                for mode, count in ROUNDS.items() for engine in ENGINES
                 for trial in range(-2, count)}
     for row in rows:
         engine, mode, trial = row["engine"], row["mode"], row["trial"]
@@ -83,7 +82,7 @@ def collect(suite, root):
             timing.setdefault("service-start", {}).setdefault("Roka", []).append(
                 machine["roka_service_start_ns"] / 1e6)
 
-    for metric, engines in timing.items():
+    for engines in timing.values():
         for engine, values in engines.items():
             engines[engine] = {"median": median(values), "samples": len(values),
                                "p95": sorted(values)[math.ceil(len(values) * .95) - 1]}

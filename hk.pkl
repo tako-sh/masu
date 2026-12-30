@@ -24,6 +24,10 @@ steps {
     depends = "clippy"
     check = "mise run test"
   }
+  ["ruff"] {
+    glob = "*.py"
+    check = "ruff check {{files}}"
+  }
   ["benchmark-tests"] {
     glob = List("macos/benchmark.py", "macos/test-benchmark.py")
     check = "python3 -B macos/test-benchmark.py"

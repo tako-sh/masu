@@ -1,13 +1,13 @@
 """Measure engine processes on one disposable VM dedicated to one engine."""
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
-from collections import Counter
-from pathlib import Path
 import statistics
 import subprocess
 import sys
 import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 IMAGE = "localhost/roka-probe:test"
 COUNTS = (0, 1, 10, 50)
@@ -15,13 +15,13 @@ COUNTS = (0, 1, 10, 50)
 # outlive their parents or run in independent transient systemd units.
 HELPERS = {
     "roka", "roka-run", "roka-runtime", "dockerd", "docker-proxy", "containerd",
-    "containerd-shim-runc-v2", "runc", "nerdctl", "podman", "conmon", "crun",
+    "containerd-shim-runc-v2", "runc", "podman", "conmon", "crun",
     "catatonit", "pause", "rootlessport", "rootlesskit", "pasta", "passt",
     "pasta.avx2", "passt.avx2", "slirp4netns", "aardvark-dns", "netavark",
     "fuse-overlayfs", "fuse-overlayfs.static", "gvproxy", "gvisor-tap-vsock",
 }
 UNITS = ("/roka-runtime", "/docker.service", "/containerd.service",
-         "/libpod-", "/podman-", "/docker-", "/nerdctl-")
+         "/libpod-", "/podman-", "/docker-")
 
 
 def snapshot():
@@ -48,10 +48,9 @@ def snapshot():
 def main():
     engine = os.environ["MEMORY_ENGINE"]
     replica = int(os.environ["REPLICA"])
-    cli = ["sudo", "-n", "nerdctl"] if engine == "nerdctl" else [engine]
 
     def run(*args):
-        return subprocess.check_output([*cli, *args], timeout=60).strip()
+        return subprocess.check_output([engine, *args], timeout=60).strip()
 
     def collect():
         return json.loads(subprocess.check_output(
@@ -84,20 +83,21 @@ def main():
                 app = groups.pop("probe", {"processes": 0, "pss_kib": 0})
                 if app["processes"] != n:
                     raise RuntimeError(f"Expected {n} running probes, found {app}")
-                for name in {"docker": ["dockerd", "containerd"], "nerdctl": ["containerd"],
+                for name in {"docker": ["dockerd", "containerd"],
                              "roka": ["roka-runtime", "slirp4netns"], "podman": []}[engine]:
                     if name not in groups:
                         raise RuntimeError(f"Missing {name} from {groups}")
-                if engine in ("docker", "nerdctl", "podman"):
+                if engine in ("docker", "podman"):
                     helper = "conmon" if engine == "podman" else "containerd-shim-runc-v2"
                     if groups.get(helper, {}).get("processes", 0) != n:
                         raise RuntimeError(f"Expected {n} instances of {helper} in {groups}")
                 total = sum(group["pss_kib"] for group in groups.values())
-                record = dict(engine=engine, replica=replica, containers=n, phase=str(count), trial=trial,
-                              engine_kib=total, app_kib=app["pss_kib"], groups=groups,
-                              extra_processes=Counter(others) - Counter(before))
+                record = {
+                    "engine": engine, "replica": replica, "containers": n, "phase": str(count),
+                    "trial": trial, "engine_kib": total, "app_kib": app["pss_kib"], "groups": groups,
+                    "extra_processes": Counter(others) - Counter(before),
+                }
                 print(json.dumps(record), file=f)
-                print("MEMORY", json.dumps(record))
                 footprint.append(total / 1024)
                 payload.append(app["pss_kib"] / 1024)
             summary.append(f"| {count} | {statistics.median(footprint):.3f} | {statistics.median(payload):.3f} |")

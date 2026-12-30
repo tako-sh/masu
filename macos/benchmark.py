@@ -1,29 +1,32 @@
 """Measure the Apple Silicon bundle from the host. Run in the unpacked bundle."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import io
 import json
-from math import ceil
 import os
-from pathlib import Path
 import platform
 import re
-from select import select
 import shutil
 import socket
 import struct
-from statistics import median
 import subprocess
 import sys
 import tarfile
 import tempfile
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from math import ceil
+from pathlib import Path
+from select import select
+from statistics import median
 from time import perf_counter_ns, sleep
 
 
 def summary(values):
-    return dict(median=median(values), p95=sorted(values)[ceil(.95 * len(values)) - 1],
-                samples=values)
+    return {
+        "median": median(values),
+        "p95": sorted(values)[ceil(.95 * len(values)) - 1],
+        "samples": values,
+    }
 
 
 def measure_copy_tree(project, run, rounds=20, preserve_time=True, marker=None):
@@ -139,8 +142,12 @@ class OrbStack:
         info = json.loads(self.call("info", "--format", "{{json .}}"))
         if info["OSType"] != "linux" or info["Architecture"] not in ("arm64", "aarch64"):
             raise ValueError("Expected the Linux ARM64 OrbStack engine")
-        self.metadata = dict(docker_server=info["ServerVersion"], kernel=info["KernelVersion"],
-                             cpus=info["NCPU"], running_at_start=info["ContainersRunning"])
+        self.metadata = {
+            "docker_server": info["ServerVersion"],
+            "kernel": info["KernelVersion"],
+            "cpus": info["NCPU"],
+            "running_at_start": info["ContainersRunning"],
+        }
         index = self.call("buildx", "imagetools", "inspect", "--builder", "orbstack",
                           "--raw", "docker.io/library/alpine:3.22")
         self.image = arm_image(json.loads(index))
@@ -368,14 +375,14 @@ def main():
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         sys.exit(f"OrbStack setup failed. Check docker --context orbstack info, Buildx "
                  f"and access to Docker Hub.\n{error}")
-    shared = dict(image=orb.image, comparison_id=orb.name[-8:].encode()) if orb else {}
+    shared = {"image": orb.image, "comparison_id": orb.name[-8:].encode()} if orb else {}
     root = Path(tempfile.mkdtemp(prefix="roka-bench.", dir="/tmp"))
     try:
         result = measure(root, args.suite, **shared)
     finally:
         # Leave evidence and the data disk intact if shutdown fails.
         stopped = subprocess.run(["./roka", "machine", "stop"], env=dict(os.environ, HOME=str(root)),
-                                 stdout=subprocess.DEVNULL, timeout=60)
+                                 stdout=subprocess.DEVNULL, timeout=60, check=False)
         if stopped.returncode:
             sys.exit(f"Unable to stop benchmark VM. See {root}/.roka/machine.log")
         shutil.rmtree(root)

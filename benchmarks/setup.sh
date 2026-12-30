@@ -30,15 +30,10 @@ sudo install -Dm755 "$umoci" /usr/local/libexec/roka/umoci
 
 if ! $runtime_only; then
     sudo install -m755 "$GITHUB_WORKSPACE"/engine/{roka,roka-runtime,roka-run} /usr/local/bin/
-    download containerd/nerdctl v2.4.5 nerdctl-2.4.5-linux-amd64.tar.gz 95ca9df6e7f87f0ead6408a4394078bc15df10ac3c7dee694ff09fd36a8ea343
-    tar xzf nerdctl-2.4.5-linux-amd64.tar.gz nerdctl
-    sudo install -m755 nerdctl /usr/local/bin/
-    download containernetworking/plugins v1.10.0 cni-plugins-linux-amd64-v1.10.0.tgz ce8603d6a1bd448efba5bd6dc44f38dce349f821aa57e1bb354b52628ebf1853
-    sudo mkdir -p /opt/cni/bin
-    sudo tar xzf cni-plugins-linux-amd64-v1.10.0.tgz -C /opt/cni/bin
 fi
 
-export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export XDG_RUNTIME_DIR
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
 echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
@@ -97,7 +92,6 @@ cd "$GITHUB_WORKSPACE"
     docker info --format 'Docker storage {{.Driver}} {{json .SecurityOptions}}'
     docker buildx version
     containerd --version
-    sudo nerdctl --version
     runc --version
     crun --version
 } | tee results/versions.txt
@@ -112,8 +106,7 @@ if [[ -z ${MEMORY_ENGINE:-} || $MEMORY_ENGINE = roka ]]; then
 fi
 roka build fixture -t "$image" --docker-tar "$work/probe.tar" "${load[@]}"
 sha256sum "$work/probe.tar" fixture/probe | tee -a results/versions.txt
-# A fresh, dedicated VM per engine for memory measurements. In particular,
-# containerd runs without Docker on the nerdctl VM and is counted on both.
+# Only the Docker memory VM needs the containerd service.
 if [[ -n ${MEMORY_ENGINE:-} ]]; then
     sudo systemctl stop docker.socket docker.service containerd.service
     case "$MEMORY_ENGINE" in
@@ -123,14 +116,9 @@ if [[ -n ${MEMORY_ENGINE:-} ]]; then
             sudo systemctl start containerd.service docker.service
             docker load -i "$work/probe.tar"
             ;;
-        nerdctl)
-            sudo systemctl start containerd.service
-            sudo nerdctl load -i "$work/probe.tar"
-            ;;
         *) exit 1 ;;
     esac
     exit 0
 fi
 podman load -i "$work/probe.tar"
 docker load -i "$work/probe.tar"
-sudo nerdctl load -i "$work/probe.tar"

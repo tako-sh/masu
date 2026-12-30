@@ -1,13 +1,13 @@
 """Test the host benchmark without requiring nested virtualization."""
 import io
 import json
-from pathlib import Path
 import socket
 import struct
 import tarfile
 import tempfile
-from threading import Thread
 import unittest
+from pathlib import Path
+from threading import Thread
 from unittest.mock import patch
 
 import benchmark
@@ -62,17 +62,21 @@ class OrbStackTest(unittest.TestCase):
             {"platform": {"os": "linux", "architecture": "amd64"}, "digest": "sha256:" + "b" * 64},
             {"platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}, "digest": digest},
         ]}
-        info = dict(OSType="linux", Architecture="aarch64", ServerVersion="28", KernelVersion="6",
-                    NCPU=8, ContainersRunning=0)
-        with patch.dict(benchmark.os.environ, DOCKER_HOST="tcp://unused", BUILDX_BUILDER="other"):
-            with patch.object(benchmark.subprocess, "check_output", side_effect=[
-                    f"unix://{Path.home()}/.orbstack/run/docker.sock\n".encode(),
-                    json.dumps(info).encode(), json.dumps(index).encode()]) as call:
-                engine = benchmark.OrbStack()
-                for args, kwargs in call.call_args_list:
-                    self.assertEqual(args[0][:3], ["docker", "--context", "orbstack"])
-                    self.assertNotIn("DOCKER_HOST", kwargs["env"])
-                    self.assertNotIn("BUILDX_BUILDER", kwargs["env"])
+        info = {
+            "OSType": "linux", "Architecture": "aarch64", "ServerVersion": "28",
+            "KernelVersion": "6", "NCPU": 8, "ContainersRunning": 0,
+        }
+        env = patch.dict(benchmark.os.environ, DOCKER_HOST="tcp://unused", BUILDX_BUILDER="other")
+        replies = [
+            f"unix://{Path.home()}/.orbstack/run/docker.sock\n".encode(),
+            json.dumps(info).encode(), json.dumps(index).encode(),
+        ]
+        with env, patch.object(benchmark.subprocess, "check_output", side_effect=replies) as call:
+            engine = benchmark.OrbStack()
+            for args, kwargs in call.call_args_list:
+                self.assertEqual(args[0][:3], ["docker", "--context", "orbstack"])
+                self.assertNotIn("DOCKER_HOST", kwargs["env"])
+                self.assertNotIn("BUILDX_BUILDER", kwargs["env"])
         self.assertEqual(engine.image, "docker.io/library/alpine@" + digest)
         return engine
 
@@ -124,9 +128,11 @@ class OrbStackTest(unittest.TestCase):
 
     def test_only_shared_measurements_are_compared(self):
         one, two = benchmark.summary([1]), benchmark.summary([2])
-        roka = dict(timing_ms=dict(exec=one, boot=one, edited_copy_4096_files=one),
-                    memory_mib={"0": {"guest_used": one}, "1": {"visible_used": one}})
-        orb = dict(timing_ms=dict(exec=two), memory_mib={"1": {"visible_used": two}})
+        roka = {
+            "timing_ms": {"exec": one, "boot": one, "edited_copy_4096_files": one},
+            "memory_mib": {"0": {"guest_used": one}, "1": {"visible_used": one}},
+        }
+        orb = {"timing_ms": {"exec": two}, "memory_mib": {"1": {"visible_used": two}}}
         result = benchmark.comparison(roka, orb)
         self.assertEqual(set(result["timing_ms"]), {"exec"})
         self.assertEqual(set(result["container_visible_used_mib"]), {"1"})

@@ -9,15 +9,15 @@ gh run download RUN_ID -n benchmarks -D target/bench
 python3 benchmarks/readme.py target/bench/benchmarks.json
 ```
 
-The job summary shows medians. `benchmarks.json` includes the commit, versions, per-VM samples, `timing_ms` and `engine_pss_mib`. The last command refreshes the Performance section and all four SVG charts from a complete run. Review the changes before committing. The setup script installs system software on disposable GitHub-hosted runners.
+The job summary shows medians. The last command refreshes the README charts from an `all` run. Update the run link when committing the charts. `benchmarks.json` includes the commit, versions, per-VM samples, `timing_ms` and `engine_pss_mib`. The setup script installs system software on disposable GitHub-hosted runners.
 
 ## Linux timing
 
-Three Ubuntu x86-64 VMs each preload the same local static probe. Roka and Podman run rootless. Docker and nerdctl run as root. Each round shuffles engine order. The first two trials are warmups, with trial -2 also reported separately for startup and run-rm. Warm medians and nearest-rank p95 pool the remaining samples across machines.
+Three Ubuntu x86-64 VMs each preload the same local static probe. Roka and Podman run rootless. The Docker daemon runs as root. Each round shuffles engine order. The first two trials are warmups, with trial -2 also reported separately for startup and run-rm. Warm medians and nearest-rank p95 pool the remaining samples across machines.
 
 - Startup measures CLI spawn to the first monotonic clock read inside the container. Run-rm includes the foreground CLI returning after exit. Engine startup and image loading are excluded. Roka service startup is measured separately.
 - HTTP checks a unique loopback response from a new container. Burst runs four concurrent run-rm calls. Exec runs inside an existing container.
-- Cached and rebuild time a tagged build with a BusyBox SHA-256 step over 4 MiB of deterministic input. Rebuild uses `--no-cache`. Each block ends by verifying the digest. The tree test builds 8,192 files and five uncached steps that edit, remove, link and move files. It verifies the final output. Standalone nerdctl has no integrated builder.
+- Cached and rebuild time a tagged build with a BusyBox SHA-256 step over 4 MiB of deterministic input. Rebuild uses `--no-cache`. Each block ends by verifying the digest. The tree test builds 8,192 files and five uncached steps that edit, remove, link and move files. It verifies the final output.
 
 After measuring, the first VM runs concurrent short commands twice with the same names and checks each exit code, stdout and stderr. It also checks isolation, DNS, port forwarding across a supervisor restart and immediate port reuse. A final test holds a network namespace open past removal, verifies that its link is down and checks that Linux reclaims the pair when the holder exits. These checks are outside the timed samples.
 
@@ -27,7 +27,19 @@ Each engine gets three separate VMs. After a warmup, measure at 0, 1, 10 and 50 
 
 The containers start sequentially. A separate after-burst measurement keeps all 50 alive while four additional containers start and exit, then measures engine RAM again after five seconds. Concurrent starts and removals can keep up to four launch workers resident. These steady-state readings also exclude peak memory during builds.
 
-## Standalone Linux COPY
+## Quick Linux cache hit
+
+After `mise run build`, use Hyperfine to measure a warm local COPY without a daemon or registry. Two warmups populate the private store and export directory. The timed runs include the CLI and reuse both directories.
+
+```sh
+mkdir -p target/bench/context
+cp target/release/roka target/bench/context/roka
+printf 'FROM scratch\nCOPY roka /roka\n' > target/bench/context/Dockerfile
+mise exec hyperfine@2.0.0 -- hyperfine -N --warmup 2 --runs 25 \
+  'target/release/roka build target/bench/context --store target/bench/store --oci target/bench/oci'
+```
+
+## Paired Linux COPY
 
 Use Python 3.9+, a C compiler and one or more release binaries. Set `TMPDIR` to a directory on the filesystem you want to measure. A memory-backed `/tmp` can report zero disk output. Leave room for the exported layers from each edit and run outside other builds.
 

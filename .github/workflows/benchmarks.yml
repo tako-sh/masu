@@ -54,7 +54,6 @@ jobs:
     env:
       MEMORY_ENGINE: ${{ matrix.memory }}
       REPLICA: ${{ matrix.replica }}
-      RUNNER_INDEX: ${{ matrix.replica }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

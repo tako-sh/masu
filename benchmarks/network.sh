@@ -51,12 +51,12 @@ links() { sudo -n nsenter --target "$owner" --net ip -j link show type veth; }
 roka run -d --name pinned "$probe" /probe hold
 pid=$(roka inspect pinned | python3 -c 'import json,sys; print(json.load(sys.stdin)["pid"])')
 coproc PIN { sudo -n nsenter --target "$pid" --net /bin/sh -c 'echo ready; read -r release'; }
+pin_pid=$!
 read -r ready <&"${PIN[0]}"
 test "$ready" = ready
 roka stop -t 1 pinned
 roka rm pinned
 links | python3 -c 'import json,sys; peers=[v for v in json.load(sys.stdin) if v["ifname"].startswith("msv")]; assert peers and all("UP" not in p["flags"] for p in peers), peers'
-pin_pid=$PIN_PID
 echo release >&"${PIN[1]}"
 wait "$pin_pid"
 for _ in {1..100}; do
