@@ -16,7 +16,6 @@ pub(crate) enum Command {
     #[cfg(target_os = "linux")]
     Doctor,
     /// Manage the local runtime
-    #[cfg(target_os = "linux")]
     #[command(subcommand)]
     System(SystemCommand),
     /// Control the shared Linux VM
@@ -105,11 +104,28 @@ pub(crate) enum Command {
     Rm { container: String },
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Subcommand, serde::Serialize, serde::Deserialize)]
 pub(crate) enum SystemCommand {
     /// Install or upgrade the adjacent binaries and embedded systemd user units
+    #[cfg(target_os = "linux")]
     Install,
+    /// Show local image and build cache usage and count containers and volumes
+    Df {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview unused images and optionally builder cache entries
+    Prune {
+        /// Delete the eligible entries
+        #[arg(long)]
+        apply: bool,
+        /// Include the default builder cache
+        #[arg(long)]
+        builder: bool,
+        /// Protect an external deployment by image config ID or exact alias
+        #[arg(long, value_name = "IMAGE")]
+        keep: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, serde::Serialize, serde::Deserialize)]

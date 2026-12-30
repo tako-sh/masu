@@ -111,6 +111,10 @@ roka ps -a --json | jq -e 'any(.[]; .name == "records" and .state == "exited")'
 roka volume ls --json | jq -e 'index("records") != null'
 if roka volume rm records; then exit 1; fi
 roka rm records
+roka system df --json | jq -e '.volumes >= 1 and .builder.allocated_bytes > 0 and .images.count > 0'
+roka system prune --builder
+roka system prune --builder --apply
+roka image inspect "$client" >/dev/null
 test "$(roka run --rm -v records:/data:ro "$client" /bin/busybox cat /data/saved)" = from-file
 roka volume rm records
 roka volume ls --json | jq -e 'index("records") == null'

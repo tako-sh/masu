@@ -13,6 +13,8 @@ mod doctor;
 mod install;
 #[cfg(any(target_os = "macos", feature = "guest", test))]
 mod machine;
+#[cfg(target_os = "linux")]
+mod storage;
 
 use clap::Parser;
 #[cfg(target_os = "linux")]
@@ -96,6 +98,20 @@ async fn dispatch(
     match command {
         Command::System(cli::SystemCommand::Install) => {
             return Err("installation requires a local Linux invocation".into());
+        }
+        Command::System(cli::SystemCommand::Df { json }) => {
+            stdout
+                .write_all(storage::df(json).await?.as_bytes())
+                .await?;
+        }
+        Command::System(cli::SystemCommand::Prune {
+            apply,
+            builder,
+            keep,
+        }) => {
+            stdout
+                .write_all(storage::prune(apply, keep, builder).await?.as_bytes())
+                .await?;
         }
         Command::Doctor => {
             let (report, ready) = doctor::check().await;

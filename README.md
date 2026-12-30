@@ -222,6 +222,10 @@ roka image rm restored
 
 ### Reclaim local image space
 
+Use `roka system df` or `roka system df --json` to see allocated and reclaimable bytes for images and the default builder cache. The volume and container counts include stopped tasks. Their data, logs and writable layers are outside the byte totals.
+
+`roka system prune` previews image cleanup. Add `--builder` to include unused build cache entries. Review the report and repeat the same command with `--apply` to delete eligible entries. Active build and export leases protect their inputs. Keep each external image pin on both commands. Neither command deletes named volumes.
+
 Run `roka image prune` to list unused image IDs and their allocated image bytes, including retained layers. Add `--apply` to recheck eligibility and delete those that qualify. The estimate can differ from the space returned to the filesystem.
 
 Roka keeps tagged images, other aliases, images held by running or stopped containers, active leases and images published in the last ten minutes. For a deployment or rollback that refers to an untagged image by ID, pass `--keep IMAGE` for each full config ID on **both** the preview and apply commands. Unknown pins abort the operation. Pruning leaves volumes, installations and the builder cache alone.
