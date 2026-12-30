@@ -109,7 +109,7 @@ def refresh(report):
     one, ten, fifty = [values[0] for _, values in memory]
     paragraph = f'''With the engine running and the image already local, Masu started its first container in **{cold[0]:.1f} ms**. Docker took **{cold[2]:.1f} ms**. Those are medians from three fresh Linux VMs.
 
-After warmup, Masu took **{start:.1f} ms** to start a container and **{execute:.1f} ms** to run a command inside one.
+After warmup, the app started in **{start:.1f} ms**. The full `run --rm` took **{run:.1f} ms**, including cleanup. Running `exec` in an existing container took **{execute:.1f} ms**.
 
 {picture("speed", f"Masu median startup, run --rm and exec times were {start:.1f}, {run:.1f} and {execute:.1f} ms.")}
 

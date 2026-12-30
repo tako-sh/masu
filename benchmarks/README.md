@@ -26,3 +26,5 @@ The [Apple Silicon preview](../macos#measure-on-your-mac) has a separate benchma
 ## Memory
 
 Each engine gets three separate VMs. After a warmup, measure at 0, 1, 10 and 50 sleeping containers. Wait five seconds at each count, then collect five readings one second apart. Report the median of the three per-VM medians. Sum proportional resident memory from Linux smaps_rollup for daemons, shims and helpers. Record application probes separately. Kernel allocations and unmapped filesystem cache are excluded.
+
+The containers start sequentially. Concurrent starts and removals can keep up to four launch workers resident. These steady-state readings also exclude peak memory during builds. The builder stages up to 8 MiB of each `COPY` tar in memory and spills larger layers to disk.

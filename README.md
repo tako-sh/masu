@@ -10,27 +10,27 @@ Masu is experimental. Releases run on Linux (amd64 and arm64). There’s also an
 
 ## Performance
 
-With the engine running and the image already local, Masu started its first container in **8.2 ms**. Docker took **171.6 ms**. Those are medians from three fresh Linux VMs.
+With the engine running and the image already local, Masu started its first container in **8.6 ms**. Docker took **179.0 ms**. Those are medians from three fresh Linux VMs.
 
-After warmup, Masu took **6.8 ms** to start a container and **4.1 ms** to run a command inside one.
+After warmup, the app started in **7.5 ms**. The full `run --rm` took **10.8 ms**, including cleanup. Running `exec` in an existing container took **4.7 ms**.
 
 <p>
   <picture>
     <source media="(max-width: 700px)" srcset="assets/benchmark-speed-mobile.svg">
-    <img src="assets/benchmark-speed.svg" alt="Masu median startup, run --rm and exec times were 6.8, 17.5 and 4.1 ms." width="100%">
+    <img src="assets/benchmark-speed.svg" alt="Masu median startup, run --rm and exec times were 7.5, 10.8 and 4.7 ms." width="100%">
   </picture>
 </p>
 
-Masu used **12.3 MiB of RAM** with one sleeping container and **13.1 MiB** with 50. That counts the engine and its helpers, excluding the apps.
+Masu used **12.1 MiB of RAM** with one sleeping container and **13.0 MiB** with 50. That counts the engine and its helpers, excluding the apps.
 
 <p>
   <picture>
     <source media="(max-width: 700px)" srcset="assets/benchmark-memory-mobile.svg">
-    <img src="assets/benchmark-memory.svg" alt="Masu used 12.3, 12.4 and 13.1 MiB with 1, 10 and 50 containers." width="100%">
+    <img src="assets/benchmark-memory.svg" alt="Masu used 12.1, 12.3 and 13.0 MiB with 1, 10 and 50 containers." width="100%">
   </picture>
 </p>
 
-Masu and Podman ran rootless. Docker and nerdctl ran as root. [How we measured it](benchmarks) · [Run at `7173f1a`](https://github.com/tako-sh/masu/actions/runs/52661202389)
+Masu and Podman ran rootless. Docker and nerdctl ran as root. [How we measured it](benchmarks) · [Run at `9b7b940`](https://github.com/tako-sh/masu/actions/runs/52667667669)
 
 ## Install
 
