@@ -229,6 +229,10 @@ def comparison(roka, orb):
 def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
     command = orb.command if orb else [str(Path.cwd() / "roka")]
     env = orb.env if orb else dict(os.environ, HOME=str(home))
+
+    def progress(message):
+        print(f"[{'OrbStack' if orb else 'Roka'}] {message}", file=sys.stderr, flush=True)
+
     prefix = orb.name + "-" if orb else ""
     errors = {}
     samples = {}
@@ -261,6 +265,7 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
     if not orb:
         baseline = processes()
         run("machine", "start", metric="first_boot")
+    progress("Pulling Alpine")
     run("pull", image)
     if timings:
         if not orb:
@@ -272,6 +277,8 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
     run(*probe, expected=b"ready")
 
     def sample(phase, count):
+        progress(f"Sampling memory with {count} containers" if phase.isdigit()
+                 else f"Sampling memory {phase.replace('-', ' ')}")
         sleep(5)
         readings = []
         for i in range(5):
@@ -308,10 +315,12 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
             with ThreadPoolExecutor(max_workers=4) as pool:
                 list(pool.map(remove, running))
         if not orb:
+            progress("Waiting 40 seconds for idle memory reclamation")
             sleep(40)
             sample("idle-after-reclaim", 0)
 
     if timings:
+        progress("Running 20 startup, exec, burst and cached build trials")
         run(*probe, expected=b"ready")
         idle = prefix + "idle"
         run(*launch, "-d", "--name", idle, image, "sleep", "600")
@@ -342,6 +351,7 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
                     run(*build, metric="cached_copy_4mib")
         finally:
             remove(idle)
+        progress("Testing cached and edited builds with 4,096 files")
         try:
             measure_copy_tree(home / "tree", run, marker=comparison_id)
         except StaleCopy as error:
@@ -352,6 +362,7 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
                 samples.pop(key, None)
             errors["preserved_mtime"] = str(error)
         if comparison_id:
+            progress("Repeating the tree test with updated timestamps")
             measure_copy_tree(home / "fresh", run, preserve_time=False, marker=comparison_id)
     result = {"timing_ms": {k: summary(v) for k, v in samples.items()} if timings else {},
               "memory_mib": ram}
