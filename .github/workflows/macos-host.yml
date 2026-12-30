@@ -1,9 +1,9 @@
 name: Apple Silicon host
 on:
   workflow_call:
-  push:
+  pull_request:
     branches: [master]
-    paths: &host-paths
+    paths:
       - macos/VM.swift
       - macos/Transport.h
       - macos/build-host.sh
@@ -15,9 +15,6 @@ on:
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/macos-host.yml
-  pull_request:
-    branches: [master]
-    paths: *host-paths
 permissions:
   contents: read
 jobs:
@@ -42,4 +39,7 @@ jobs:
         with:
           name: macos-host
           path: host.tgz
-          retention-days: 2
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true

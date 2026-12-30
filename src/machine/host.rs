@@ -119,7 +119,7 @@ fn local_args(cmd: &mut Command) -> io::Result<()> {
                 || args.docker_tar.is_some()
             {
                 return Err(Error::other(
-                    "local store and export paths are unavailable in the Mac preview",
+                    "local store and export paths are unavailable on macOS",
                 ));
             }
             args.context = args.context.canonicalize()?;

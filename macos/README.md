@@ -1,16 +1,23 @@
-# Apple Silicon preview
+# Roka on Apple Silicon
 
 Roka on macOS 15+ uses Apple’s Virtualization.framework to boot a Linux VM on demand. It runs the same rootless engine and Dockerfile builder as Linux. No Docker Desktop or Podman installation is needed.
 
 ## Try it
 
-Download the `roka-macos-arm64` artifact from a successful [macOS preview run](https://github.com/tako-sh/roka/actions/workflows/macos.yml). These are temporary CI builds with an ad hoc signature. The regular release and Cargo install still target Linux.
+Until the first signed release is available, download the `roka-macos-arm64` artifact from [CI on master](https://github.com/tako-sh/roka/actions/workflows/ci.yml) or a [manual macOS run](https://github.com/tako-sh/roka/actions/workflows/macos.yml). CI uses ad hoc signatures for local testing.
 
 ```sh
 gh run download RUN_ID --repo tako-sh/roka -n roka-macos-arm64
 shasum -a 256 -c roka-macos-arm64.tar.gz.sha256
 tar xzf roka-macos-arm64.tar.gz
 cd roka-macos-arm64
+```
+
+For a published version, use the matching `roka-vVERSION-macos-arm64.tar.gz` and `.sha256` files from [GitHub Releases](https://github.com/tako-sh/roka/releases). Verify the checksum and extract the archive as above, using the versioned name. You can also verify the entire archive with `gh attestation verify roka-vVERSION-macos-arm64.tar.gz --repo tako-sh/roka`. The tag workflow signs both Mac executables with Developer ID and submits them to Apple for notarization. Allow internet access on first launch so Gatekeeper can check the ticket.
+
+From the extracted directory, run the VM check and a container.
+
+```sh
 ./roka-vm --check
 ./roka run --rm alpine:latest echo hello
 export PATH="$PWD:$PATH"
@@ -24,13 +31,13 @@ Keep `roka`, `roka-vm` and `guest/` together. From your project, try `roka build
 - `roka machine stop` asks Linux to shut down. Remove stopped containers first. Their records are boot-local, so Roka keeps the VM alive while any container or command exists. An empty machine shuts down after five minutes.
 - The VM has up to four CPUs and a 2 GiB memory target. After 30 idle seconds with no containers and less than 512 MiB in use, Roka asks the guest to return 1 GiB to macOS. The next command restores the full target. Images and build cache live on a 32 GiB sparse ext4 disk at `~/.roka/data.img`. The OS disk is replaced at boot. Stop the machine before upgrading the bundle. Check `~/.roka/machine.log` for boot errors.
 
-The preview runs ARM64 images. Builds share the selected project folder read-only over VirtioFS while the command runs. Choose a project directory that contains only files you trust the guest to read. Use a Dockerfile inside it. Host-side archive exports and custom store paths are unavailable. The VM has its own registry settings. Commands use a private socket and vsock, with no SSH server or network control endpoint.
+The VM runs ARM64 images. Builds share the selected project folder read-only over VirtioFS while the command runs. Choose a project directory that contains only files you trust the guest to read. Use a Dockerfile inside it. Host-side archive exports and custom store paths are unavailable. The VM has its own registry settings. Commands use a private socket and vsock, with no SSH server or network control endpoint.
 
 One guest agent handles concurrent commands and forwarded ports. Builds use a separate process. The runtime forwards connections only to live containers with a matching published port.
 
 ## Validation
 
-The [manual workflow](https://github.com/tako-sh/roka/actions/workflows/macos.yml) builds both halves. The Mac job runs the host tests, cross-compiles both executables for ARM64 with the Apple SDK and checks their ad hoc signatures. The ARM64 job boots Debian under QEMU and builds and runs a probe from a read-only shared directory. On runners with vhost-vsock it also checks concurrent launches, `exec`, port forwarding and cleanup after disconnection. GitHub’s hosted Mac runner lacks nested virtualization, so an actual Apple Silicon boot still needs hardware validation.
+CI builds the host and guest in parallel. The Mac job runs the host tests, cross-compiles both executables for ARM64 with the Apple SDK and checks their ad hoc signatures. The ARM64 job boots Debian under QEMU and builds and runs a probe from a read-only shared directory. On runners with vhost-vsock it also checks concurrent launches, `exec`, port forwarding and cleanup after disconnection. GitHub’s hosted Mac runner lacks nested virtualization, so an actual Apple Silicon boot still needs hardware validation.
 
 On a supported Mac with Python 3, run `bash smoke.sh` from the extracted bundle. The test uses a disposable home directory, pulls Alpine, builds a local image and checks persistence across a reboot. It disconnects a foreground client, reuses localhost:18081 after guest cleanup, checks that repeating `start` preserves a download in progress and verifies shutdown protection. Linux benchmarks exclude VM overhead.
 
@@ -42,11 +49,11 @@ Run `python3 benchmark.py > benchmarks-macos.json` inside the unpacked bundle. U
 - `cached_copy_4096_files` and `edited_copy_4096_files` measure a shared VirtioFS tree with 64 directories of 64 files each. Each pair changes an ignored file, then changes eight bytes in a selected file while keeping the timestamp. Both measurements include building and loading the image. The benchmark checks the image ID after each edit and compares the final result with an uncached build. Fixture creation and the final check are outside the timings.
 - `memory_mib` samples 0, 1, 10 and 50 sleeping containers, a four-command burst with 50 still running, and the empty VM after the idle reclaim window. Each phase reports five readings, the median and p95. Guest usage is Linux MemTotal minus MemAvailable, including apps. Host RSS covers the controller and helper. The separate VM service RSS is reported only when one new service is identifiable. These figures overlap and should never be added together.
 
-For automated measurements, opt in on the manual macOS preview workflow on master. The benchmark job runs the packaged smoke test before collecting measurements. It needs a dedicated Apple Silicon runner labelled `roka-bench` with hardware virtualization. Use a disposable runner restricted to trusted workflows. Download `benchmarks-macos` for the JSON. Regular preview builds need no dedicated runner.
+For automated measurements, opt in on the manual macOS workflow on master. The benchmark job runs the packaged smoke test before collecting measurements. It needs a dedicated Apple Silicon runner labelled `roka-bench` with hardware virtualization. Use a disposable runner restricted to trusted workflows. Download `benchmarks-macos` for the JSON. Regular CI builds need no dedicated runner.
 
 ### Compare with OrbStack
 
-Start OrbStack and make sure the Docker CLI, Buildx and the local [`orbstack` context](https://docs.orbstack.dev/docker/#docker-context-socket) are available. Close other workloads for a quiet baseline. Run this in the unpacked preview, or select `orbstack` on the manual workflow with the same setup on the runner.
+Start OrbStack and make sure the Docker CLI, Buildx and the local [`orbstack` context](https://docs.orbstack.dev/docker/#docker-context-socket) are available. Close other workloads for a quiet baseline. Run this in the unpacked bundle, or select `orbstack` on the manual workflow with the same setup on the runner.
 
 ```sh
 python3 benchmark.py --compare orbstack > benchmarks-macos.json

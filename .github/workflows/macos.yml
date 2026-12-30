@@ -1,5 +1,6 @@
-name: macOS preview
+name: macOS
 on:
+  workflow_call:
   workflow_dispatch:
     inputs:
       benchmark:
@@ -38,8 +39,10 @@ jobs:
         with:
           name: linux-guest
           path: guest.tgz
+          if-no-files-found: error
           compression-level: 0
-          retention-days: 2
+          retention-days: 14
+          overwrite: true
   package:
     needs: [host, guest]
     runs-on: ubuntu-24.04
@@ -52,27 +55,19 @@ jobs:
         with:
           pattern: "{linux-guest,macos-host}"
           merge-multiple: true
-      - name: Assemble portable Apple Silicon preview
-        run: |
-          mkdir -p roka-macos-arm64/guest
-          tar -C roka-macos-arm64 -xzf host.tgz
-          tar -C roka-macos-arm64/guest -xzf guest.tgz
-          echo "$GITHUB_SHA" > roka-macos-arm64/revision
-          install -m644 LICENSE macos/{README.md,smoke.sh,benchmark.py} roka-macos-arm64/
-          test -x roka-macos-arm64/roka
-          test -x roka-macos-arm64/roka-vm
-          test -s roka-macos-arm64/guest/root.img
-          tar -cSzf roka-macos-arm64.tar.gz roka-macos-arm64
-          sha256sum roka-macos-arm64.tar.gz > roka-macos-arm64.tar.gz.sha256
+      - name: Assemble Apple Silicon package
+        run: bash .github/scripts/package-macos.sh roka-macos-arm64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: roka-macos-arm64
           path: roka-macos-arm64.tar.gz*
+          if-no-files-found: error
           compression-level: 0
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && 14 || 2 }}
           overwrite: true
 
   benchmark:
-    if: (inputs.benchmark || inputs.orbstack) && github.ref == 'refs/heads/master'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && (inputs.benchmark || inputs.orbstack)
     needs: package
     runs-on: [self-hosted, macOS, ARM64, roka-bench]
     timeout-minutes: 20
@@ -80,9 +75,9 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: roka-macos-arm64
-          path: preview
-      - name: Smoke test the packaged preview on Apple Silicon
-        working-directory: preview
+          path: package
+      - name: Smoke test the package on Apple Silicon
+        working-directory: package
         run: |
           shasum -a 256 -c roka-macos-arm64.tar.gz.sha256
           tar -xzf roka-macos-arm64.tar.gz
@@ -90,7 +85,7 @@ jobs:
           test "$(cat revision)" = "$GITHUB_SHA"
           bash smoke.sh
       - name: Measure VM memory and command latency on Apple Silicon
-        working-directory: preview/roka-macos-arm64
+        working-directory: package/roka-macos-arm64
         env:
           COMPARE_ORBSTACK: ${{ inputs.orbstack }}
         run: |
@@ -104,3 +99,4 @@ jobs:
           name: benchmarks-macos
           path: ${{ runner.temp }}/benchmarks-macos.json
           if-no-files-found: error
+          overwrite: true

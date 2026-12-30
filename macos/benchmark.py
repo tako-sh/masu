@@ -1,4 +1,4 @@
-"""Measure the Apple Silicon preview from the host. Run in the unpacked bundle."""
+"""Measure the Apple Silicon bundle from the host. Run in the unpacked bundle."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import io

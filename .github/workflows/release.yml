@@ -3,11 +3,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  # Manual runs build and verify artifacts without publishing.
+  # Manual runs verify the CI packages without signing or publishing.
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -19,6 +20,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.verify.outputs.version }}
+      run: ${{ steps.ci.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -42,42 +44,124 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Find the tested packages for this commit
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          revision=$(git rev-parse HEAD)
+          api="repos/$GITHUB_REPOSITORY/actions"
+          runs=$(gh api "$api/workflows/ci.yml/runs?branch=master&head_sha=$revision&status=success" |
+            jq -r --arg sha "$revision" --arg repo "$GITHUB_REPOSITORY" '
+              [.workflow_runs[] | select(
+                .head_sha == $sha and .head_branch == "master" and .head_repository.full_name == $repo
+                and (.event == "push" or .event == "workflow_dispatch") and .conclusion == "success"
+              )] | sort_by(.updated_at) | reverse[] | .id')
+          for run in $runs; do
+            if gh api "$api/runs/$run/artifacts?per_page=100" |
+              jq -e '(["linux-amd64","linux-arm64","linux-guest","macos-host"] -
+                      [.artifacts[] | select(.expired == false) | .name]) == []' >/dev/null; then
+              echo "Using $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run for $revision"
+              echo "run=$run" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::error::Missing packages for $revision. Rerun master CI for this exact commit and retry."
+          exit 1
 
-  checks:
-    needs: source
-    uses: ./.github/workflows/ci.yml
-
-  build:
-    needs: source
-    uses: ./.github/workflows/linux.yml
-    with:
-      version: ${{ needs.source.outputs.version }}
-
-  sign:
+  apple:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [checks, build]
+    needs: source
+    environment: release
+    runs-on: macos-26-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macos-host
+          run-id: ${{ needs.source.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Sign and notarize both Apple Silicon executables
+        env:
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          bash .github/scripts/sign-macos.sh
+          mv signed-host.tgz host.tgz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-host
+          path: host.tgz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+  package:
+    needs: [source, apple]
+    if: >-
+      !cancelled() && needs.source.result == 'success' &&
+      (github.event_name == 'workflow_dispatch' || needs.apple.result == 'success')
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
+      actions: read
       contents: read
       id-token: write
       attestations: write
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: linux-*
+          pattern: "linux-{amd64,arm64}"
           merge-multiple: true
           path: dist
-      - name: Check both release archives
+          run-id: ${{ needs.source.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Check both Linux packages
         working-directory: dist
-        run: sha256sum -c roka-"$GITHUB_REF_NAME"-linux-{amd64,arm64}.tar.gz.sha256
+        run: sha256sum -c roka-v"$VERSION"-linux-{amd64,arm64}.tar.gz.sha256
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: linux-guest
+          run-id: ${{ needs.source.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ github.event_name == 'push' && 'signed-host' || 'macos-host' }}
+          run-id: ${{ github.event_name == 'push' && github.run_id || needs.source.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Assemble the tested guest and host
+        run: |
+          bash .github/scripts/package-macos.sh "roka-v$VERSION-macos-arm64"
+          sha256sum -c "roka-v$VERSION-macos-arm64.tar.gz.sha256"
+      - name: Attest the complete macOS archive including the guest
+        if: github.event_name == 'push'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: roka-v${{ env.VERSION }}-macos-arm64.tar.gz
+          create-storage-record: false
       - uses: jdx/packslip@a7e9e3f5f813570fac1f36705974c97199b21c0e # v1.13.0
+        if: github.event_name == 'push'
         with:
           artifacts: dist/*.tar.gz
           bin: roka roka-runtime roka-run
           out: dist
           upload: false
+      - if: github.event_name == 'push'
+        run: mv roka-v"$VERSION"-macos-arm64.tar.gz{,.sha256} dist/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'push'
         with:
           name: signed-release
           path: dist/
@@ -87,7 +171,8 @@ jobs:
           overwrite: true
 
   crates:
-    needs: sign
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
@@ -117,8 +202,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum -c roka-"$GITHUB_REF_NAME"-linux-{amd64,arm64}.tar.gz.sha256
+          sha256sum -c roka-"$GITHUB_REF_NAME"-{linux-amd64,linux-arm64,macos-arm64}.tar.gz.sha256
           test -s packslip.sigstore.json
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes --title "Roka $GITHUB_REF_NAME" \
-            packslip.sigstore.json roka-"$GITHUB_REF_NAME"-linux-{amd64,arm64}.tar.gz{,.sha256}
+          export GH_REPO="$GITHUB_REPOSITORY"
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --title "Roka $GITHUB_REF_NAME"
+          fi
+          # Resume interrupted uploads only while the release is still a draft.
+          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
+          gh release upload "$GITHUB_REF_NAME" --clobber packslip.sigstore.json \
+            roka-"$GITHUB_REF_NAME"-{linux-amd64,linux-arm64,macos-arm64}.tar.gz{,.sha256}
+          gh release edit "$GITHUB_REF_NAME" --draft=false

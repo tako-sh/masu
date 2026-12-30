@@ -1,14 +1,9 @@
 name: Linux runtime
 on:
   workflow_call:
-    inputs:
-      version:
-        description: Release version to verify and package
-        type: string
-        required: true
   workflow_dispatch:
   push:
-    branches: ["**"]
+    branches-ignore: [master]
     paths:
       - .github/workflows/linux.yml
       - .github/workflows/release.yml
@@ -43,7 +38,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
-      VERSION: ${{ inputs.version }}
       ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -57,13 +51,11 @@ jobs:
           cargo +stable build --workspace --locked --release
       - name: Package binaries and user services
         run: |
-          if [[ -z "$VERSION" ]]; then
-            VERSION=$(cargo metadata --no-deps --locked --format-version 1 |
-              jq -er '[.packages[].version] | unique | select(length == 1) | .[0]')
-          fi
+          version=$(cargo +stable metadata --no-deps --locked --format-version 1 |
+            jq -er '[.packages[].version] | unique | select(length == 1) | .[0]')
           test "$(dpkg --print-architecture)" = "$ARCH"
-          test "$(target/release/roka --version)" = "roka $VERSION"
-          name="roka-v$VERSION-linux-$ARCH"
+          test "$(target/release/roka --version)" = "roka $version"
+          name="roka-v$version-linux-$ARCH"
           mkdir -p "dist/$name/systemd"
           install -m 755 target/release/{roka,roka-runtime,roka-run} "dist/$name/"
           install -m 644 LICENSE README.md "dist/$name/"
@@ -86,11 +78,11 @@ jobs:
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           journalctl --user -u 'roka-runtime*' -n 80 --no-pager
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: inputs.version != ''
+        if: github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
         with:
           name: linux-${{ matrix.arch }}
           path: dist/*.tar.gz*
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
+          retention-days: 14
           overwrite: true

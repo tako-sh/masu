@@ -5,7 +5,7 @@
 
 Roka is a fast, lightweight container engine written in Rust. Build OCI images from Dockerfiles and run rootless containers without Docker or Podman.
 
-Roka is experimental. It runs on Linux (amd64 and arm64). There’s also an [Apple Silicon preview](macos). The builder supports a subset of Dockerfile instructions.
+Roka runs natively on Linux (amd64 and arm64). On [Apple Silicon](macos) it starts a Linux VM on demand. The builder supports a subset of Dockerfile instructions.
 
 [Get started](#install) · [Runtime setup](systemd/README.md) · [Releases](https://github.com/tako-sh/roka/releases)
 
@@ -37,7 +37,7 @@ Roka and Podman ran rootless. Docker and nerdctl ran as root. [How we measured i
 
 ### macOS
 
-The [Apple Silicon preview](macos#measure-on-your-mac) measures VM boot, command latency, builds and memory. Run `python3 benchmark.py > benchmarks-macos.json` from the unpacked bundle. To compare with a running [OrbStack installation](macos#compare-with-orbstack), add `--compare orbstack`. The Mac clock includes the trip through the VM.
+The [Apple Silicon benchmark](macos#measure-on-your-mac) measures VM boot, command latency, builds and memory. Run `python3 benchmark.py > benchmarks-macos.json` from the unpacked bundle. To compare with a running [OrbStack installation](macos#compare-with-orbstack), add `--compare orbstack`. The Mac clock includes the trip through the VM.
 
 ## Install
 
@@ -212,7 +212,20 @@ CI also checks that the optimized seccomp filter matches libseccomp for every in
 
 All four crates share a version. Bump `workspace.package.version` and the two pinned Roka dependencies in `Cargo.toml`. Run `cargo check --workspace` to update `Cargo.lock`, then commit to `master`.
 
-Run the [Release workflow](https://github.com/tako-sh/roka/actions/workflows/release.yml) manually to test both Linux archives. Push a matching stable tag (e.g. `v0.1.0`) to publish the crates and GitHub release. The `release` environment needs a `CARGO_REGISTRY_TOKEN` with publish access to all four crates. If publishing stops midway, rerun the failed jobs on the same tag.
+Wait for [CI](https://github.com/tako-sh/roka/actions/workflows/ci.yml) to pass on that commit. CI keeps the tested Linux packages, macOS host and Linux guest for 14 days. Run [Release](https://github.com/tako-sh/roka/actions/workflows/release.yml) manually on the same revision to verify the downloads, checksums and macOS packaging without signing or publishing. If any artifacts expire, rerun the original CI run for that commit.
+
+Restrict the GitHub `release` environment to `v*` tags and add these secrets.
+
+| Secret | Value |
+| --- | --- |
+| `CARGO_REGISTRY_TOKEN` | Publish access to all four crates |
+| `APPLE_DEVELOPER_ID_P12_BASE64` | Base64 of a Developer ID Application certificate and its private key exported together as a P12 file |
+| `APPLE_DEVELOPER_ID_P12_PASSWORD` | P12 export password |
+| `APPLE_NOTARY_KEY_P8_BASE64` | Base64 of the App Store Connect team API key file (`.p8`) |
+| `APPLE_NOTARY_KEY_ID` | API key ID |
+| `APPLE_NOTARY_ISSUER_ID` | Team API issuer ID |
+
+Push a matching tag such as `v0.1.0` to publish. Release takes all four inputs from one successful `master` CI run for the tagged commit. It signs the Linux archives with Packslip, signs and notarizes both Mac executables, and attests the assembled Mac archive. It then publishes the crates and GitHub release. If publishing stops midway, rerun failed jobs on the same tag.
 
 </details>
 
