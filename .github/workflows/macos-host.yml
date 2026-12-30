@@ -19,8 +19,8 @@ permissions:
   contents: read
 jobs:
   host:
-    # Hosted ARM runners can time out in the queue. Xcode can target arm64 from Intel.
-    runs-on: macos-26-intel
+    # Build and exercise the shipped arm64 executables on the minimum macOS version.
+    runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -28,7 +28,7 @@ jobs:
           persist-credentials: false
       - name: Build and sign Apple Silicon host
         run: |
-          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
+          rustup toolchain install stable --profile minimal
           rustup default stable
           bash macos/build-host.sh
           bash -n macos/smoke.sh

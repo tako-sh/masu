@@ -39,6 +39,9 @@ done
 password=$(openssl rand -hex 32)
 security create-keychain -p "$password" "$keychain"
 security unlock-keychain -p "$password" "$keychain"
+# Use the same identity search for security and codesign. This hosted job
+# has its own disposable user account and needs only the release keychain.
+security list-keychains -d user -s "$keychain"
 printf '%s' "$APPLE_DEVELOPER_ID_P12_BASE64" | base64 -D > "$work/signing.p12"
 security import "$work/signing.p12" -k "$keychain" -f pkcs12 \
   -P "$APPLE_DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
@@ -47,14 +50,14 @@ unset APPLE_DEVELOPER_ID_P12_BASE64 APPLE_DEVELOPER_ID_P12_PASSWORD
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
 unset password
 
-if ! identity=$(security find-identity -v -p codesigning "$keychain" | awk '
+if ! identity=$(security find-identity -v -p codesigning | awk '
   /"Developer ID Application: / { count++; id = $2 }
   END { if (count != 1 || length(id) != 40 || id !~ /^[[:xdigit:]]+$/) exit 1; print id }
 '); then
   echo "::error::Expected exactly one valid Developer ID Application identity" >&2
   exit 1
 fi
-sign=(codesign --force --keychain "$keychain" --sign "$identity" --options runtime --timestamp)
+sign=(codesign --force --sign "$identity" --options runtime --timestamp)
 "${sign[@]}" --identifier sh.roka.cli "$work/host/roka"
 "${sign[@]}" --identifier sh.roka.vm --entitlements macos/entitlements.plist "$work/host/roka-vm"
 security delete-keychain "$keychain"
