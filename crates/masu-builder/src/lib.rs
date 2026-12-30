@@ -4,6 +4,22 @@
 //! registries, executes RUN steps in Linux namespaces, writes content-addressed
 //! layers, and exports OCI layouts, Docker archives or release bundles.
 //! It has no Docker, BuildKit or daemon dependency.
+//!
+//! Use [`build_and_push`] to publish directly or [`build_and_push_platforms`]
+//! for an OCI index. Dockerfiles with metadata changes and `COPY --link`
+//! can reuse base layers in the registry without downloading their contents.
+//! For local exports, use [`build`] and optionally [`push_images`].
+//!
+//! ```no_run
+//! use masu_builder::{BuildOptions, ImageRef, Result, build_and_push};
+//!
+//! # async fn publish() -> Result<()> {
+//! let destination = ImageRef::parse("registry.example.com/team/service:v2")?;
+//! let image = build_and_push(BuildOptions::new("."), &destination).await?;
+//! println!("{}", image.manifest_digest);
+//! # Ok(())
+//! # }
+//! ```
 
 mod builder;
 mod copy;

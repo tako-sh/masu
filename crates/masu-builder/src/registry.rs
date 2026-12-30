@@ -46,6 +46,16 @@ struct Descriptor {
     size: u64,
 }
 
+impl From<&Layer> for Descriptor {
+    fn from(layer: &Layer) -> Self {
+        Self {
+            media_type: layer.media_type.clone(),
+            digest: layer.digest.clone(),
+            size: layer.size,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Credentials {
     auths: HashMap<String, (String, String)>,
@@ -500,14 +510,7 @@ impl RegistryClient {
     }
 
     pub(crate) async fn ensure_layers(&self, reference: &ImageRef, layers: &[Layer]) -> Result<()> {
-        let descriptors: Vec<_> = layers
-            .iter()
-            .map(|layer| Descriptor {
-                media_type: layer.media_type.clone(),
-                digest: layer.digest.clone(),
-                size: layer.size,
-            })
-            .collect();
+        let descriptors: Vec<_> = layers.iter().map(Descriptor::from).collect();
         self.ensure_blobs(reference, &descriptors).await
     }
 
@@ -561,6 +564,37 @@ impl RegistryClient {
         {
             return Ok(());
         }
+        let temp = self.download_blob(reference, descriptor).await?;
+        self.store
+            .install_blob_file(temp, &descriptor.digest, descriptor.size)
+    }
+
+    // A remote layer may never have been unpacked. Check existing bytes
+    // before sending them to another repository. A cache miss is hashed
+    // once as it arrives and atomically replaces any damaged file.
+    async fn prepare_upload_layer(&self, source: &ImageRef, layer: &Layer) -> Result<()> {
+        self.store.pin_blob(&layer.digest)?;
+        let path = self.store.blob_path(&layer.digest);
+        if self.store.blob_exists(layer) {
+            let cached = layer.clone();
+            let file = path.clone();
+            if tokio::task::spawn_blocking(move || cached.matches_file(&file))
+                .await
+                .map_err(|e| BuildError::new(format!("verify upload layer: {e}")))?
+            {
+                return Ok(());
+            }
+        }
+        let temp = self.download_blob(source, &Descriptor::from(layer)).await?;
+        temp.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    async fn download_blob(
+        &self,
+        reference: &ImageRef,
+        descriptor: &Descriptor,
+    ) -> Result<NamedTempFile> {
         let _slot = self
             .downloads
             .acquire()
@@ -626,9 +660,7 @@ impl RegistryClient {
                 descriptor.digest
             )));
         }
-        self.store
-            .install_blob_file(temp, &descriptor.digest, descriptor.size)?;
-        Ok(())
+        Ok(temp)
     }
 
     async fn get_auth(
@@ -1238,8 +1270,7 @@ impl RegistryClient {
             .map_err(|_| BuildError::new("invalid registry upload location"))?;
         target.query_pairs_mut().append_pair("digest", digest);
         if let Some((source, layer)) = source {
-            self.ensure_layers(source, std::slice::from_ref(layer))
-                .await?;
+            self.prepare_upload_layer(source, layer).await?;
         }
         let response = if target.origin() == upload_url.origin() {
             self.push_request(
@@ -1731,6 +1762,33 @@ mod tests {
                 .files
                 .contains_key("/v2/broken/manifests/out")
         );
+    }
+
+    #[tokio::test]
+    async fn upload_fallback_repairs_same_size_cache_damage_before_sending() {
+        let f = Fixture::new("").await;
+        let opts = f.options("transfer", "LABEL build=one");
+        let local = build(opts.clone()).await.unwrap();
+        let layer = &local.layers[0];
+        let path = local.blob_path(&layer.digest);
+        let original = fs::read(&path).unwrap();
+        let mut damaged = original.clone();
+        damaged[0] ^= 1;
+        fs::write(&path, &damaged).unwrap();
+        {
+            let mut data = f.data.lock().unwrap();
+            data.mount_status = Some(202);
+            data.requests.clear();
+        }
+        build_and_push(opts.clone(), &f.dest("repair"))
+            .await
+            .unwrap();
+        assert_eq!(f.downloads(), 1);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let uploaded = format!("/v2/repair/blobs/{}", layer.digest);
+        assert_eq!(f.data.lock().unwrap().files[&uploaded], original);
+        build_and_push(opts, &f.dest("reuse")).await.unwrap();
+        assert_eq!(f.downloads(), 1);
     }
 
     #[tokio::test]

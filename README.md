@@ -75,6 +75,31 @@ You can also use `--docker-tar FILE` or `--push REGISTRY/NAME:TAG`. Add `--load`
 
 Use UTF-8 filenames in the build context. A COPY walk reports an unsupported name with its raw bytes escaped. Keep inputs stable during the build. A directory edit can require a second read on a cache miss, and Masu rejects the result if those reads disagree.
 
+### Push an image
+
+For a file that can be installed independently of the base filesystem, use `COPY --link` with an explicit destination. For example, this Dockerfile adds a configuration file to an existing service image.
+
+```dockerfile
+FROM registry.example.com/team/base:v1
+COPY --link config.toml /app/config.toml
+```
+
+```sh
+masu build . --push registry.example.com/team/service:v2
+```
+
+Masu reads the base manifest and config and asks the registry to reuse each base layer. If a layer is missing in the destination repository, Masu tries a server-side mount within the same registry. For different registries or an unavailable mount, Masu verifies and uploads the missing layer. Use `--pull` to refresh a cached base tag.
+
+`COPY --link` builds its destination in an empty layer. It creates parent directories and can replace symlinks. Use ordinary `COPY` to follow destination symlinks or detect existing directories. Instructions that need files from the base, including named `--chown` lookups, can trigger downloads. Adding `--load` or a local export requires a complete local image.
+
+To publish an OCI index, supply both platforms in one push-only build.
+
+```sh
+masu build . --platform linux/amd64,linux/arm64 --push registry.example.com/team/service:v2
+```
+
+The base must support each target. For architecture-specific files, declare `ARG TARGETARCH` after `FROM` and copy the corresponding artifact. Any `RUN` commands must be executable on the build host. Masu updates the tag after both builds succeed and prints the published digest to stdout.
+
 ## Run containers
 
 Masu pulls missing images on the first run. Ports bind to loopback. Try nginx on `localhost:8080`.
