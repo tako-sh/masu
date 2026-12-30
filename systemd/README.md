@@ -50,6 +50,8 @@ roka run --rm alpine:latest echo hello
 
 `roka doctor` reports all checks and exits with status 1 if any fail. It checks for host helpers and the TUN device, runs the same umoci version check as the unpacker, reads the live anchor's ID maps and delegated controllers, and checks the supervisor's CLI protocol. It never pulls an image or starts a container. The final command above exercises the full launch path. For a supervisor-only check, use `roka-runtime runtime-ctl check`.
 
+If `roka doctor` reports quarantined tasks, use `journalctl --user -u roka-runtime.service -b` to find the recovery error for each listed task ID. Roka reserves their names and suspends image and installation collection until it can reconcile their state. Resolve the reported cause, restart only the supervisor with `systemctl --user restart roka-runtime.service`, then check `roka doctor` and `roka ps -a` again. Preserve task records while a worker may still be running.
+
 Use `loginctl enable-linger "$USER"` if workloads need to stay up after logout. The namespace anchor retains workload scopes and network namespaces across supervisor restarts. Restart only `roka-runtime.service` when testing supervisor recovery. Stopping the anchor disrupts running containers.
 
 When upgrading, install `roka`, `roka-runtime` and `roka-run` together. Refresh the unit files and run `systemctl --user daemon-reload`. The new, lighter anchor takes effect on the next clean start. Run `systemctl --user restart roka-runtime.service` so the supervisor and its launch workers use the same version as the CLI.

@@ -80,6 +80,14 @@ You can also use `--docker-tar FILE` or `--push REGISTRY/NAME:TAG`. Add `--load`
 
 Use UTF-8 filenames in the build context. A COPY walk reports an unsupported name with its raw bytes escaped. Keep inputs stable during the build. For a local directory COPY, Roka can rebuild an edited layer in one source pass by recovering the unchanged beginning of the tar from the previous layer. It verifies those bytes against the current input. If it needs a second read, both reads must agree.
 
+### Dockerfile support
+
+Roka supports multi-stage builds with `FROM`, `ARG`, `ENV`, `WORKDIR`, `RUN`, `COPY` and local `ADD`. It handles image configuration through `CMD`, `ENTRYPOINT`, `SHELL`, `USER`, `LABEL`, `EXPOSE`, `VOLUME`, `STOPSIGNAL`, `HEALTHCHECK` and `ONBUILD`. Each instruction supports a subset of Dockerfile options.
+
+- Use one literal source for `COPY --from` or a `RUN` mount's `from=` option. To parameterize a base, expand an argument in `FROM`, name the stage and copy from that name.
+- When several inputs write the same file in one instruction, the last source wins. This includes repeated inputs and local tar archives expanded by `ADD`.
+- Remote `ADD`, SSH mounts and `COPY --parents` or `--exclude` are unsupported.
+
 ### Push an image
 
 For a file that can be installed independently of the base filesystem, use `COPY --link` with an explicit destination. For example, this Dockerfile adds a configuration file to an existing service image.

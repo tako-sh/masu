@@ -42,10 +42,14 @@ test "$(export_image --no-cache)" = "$edited"
 
 # Guarded removal cannot stop a live process or make its name available.
 roka run -d --name held "$probe" /probe hold
+roka ps | grep -Eq ' held +running '
+roka image prune | grep -F 'Dry run.'
 if roka rm held 2>"$work/error"; then exit 1; fi
 grep -q 'stop the container' "$work/error"
 roka exec held /probe | grep -Eq '^[0-9]+$'
 roka stop -t 1 held
+roka ps -a | grep -Eq ' held +exited '
+if roka ps | grep -Eq ' held '; then exit 1; fi
 roka start held
 roka exec held /probe | grep -Eq '^[0-9]+$'
 roka stop -t 1 held
