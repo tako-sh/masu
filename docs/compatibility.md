@@ -14,6 +14,8 @@ Each fixture builds from a public multi-architecture image, builds again using t
 
 These checks cover the specific Dockerfiles in the table. They do not cover arbitrary dependencies, cross-compilation, external package installations, Compose files or macOS. The base tags can move. The first build refreshes each tag with `--pull`. All `RUN` instructions execute with `--network none`.
 
+The workflow also runs [PostgreSQL 16](../tests/database.sh) on a named bridge. A separate client resolves the database alias and inserts a record. The test removes the server, starts another with the same volume, reads the record through a fresh client and removes the volume. Database ports stay private. Run `bash tests/database.sh` separately to check this path.
+
 ## Reproduce locally
 
 Set up the [Linux runtime](../systemd/README.md#install) and install Bash and curl 7.71 or later. From the repository root, run all fixtures or choose one by directory name.
