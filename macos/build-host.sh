@@ -8,7 +8,7 @@ cargo build --release --locked -p masu --bin masu --target "$target"
 mkdir -p dist
 install -m755 "target/$target/release/masu" dist/masu
 swiftc -target "arm64-apple-macosx$MACOSX_DEPLOYMENT_TARGET" -swift-version 5 -O \
-    -framework Virtualization macos/VM.swift -o dist/masu-vm
+    -import-objc-header macos/Transport.h -framework Virtualization macos/VM.swift -o dist/masu-vm
 codesign --force --sign - dist/masu
 codesign --force --sign - --entitlements macos/entitlements.plist dist/masu-vm
 for exe in dist/masu dist/masu-vm; do

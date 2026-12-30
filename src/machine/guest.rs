@@ -84,6 +84,7 @@ async fn execute(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
     if matches!(cmd, Command::Build(_)) {
         return build(stream, cmd).await;
     }
+    let refresh = changes_ports(&cmd);
     let foreground = matches!(&cmd, Command::Run(args) if !args.detach);
     let (mut stdout, out) = tokio::io::duplex(16384);
     let (mut stderr, err) = tokio::io::duplex(16384);
@@ -144,13 +145,39 @@ async fn execute(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
             1
         }
     };
-    frame(&mut stream, EXIT, &[code]).await
+    frame(&mut stream, EXIT, &[code]).await?;
+    // The host requests a fresh port snapshot after taking its publication
+    // lock. Reuse this socket and never replay the completed command.
+    if refresh
+        && matches!(
+            timeout(Duration::from_secs(5), stream.read_u8()).await,
+            Ok(Ok(READ_PORTS))
+        )
+    {
+        send(&mut stream, &state().await?).await?;
+    }
+    Ok(())
+}
+
+fn memory() -> io::Result<GuestMemory> {
+    let info = std::fs::read_to_string("/proc/meminfo")?;
+    let kib = |key: &str| -> io::Result<u64> {
+        info.lines()
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(|s| s.split_whitespace().next()?.parse().ok())
+            .ok_or_else(|| Error::other("missing guest memory metrics"))
+    };
+    Ok(GuestMemory {
+        total_kib: kib("MemTotal:")?,
+        available_kib: kib("MemAvailable:")?,
+    })
 }
 
 async fn handle(mut stream: UnixStream) -> io::Result<()> {
     match timeout(Duration::from_secs(15), receive(&mut stream)).await?? {
         Request::Execute(command) => execute(stream, *command).await,
         Request::State => send(&mut stream, &state().await?).await,
+        Request::Memory => send(&mut stream, &(memory()?, state().await?.containers)).await,
         Request::Forward(port) => {
             let mut proxy = masu_oci::client::forward_port(port)
                 .await
@@ -238,6 +265,12 @@ pub(super) async fn serve() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_observation_needs_no_container() {
+        let sample = memory().unwrap();
+        assert!(sample.total_kib > 0 && sample.available_kib <= sample.total_kib);
+    }
 
     #[tokio::test]
     async fn agent_replies_to_failed_commands_and_keeps_stderr_separate() {

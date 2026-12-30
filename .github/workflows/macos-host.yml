@@ -3,7 +3,7 @@ on:
   workflow_call:
   pull_request:
     branches: [master]
-    paths: [macos/VM.swift, macos/build-host.sh, macos/entitlements.plist, src/**, Cargo.toml, Cargo.lock, .github/workflows/macos-host.yml]
+    paths: [macos/VM.swift, macos/Transport.h, macos/build-host.sh, macos/benchmark.py, macos/test-benchmark.py, macos/entitlements.plist, src/**, Cargo.toml, Cargo.lock, .github/workflows/macos-host.yml]
 permissions:
   contents: read
 jobs:
@@ -20,6 +20,7 @@ jobs:
           rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
           rustup default stable
           bash macos/build-host.sh
+          python3 macos/test-benchmark.py
           cargo test -p masu --bin masu --locked
           tar -C dist -czf host.tgz masu masu-vm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

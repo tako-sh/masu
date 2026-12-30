@@ -23,6 +23,7 @@ pub(crate) enum Action {
 enum Request {
     Execute(Box<Command>),
     State,
+    Memory,
     Forward(u16),
 }
 
@@ -32,6 +33,18 @@ struct State {
     ports: Vec<u16>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct GuestMemory {
+    total_kib: u64,
+    available_kib: u64,
+}
+
+fn changes_ports(cmd: &Command) -> bool {
+    matches!(cmd, Command::Run(args) if !args.publish.is_empty())
+        || matches!(cmd, Command::Rm { .. })
+}
+
+const READ_PORTS: u8 = 4;
 const MAX_FRAME: usize = 1024 * 1024;
 const STDOUT: u8 = 1;
 const STDERR: u8 = 2;

@@ -26,7 +26,7 @@ def payload(reader):
     return data
 
 
-def command(args):
+def command(args, expected_ports=None):
     out, err = bytearray(), bytearray()
     with connect({"Execute": args}) as sock, sock.makefile("rb") as reader:
         while True:
@@ -38,6 +38,9 @@ def command(args):
             elif kind == b"\x03":
                 if payload(reader) != b"\0":
                     raise RuntimeError(err.decode())
+                if expected_ports is not None:
+                    sock.sendall(b"\x04")
+                    assert json.loads(payload(reader))["ports"] == expected_ports
                 return out
             else:
                 raise RuntimeError(f"Guest stream ended early: {err!r}")
@@ -45,6 +48,10 @@ def command(args):
 
 with connect("State") as sock, sock.makefile("rb") as reader:
     assert json.loads(payload(reader)) == {"containers": 0, "ports": []}
+with connect("Memory") as sock, sock.makefile("rb") as reader:
+    mem, count = json.loads(payload(reader))
+    assert count == 0
+    assert 0 < mem["available_kib"] <= mem["total_kib"]
 assert b"PORTS" in command({"Ps": {"all": False}})
 run = dict(detach=False, rm=True, name=None, publish=[], env=[], user=None, memory=None,
            cpus=None, read_only=False, image="probe", command=[])
@@ -74,7 +81,7 @@ with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as slow:
 # Test a live port end-to-end, including removal of the forwarding lease.
 web = dict(run, detach=True, rm=False, name="web", publish=[[18081, 8080]],
            command=["/probe", "ready"])
-assert len(command({"Run": web}).strip()) == 64
+assert len(command({"Run": web}, [18081]).strip()) == 64
 assert command({"Exec": {"container": "web", "command": ["/probe"]}}).strip().isdigit()
 with connect("State") as sock, sock.makefile("rb") as reader:
     assert json.loads(payload(reader)) == {"containers": 1, "ports": [18081]}
@@ -82,7 +89,7 @@ with connect({"Forward": 18081}) as sock, sock.makefile("rb") as reader:
     sock.sendall(b"GET / HTTP/1.0\r\n\r\n")
     assert reader.read().endswith(b"ready")
 command({"Stop": {"container": "web", "time": 1}})
-command({"Rm": {"container": "web"}})
+command({"Rm": {"container": "web"}}, [])
 with connect("State") as sock, sock.makefile("rb") as reader:
     assert json.loads(payload(reader)) == {"containers": 0, "ports": []}
 with connect({"Forward": 18081}) as sock:

@@ -21,10 +21,12 @@ Three Ubuntu x86-64 VMs each preload the same local static probe. Masu and Podma
 
 After measuring, the first VM runs concurrent short commands twice with the same names and checks each exit code, stdout and stderr. It also checks isolation, DNS, port forwarding across a supervisor restart and immediate port reuse. A final test holds a network namespace open past removal, verifies that its link is down and checks that Linux reclaims the pair when the holder exits. These checks are outside the timed samples.
 
-The [Apple Silicon preview](../macos#measure-on-your-mac) has a separate benchmark that measures VM boot and end-to-end command latency from the Mac.
-
 ## Linux memory
 
 Each engine gets three separate VMs. After a warmup, measure at 0, 1, 10 and 50 sleeping containers. Wait five seconds at each count, then collect five readings one second apart. Report the median of the three per-VM medians. Sum proportional resident memory from Linux smaps_rollup for daemons, shims and helpers. Record application probes separately. Kernel allocations and unmapped filesystem cache are excluded.
 
 The containers start sequentially. A separate after-burst measurement keeps all 50 alive while four additional containers start and exit, then measures engine RAM again after five seconds. Concurrent starts and removals can keep up to four launch workers resident. These steady-state readings also exclude peak memory during builds. The builder stages up to 8 MiB of each `COPY` tar in memory and spills larger layers to disk.
+
+## macOS
+
+The [Apple Silicon benchmark](../macos#measure-on-your-mac) records host-side latency in milliseconds and guest memory and host process RSS in MiB. Results are separate from Linux engine PSS. Run it locally with `python3 benchmark.py > benchmarks-macos.json` in the extracted preview, or select the optional hardware job in the macOS preview workflow.

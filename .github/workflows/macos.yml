@@ -1,6 +1,11 @@
 name: macOS preview
 on:
   workflow_dispatch:
+    inputs:
+      benchmark:
+        description: Also measure on a dedicated Apple Silicon runner labelled masu-bench
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -48,6 +53,7 @@ jobs:
           mkdir -p masu-macos-arm64/guest
           tar -C masu-macos-arm64 -xzf host.tgz
           tar -C masu-macos-arm64/guest -xzf guest.tgz
+          echo "$GITHUB_SHA" > masu-macos-arm64/revision
           install -m644 LICENSE macos/{README.md,smoke.sh,benchmark.py} masu-macos-arm64/
           test -x masu-macos-arm64/masu
           test -x masu-macos-arm64/masu-vm
@@ -60,3 +66,27 @@ jobs:
           path: masu-macos-arm64.tar.gz*
           compression-level: 0
           overwrite: true
+
+  benchmark:
+    if: inputs.benchmark && github.ref == 'refs/heads/master'
+    needs: package
+    runs-on: [self-hosted, macOS, ARM64, masu-bench]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: masu-macos-arm64
+          path: preview
+      - name: Measure VM memory and command latency on Apple Silicon
+        working-directory: preview
+        run: |
+          shasum -a 256 -c masu-macos-arm64.tar.gz.sha256
+          tar -xzf masu-macos-arm64.tar.gz
+          cd masu-macos-arm64
+          test "$(cat revision)" = "$GITHUB_SHA"
+          python3 benchmark.py > "$RUNNER_TEMP/benchmarks-macos.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmarks-macos
+          path: ${{ runner.temp }}/benchmarks-macos.json
+          if-no-files-found: error

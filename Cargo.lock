@@ -947,6 +947,7 @@ dependencies = [
  "libc",
  "masu-builder",
  "masu-oci",
+ "rustix",
  "serde",
  "serde_json",
  "tar",

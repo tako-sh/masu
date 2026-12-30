@@ -24,6 +24,7 @@ const IDLE: Duration = Duration::from_secs(300);
 const BOOT: Duration = Duration::from_secs(90);
 const SUBMIT: u8 = 1;
 const STOP: u8 = 2;
+const MEMORY: u8 = 3;
 
 fn directory() -> io::Result<PathBuf> {
     let home = PathBuf::from(env::var_os("HOME").ok_or_else(|| Error::other("missing HOME"))?);
@@ -215,23 +216,83 @@ async fn display(
     }
 }
 
-// Swift owns the VZ instance. The first message leases a read-only directory
-// to this connection only. Wait for a connected vsock before sending any
-// command. Never retry a mutation after sending it.
-async fn channel(share: Option<(&str, &Path)>) -> io::Result<UnixStream> {
-    let mut transport = UnixStream::connect("vz.sock").await?;
-    send(&mut transport, &share).await?;
-    if transport.read_u8().await? != 1 {
-        return Err(Error::other("guest unavailable"));
+// The local socket is the lifetime of the VZ connection and optional share.
+// Drop the data socket first. Never retry a mutation after handing it off.
+struct Channel {
+    stream: UnixStream,
+    _lease: UnixStream,
+}
+
+async fn accept_channel(lease: UnixStream) -> io::Result<Channel> {
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, recvmsg};
+    let fd = lease
+        .async_io(tokio::io::Interest::READABLE, || {
+            let mut tag = [0u8];
+            let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = RecvAncillaryBuffer::new(&mut space);
+            let reply = recvmsg(
+                &lease,
+                &mut [io::IoSliceMut::new(&mut tag)],
+                &mut control,
+                RecvFlags::empty(),
+            )?;
+            if reply.bytes != 1 || tag != [1] || reply.flags.contains(ReturnFlags::CTRUNC) {
+                return Err(Error::other("guest unavailable"));
+            }
+            let mut messages = control.drain();
+            let Some(RecvAncillaryMessage::ScmRights(mut sockets)) = messages.next() else {
+                return Err(Error::other("missing guest socket"));
+            };
+            let fd = sockets
+                .next()
+                .ok_or_else(|| Error::other("missing guest socket"))?;
+            if sockets.next().is_some() || messages.next().is_some() {
+                return Err(Error::other("unexpected guest sockets"));
+            }
+            Ok(fd)
+        })
+        .await?;
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+    let stream = std::os::unix::net::UnixStream::from(fd);
+    stream.set_nonblocking(true)?;
+    Ok(Channel {
+        stream: UnixStream::from_std(stream)?,
+        _lease: lease,
+    })
+}
+
+async fn channel(request: impl Serialize) -> io::Result<Channel> {
+    let mut lease = UnixStream::connect("vz.sock").await?;
+    send(&mut lease, &request).await?;
+    accept_channel(lease).await
+}
+
+async fn machine_metrics() -> io::Result<(GuestMemory, usize)> {
+    timeout(Duration::from_secs(5), async {
+        let mut transport = channel(["metrics"]).await?;
+        send(&mut transport.stream, &Request::Memory).await?;
+        receive(&mut transport.stream).await
+    })
+    .await?
+}
+
+// Reclaim only an empty, lightly loaded guest. Its next command restores
+// the full target before connecting. A failed check leaves memory unchanged.
+async fn reclaim_idle() -> io::Result<()> {
+    let (sample, count) = machine_metrics().await?;
+    if count == 0 && sample.total_kib.saturating_sub(sample.available_kib) < 512 * 1024 {
+        let mut helper = UnixStream::connect("vz.sock").await?;
+        send(&mut helper, &["reclaim"]).await?;
+        helper.readable().await?;
     }
-    Ok(transport)
+    Ok(())
 }
 
 async fn state() -> io::Result<State> {
     timeout(Duration::from_secs(5), async {
-        let mut transport = channel(None).await?;
-        send(&mut transport, &Request::State).await?;
-        receive(&mut transport).await
+        let mut transport = channel(()).await?;
+        send(&mut transport.stream, &Request::State).await?;
+        receive(&mut transport.stream).await
     })
     .await?
 }
@@ -244,9 +305,9 @@ async fn forward(listener: TcpListener, port: u16) {
         };
         tokio::spawn(async move {
             let _permit = permit;
-            let mut guest = channel(None).await?;
-            send(&mut guest, &Request::Forward(port)).await?;
-            tokio::io::copy_bidirectional(&mut tcp, &mut guest).await
+            let mut guest = channel(()).await?;
+            send(&mut guest.stream, &Request::Forward(port)).await?;
+            tokio::io::copy_bidirectional(&mut tcp, &mut guest.stream).await
         });
     }
 }
@@ -317,14 +378,14 @@ async fn submit(client: &mut UnixStream, ports: &Mutex<Ports>) -> io::Result<()>
         Command::Run(args) => args.publish.iter().map(|p| p.0).collect(),
         _ => vec![],
     };
-    let refresh = !published.is_empty() || matches!(cmd, Command::Rm { .. });
+    let refresh = changes_ports(&cmd);
     if !published.is_empty() {
         ports.lock().await.reserve(&published).await?;
     }
     let result: io::Result<Vec<u8>> = async {
-        send(&mut guest, &Request::Execute(Box::new(cmd))).await?;
+        send(&mut guest.stream, &Request::Execute(Box::new(cmd))).await?;
         let (mut input, mut output) = client.split();
-        let (mut reader, mut writer) = guest.split();
+        let (mut reader, mut writer) = guest.stream.split();
         let mut interrupt = [0];
         loop {
             tokio::select! {
@@ -347,8 +408,22 @@ async fn submit(client: &mut UnixStream, ports: &Mutex<Ports>) -> io::Result<()>
         for p in published {
             ports.pending.remove(&p);
         }
-        if let Ok(status) = state().await {
-            ports.reconcile(&status);
+        let snapshot = timeout(Duration::from_secs(5), async {
+            if result.is_err() {
+                return Err(Error::other("lost command stream"));
+            }
+            guest.stream.write_u8(READ_PORTS).await?;
+            receive::<State>(&mut guest.stream).await
+        })
+        .await;
+        match snapshot {
+            Ok(Ok(status)) => ports.reconcile(&status),
+            _ => {
+                drop(guest);
+                if let Ok(status) = state().await {
+                    ports.reconcile(&status);
+                }
+            }
         }
     }
     frame(client, EXIT, &result?).await
@@ -361,26 +436,46 @@ fn listener(path: &str) -> io::Result<UnixListener> {
     UnixListener::bind(path)
 }
 
-async fn control() -> io::Result<Option<UnixStream>> {
+async fn handshake(mut client: UnixStream) -> io::Result<(u8, UnixStream)> {
+    let kind = timeout(Duration::from_secs(2), client.read_u8()).await??;
+    Ok((kind, client))
+}
+
+async fn control(helper_pid: u32) -> io::Result<Option<UnixStream>> {
     let listener = listener("control.sock")?;
     let ports = Arc::new(Mutex::new(Ports::default()));
     let mut clients = JoinSet::new();
+    let mut handshakes = JoinSet::new();
     let mut last = Instant::now();
+    let mut tried_reclaim = false;
     loop {
         tokio::select! {
-            Some(_) = clients.join_next() => last=Instant::now(),
-            incoming = listener.accept() => {
-                let (mut client,_)=incoming?;
-                last=Instant::now();
-                match timeout(Duration::from_secs(2),client.read_u8()).await {
-                    Ok(Ok(STOP)) => {
+            Some(_) = clients.join_next(), if !clients.is_empty() => {
+                last = Instant::now();
+                tried_reclaim = false;
+            }
+            incoming = listener.accept(), if handshakes.len() < 64 && clients.len() < 256 => {
+                let (client,_) = incoming?;
+                handshakes.spawn(handshake(client));
+            }
+            Some(result) = handshakes.join_next(), if !handshakes.is_empty() => {
+                let Ok(Ok((kind, mut client))) = result else { continue };
+                match kind {
+                    STOP => {
                         while clients.try_join_next().is_some() {}
-                        if clients.is_empty() && state().await.is_ok_and(|s|s.containers == 0) {
+                        if clients.is_empty() && handshakes.is_empty() && state().await.is_ok_and(|s|s.containers == 0) {
                             return Ok(Some(client));
                         }
-                        send(&mut client,&"machine in use, finish commands and remove containers first").await?;
+                        let _ = send(&mut client,&"machine in use, finish commands and remove containers first").await;
                     }
-                    Ok(Ok(SUBMIT)) => {
+                    MEMORY => {
+                        // Read-only benchmark samples must not wake an idle
+                        // balloon or keep the machine from shutting down.
+                        if let Ok((sample, count)) = machine_metrics().await {
+                            let _ = send(&mut client, &(std::process::id(), helper_pid, sample, count)).await;
+                        }
+                    }
+                    SUBMIT => {
                         let ports=ports.clone();
                         clients.spawn(async move {
                             if let Err(error)=submit(&mut client,&ports).await {
@@ -392,9 +487,12 @@ async fn control() -> io::Result<Option<UnixStream>> {
                     _ => {}
                 }
             }
-            _ = sleep(Duration::from_secs(10)), if clients.is_empty() => {
-                if last.elapsed() >= IDLE && state().await.is_ok_and(|s|s.containers==0) {
-                    return Ok(None);
+            _ = sleep(Duration::from_secs(10)), if clients.is_empty() && handshakes.is_empty() => {
+                if last.elapsed() >= IDLE {
+                    if state().await.is_ok_and(|s|s.containers==0) { return Ok(None); }
+                } else if !tried_reclaim && last.elapsed() >= Duration::from_secs(30) {
+                    tried_reclaim = true;
+                    let _ = timeout(Duration::from_secs(5), reclaim_idle()).await;
                 }
             }
         }
@@ -425,6 +523,7 @@ pub(super) async fn serve() -> io::Result<()> {
         .stdout(Stdio::from(lock.try_clone()?))
         .kill_on_drop(true)
         .spawn()?;
+    let helper_pid = vm.id().ok_or_else(|| Error::other("VM helper exited"))?;
     let ready = async {
         timeout(BOOT, async {
             while state().await.is_err() {
@@ -432,7 +531,7 @@ pub(super) async fn serve() -> io::Result<()> {
             }
         })
         .await?;
-        control().await
+        control(helper_pid).await
     };
     let stop = tokio::select! {
         status=vm.wait()=>return Err(Error::other(format!("VM stopped unexpectedly: {}",status?))),
@@ -463,6 +562,61 @@ mod tests {
     use super::*;
     use crate::Cli;
     use clap::Parser;
+
+    #[tokio::test]
+    async fn direct_socket_tracks_its_share_lease_and_half_close() {
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+        use std::os::fd::AsFd;
+        let (mut swift, lease) = UnixStream::pair().unwrap();
+        let (guest, mut peer) = UnixStream::pair().unwrap();
+        let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        let fds = [guest.as_fd()];
+        assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
+        sendmsg(
+            &swift,
+            &[io::IoSlice::new(&[1])],
+            &mut control,
+            SendFlags::empty(),
+        )
+        .unwrap();
+        let mut channel = accept_channel(lease).await.unwrap();
+        assert_eq!(
+            swift.try_read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        channel.stream.write_all(b"request").await.unwrap();
+        channel.stream.shutdown().await.unwrap();
+        let mut payload = Vec::new();
+        peer.read_to_end(&mut payload).await.unwrap();
+        assert_eq!(payload, b"request");
+        peer.write_all(&[42]).await.unwrap();
+        assert_eq!(channel.stream.read_u8().await.unwrap(), 42);
+        drop(channel);
+        assert_eq!(swift.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_handshake_without_a_socket() {
+        let (mut swift, lease) = UnixStream::pair().unwrap();
+        swift.write_all(&[1]).await.unwrap();
+        assert!(accept_channel(lease).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn slow_handshake_cannot_block_a_ready_client() {
+        let (_slow, first) = UnixStream::pair().unwrap();
+        let (mut client, second) = UnixStream::pair().unwrap();
+        let mut pending = JoinSet::new();
+        pending.spawn(handshake(first));
+        pending.spawn(handshake(second));
+        client.write_u8(SUBMIT).await.unwrap();
+        let next = timeout(Duration::from_secs(1), pending.join_next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.unwrap().unwrap().0, SUBMIT);
+    }
 
     #[test]
     fn shares_only_the_build_context() {

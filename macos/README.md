@@ -22,7 +22,7 @@ Keep `masu`, `masu-vm` and `guest/` together. From your project, try `masu build
 
 - `masu machine status` checks the controller without starting it. `masu machine start` boots it ahead of time.
 - `masu machine stop` asks Linux to shut down. Remove stopped containers first. Their records are boot-local, so Masu keeps the VM alive while any container or command exists. An empty machine shuts down after five minutes.
-- The VM has up to four CPUs and 2 GiB of RAM. Images and build cache live on a 32 GiB sparse ext4 disk at `~/.masu/data.img`. The OS disk is replaced at boot. Stop the machine before upgrading the bundle. Check `~/.masu/machine.log` for boot errors.
+- The VM has up to four CPUs and a 2 GiB memory target. After 30 idle seconds with no containers and less than 512 MiB in use, Masu asks the guest to return 1 GiB to macOS. The next command restores the full target. Images and build cache live on a 32 GiB sparse ext4 disk at `~/.masu/data.img`. The OS disk is replaced at boot. Stop the machine before upgrading the bundle. Check `~/.masu/machine.log` for boot errors.
 
 The preview runs ARM64 images. Builds share the selected project folder read-only over VirtioFS while the command runs. Choose a project directory that contains only files you trust the guest to read. Use a Dockerfile inside it. Host-side archive exports and custom store paths are unavailable. The VM has its own registry settings. Commands use a private socket and vsock, with no SSH server or network control endpoint.
 
@@ -36,6 +36,9 @@ On a supported Mac, run `bash smoke.sh` from the extracted bundle. The test uses
 
 ## Measure on your Mac
 
-From the extracted bundle, run `python3 benchmark.py > mac.json`. The benchmark sets up a separate VM in a temporary home, pulls Alpine and measures first boot, three subsequent boots and 20 warm trials per command. It removes the VM after shutdown. Each result includes the raw samples, median and p95 in milliseconds.
+Run `python3 benchmark.py > benchmarks-macos.json` inside the unpacked bundle. Use `--suite timing` or `--suite memory` for a shorter run. The benchmark creates a disposable VM, pulls Alpine, and removes the VM after shutdown.
 
-The Mac clock measures CLI launch to the first byte of output and to exit after cleanup. This includes the VM bridge and log delivery. Linux measures startup inside the container, so compare Mac runs on the same machine. The four-container burst, `exec` and cached 4 MiB `COPY` also use the Mac clock. Pull time is excluded.
+- `timing_ms` includes first boot, three subsequent boots and 20 warm trials of first output, full run and cleanup, four concurrent runs, exec and a cached 4 MiB copy. All clocks run on the Mac. First output includes the VM bridge and log delivery. Linux startup uses the first clock read in the container.
+- `memory_mib` samples 0, 1, 10 and 50 sleeping containers, a four-command burst with 50 still running, and the empty VM after the idle reclaim window. Each phase reports five readings, the median and p95. Guest usage is Linux MemTotal minus MemAvailable, including apps. Host RSS covers the controller and helper. The separate VM service RSS is reported only when one new service is identifiable. These figures overlap and should never be added together.
+
+For automated measurements, opt in on the manual macOS preview workflow on master. The benchmark job needs a dedicated Apple Silicon runner labelled `masu-bench` with hardware virtualization. Use a disposable runner restricted to trusted workflows. Download `benchmarks-macos` for the JSON. Regular preview builds need no dedicated runner.

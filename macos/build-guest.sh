@@ -65,7 +65,7 @@ systemctl --root="$root" enable systemd-networkd systemd-resolved
 ln -sf /run/systemd/resolve/resolv.conf "$root/etc/resolv.conf"
 echo masu >"$root/etc/hostname"
 # VirtioFS and vsock are loaded independently of block and network I/O.
-printf 'virtiofs\nvmw_vsock_virtio_transport\n' >"$root/etc/modules-load.d/masu.conf"
+printf 'virtiofs\nvmw_vsock_virtio_transport\nvirtio_balloon\n' >"$root/etc/modules-load.d/masu.conf"
 echo 'masu /mnt/masu virtiofs ro,nodev,nosuid,noexec,nofail 0 0' >>"$root/etc/fstab"
 kernel=$(find "$root/boot" -name 'vmlinuz-*' -print -quit)
 if gzip -t "$kernel" 2>/dev/null; then

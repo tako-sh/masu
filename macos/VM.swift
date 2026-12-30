@@ -13,31 +13,6 @@ func blocking(_ fd: Int32) {
     _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)
 }
 
-func sendAll(_ fd: Int32, _ data: UnsafeRawBufferPointer) -> Bool {
-    var offset = 0
-    while offset < data.count {
-        let n = Darwin.write(fd, data.baseAddress!.advanced(by: offset), data.count - offset)
-        if n < 0 && errno == EINTR { continue }
-        if n <= 0 { return false }
-        offset += n
-    }
-    return true
-}
-
-func pump(_ source: Int32, _ target: Int32) {
-    var data = [UInt8](repeating: 0, count: 64 * 1024)
-    defer { shutdown(target, SHUT_WR) }
-    while true {
-        let n = data.withUnsafeMutableBytes { Darwin.read(source, $0.baseAddress, $0.count) }
-        if n < 0 && errno == EINTR { continue }
-        if n <= 0 { break }
-        if !data[0..<n].withUnsafeBytes({ sendAll(target, $0) }) {
-            shutdown(source, SHUT_RD)
-            break
-        }
-    }
-}
-
 func readExact(_ fd: Int32, _ size: Int) throws -> Data {
     var data = Data(count: size)
     try data.withUnsafeMutableBytes { buffer in
@@ -58,7 +33,10 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
     let parent = DispatchSource.makeProcessSource(identifier: getppid(), eventMask: .exit, queue: .main)
     let terminate = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
     var shares: [String: VZSharedDirectory] = [:]
+    var connecting = 0
+    var leases: [Int32: DispatchSourceRead] = [:]
     var stopping = false
+    static let memory: UInt64 = 2 * 1024 * 1024 * 1024
 
     override init() {
         let root = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("guest")
@@ -69,7 +47,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         let config = VZVirtualMachineConfiguration()
         config.bootLoader = boot
         config.cpuCount = min(4, ProcessInfo.processInfo.activeProcessorCount)
-        config.memorySize = 2 * 1024 * 1024 * 1024
+        config.memorySize = Self.memory
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         config.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
         config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
@@ -148,7 +126,21 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         guard !stopping, let device = vm.socketDevices.first as? VZVirtioSocketDevice,
               let fs = vm.directorySharingDevices.first as? VZVirtioFileSystemDevice
         else { close(client); return }
-        if let args = request {
+        let balloon = vm.memoryBalloonDevices.first as? VZVirtioTraditionalMemoryBalloonDevice
+        if request == ["reclaim"] {
+            // Only a confirmed empty VM can be shrunk. A new command may
+            // have overtaken this request while the handshake was decoded.
+            if leases.isEmpty && connecting == 0 {
+                balloon?.targetVirtualMachineMemorySize = Self.memory / 2
+            }
+            close(client)
+            return
+        }
+        let observing = request == ["metrics"]
+        if !observing && balloon?.targetVirtualMachineMemorySize != Self.memory {
+            balloon?.targetVirtualMachineMemorySize = Self.memory
+        }
+        if let args = request, !observing {
             guard args.count == 2, args[0].hasPrefix("project-"), !args[0].contains("/"),
                   shares[args[0]] == nil else { close(client); return }
             shares[args[0]] = VZSharedDirectory(url: URL(fileURLWithPath: args[1]), readOnly: true)
@@ -156,21 +148,24 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         }
         let cleanup = {
             close(client)
-            if let args = request {
+            if let args = request, !observing {
                 self.shares.removeValue(forKey: args[0])
                 fs.share = VZMultipleDirectoryShare(directories: self.shares)
             }
         }
+        connecting += 1
         device.connect(toPort: 4050) { result in
-            guard case .success(let connection) = result else { cleanup(); return }
-            let guest = connection.fileDescriptor
-            blocking(guest)
-            var ready: UInt8 = 1
-            guard Darwin.write(client, &ready, 1) == 1 else { cleanup(); return }
-            let workers = DispatchGroup()
-            DispatchQueue.global().async(group: workers) { pump(client, guest) }
-            DispatchQueue.global().async(group: workers) { pump(guest, client) }
-            workers.notify(queue: .main) { withExtendedLifetime(connection, cleanup) }
+            self.connecting -= 1
+            guard case .success(let connection) = result,
+                  masu_pass_socket(client, connection.fileDescriptor) != 0
+            else { cleanup(); return }
+            // Rust performs nonblocking I/O directly on the socket. Keep the
+            // VZ connection and read-only share alive until its lease closes.
+            let lease = DispatchSource.makeReadSource(fileDescriptor: client, queue: .main)
+            lease.setEventHandler { self.leases.removeValue(forKey: client)?.cancel() }
+            lease.setCancelHandler { withExtendedLifetime(connection, cleanup) }
+            self.leases[client] = lease
+            lease.resume()
         }
     }
 }

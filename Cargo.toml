@@ -48,7 +48,11 @@ tempfile.workspace = true
 masu-oci.workspace = true
 masu-builder.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1.1", features = ["net"] }
+
 [dev-dependencies]
+rustix = { version = "1.1", features = ["net"] }
 zstd.workspace = true
 tar.workspace = true
 
