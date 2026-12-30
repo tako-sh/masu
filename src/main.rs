@@ -17,14 +17,11 @@ use std::process::ExitCode;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    roka_builder::enable_namespace_helper();
     #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "guest")))]
     if let Some(result) = machine::internal() {
         return finish(result);
-    }
-    #[cfg(target_os = "linux")]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__roka-builder-helper"))
-    {
-        roka_builder::helper_main();
     }
     let cli = Cli::parse();
     finish(execute(cli.command))

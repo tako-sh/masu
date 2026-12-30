@@ -6,6 +6,10 @@ repository.workspace = true
 version.workspace = true
 edition.workspace = true
 
+[[test]]
+name = "embedded_host"
+harness = false
+
 [dependencies]
 tokio.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }

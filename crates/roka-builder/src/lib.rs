@@ -5,6 +5,9 @@
 //! layers, and exports OCI layouts, Docker archives or release bundles.
 //! It has no Docker, BuildKit or daemon dependency.
 //!
+//! Applications embedding the Dockerfile builder can opt into rootless Linux
+//! user mappings by calling [`enable_namespace_helper`] at the start of `main`.
+//!
 //! Use [`ImageBuilder`] and [`LayerBuilder`] to assemble images directly from
 //! byte buffers, local files and directories. Both entry points support
 //! [`LayerCompression`] for new layers and registry-side base layer reuse.
@@ -45,7 +48,7 @@ mod unpack;
 
 pub use builder::{
     BuildOptions, BuiltImage, ImageBuilder, NamedBaseImage, NetworkMode, PushedImage, build,
-    build_and_push, build_and_push_platforms, helper_main, load_ignore,
+    build_and_push, build_and_push_platforms, enable_namespace_helper, helper_main, load_ignore,
 };
 pub use error::{BuildError, Result};
 pub use layer_builder::LayerBuilder;

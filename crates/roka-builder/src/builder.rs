@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -281,12 +282,43 @@ async fn prepare(opts: BuildOptions, push_only: bool) -> Result<PreparedImage> {
     Ok(prepared)
 }
 
-fn should_wrap_in_unshare() -> bool {
-    cfg!(target_os = "linux") && unsafe { libc::geteuid() } != 0
+const HELPER_COMMAND: &str = "__roka-builder-helper";
+static HELPER_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Opt this executable into rootless Linux builds with subordinate UID/GID mappings.
+///
+/// Call once at the start of `main`, before parsing arguments or starting an
+/// async runtime. On a helper invocation this runs the build and exits. On a
+/// normal invocation it enables re-execution of this same binary through
+/// `unshare` for subsequent Dockerfile builds. No helper binary is searched
+/// for on `PATH`. Other platforms ignore this call.
+///
+/// Without this opt-in, or when `unshare` cannot start the helper, builds run
+/// in process. A non-root caller may then lack the IDs needed by `RUN` as a
+/// non-root user.
+///
+/// ```no_run
+/// roka_builder::enable_namespace_helper();
+/// // Parse the application's arguments and start its runtime here.
+/// ```
+pub fn enable_namespace_helper() {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(HELPER_COMMAND)) {
+            helper_main();
+        }
+        HELPER_ENABLED.store(true, Ordering::Relaxed);
+    }
 }
 
-// Only re-exec our own CLI. Walking ancestor directories or looking for
-// helpers on PATH can hand build arguments and secrets to another binary.
+fn should_wrap_in_unshare() -> bool {
+    cfg!(target_os = "linux")
+        && HELPER_ENABLED.load(Ordering::Relaxed)
+        && unsafe { libc::geteuid() } != 0
+}
+
+// Only re-exec the host that opted in. Searching for a helper could hand
+// build arguments and secrets to another binary.
 async fn build_via_unshare_helper(
     opts: &BuildOptions,
     lease: &str,
@@ -294,9 +326,6 @@ async fn build_via_unshare_helper(
 ) -> Option<Result<PreparedImage>> {
     use std::process::Command;
     let executable = std::env::current_exe().ok()?;
-    if executable.file_name()? != "roka" {
-        return None;
-    }
     let dir = tempfile::Builder::new()
         .prefix("roka-builder-helper-")
         .tempdir()
@@ -315,7 +344,7 @@ async fn build_via_unshare_helper(
             "private",
         ])
         .arg(&executable)
-        .arg("__roka-builder-helper")
+        .arg(HELPER_COMMAND)
         .arg(&request_path)
         .arg(&response_path);
     if push_only {
@@ -347,11 +376,11 @@ async fn build_via_unshare_helper(
     Some(response.flatten())
 }
 
-/// Entry point for an internal helper process re-executed inside a user
-/// namespace. The CLI mains call this before initializing their own runtime.
+/// Run an internal helper request and exit. Applications should call
+/// [`enable_namespace_helper`] in `main` to opt in and dispatch requests.
 pub fn helper_main() -> ! {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("__roka-builder-helper")) {
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(HELPER_COMMAND)) {
         std::process::exit(2);
     }
     let request_path = match args.next() {
