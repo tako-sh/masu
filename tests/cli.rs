@@ -297,6 +297,10 @@ async fn auto_remove_distinguishes_unknown_exit_from_a_program_failure() {
             json!({"Err": "task observer disappeared"}),
             "task observer disappeared",
         ),
+        (
+            json!({"Err": "Roka runtime: observer refused"}),
+            "Roka runtime: observer refused",
+        ),
     ] {
         let mut cmd = cli(home);
         cmd.args(["run", "--rm", "example"]);
@@ -306,6 +310,11 @@ async fn auto_remove_distinguishes_unknown_exit_from_a_program_failure() {
                 json!({"Started": id})
             })
             .await;
+            // Only an interrupted transport should cause another Wait,
+            // regardless of the daemon's choice of diagnostic wording.
+            let (dropped, msg) = request(&socket).await;
+            assert_eq!(msg, json!({"Wait":id}));
+            drop(dropped);
             respond_raw(&socket, |msg| {
                 assert_eq!(msg, json!({"Wait":id}));
                 reply.clone()

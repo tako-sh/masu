@@ -5,7 +5,7 @@ use crate::{
     run_dir,
 };
 use serde_json::Value;
-use std::{path::Path, time::Duration};
+use std::{io, path::Path, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::UnixStream,
@@ -15,29 +15,26 @@ fn error(e: std::io::Error) -> String {
     format!("Roka runtime: {e}")
 }
 
-async fn connect(request: &Request) -> Result<UnixStream, String> {
-    let mut socket = UnixStream::connect(run_dir().join("control.sock"))
-        .await
-        .map_err(error)?;
-    protocol::check_peer(&socket).map_err(error)?;
-    protocol::send(&mut socket, request).await.map_err(error)?;
+async fn connect(request: &Request) -> io::Result<UnixStream> {
+    let mut socket = UnixStream::connect(run_dir().join("control.sock")).await?;
+    protocol::check_peer(&socket)?;
+    protocol::send(&mut socket, request).await?;
     Ok(socket)
 }
 
 async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, String> {
     let timeout = match &request {
-        Request::Wait(_) => None,
-        Request::Pull(..) => Some(1800),
+        Request::Pull(..) => 1800,
         Request::Import(..)
         | Request::ImportLayout(..)
         | Request::Gc(..)
-        | Request::GcInstalls(..) => Some(600),
-        Request::Stop(_, grace) => Some(grace.saturating_add(30)),
-        Request::CheckRuntimeWithTcp | Request::RuntimeInfo | Request::ProbeTcp { .. } => Some(5),
-        _ => Some(60),
+        | Request::GcInstalls(..) => 600,
+        Request::Stop(_, grace) => grace.saturating_add(30),
+        Request::CheckRuntimeWithTcp | Request::RuntimeInfo | Request::ProbeTcp { .. } => 5,
+        _ => 60,
     };
     let operation = async {
-        let mut socket = connect(&request).await?;
+        let mut socket = connect(&request).await.map_err(error)?;
         let response = protocol::receive::<Reply>(&mut socket).await.map_err(|e| {
             if matches!(request, Request::Launch { .. }) {
                 format!("Roka runtime: launch reply lost ({e}). Outcome unknown. Check roka ps -a and the runtime version before retrying")
@@ -47,19 +44,15 @@ async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Str
         })??;
         serde_json::from_value(response).map_err(|_| "Unexpected runtime reply".into())
     };
-    if let Some(secs) = timeout {
-        tokio::time::timeout(Duration::from_secs(secs), operation)
-            .await
-            .map_err(|_| {
-                if matches!(request, Request::Launch { .. }) {
-                    "Roka runtime timed out. Outcome unknown. Check roka ps -a before retrying"
-                } else {
-                    "Roka runtime timed out"
-                }
-            })?
-    } else {
-        operation.await
-    }
+    tokio::time::timeout(Duration::from_secs(timeout), operation)
+        .await
+        .map_err(|_| {
+            if matches!(request, Request::Launch { .. }) {
+                "Roka runtime timed out. Outcome unknown. Check roka ps -a before retrying"
+            } else {
+                "Roka runtime timed out"
+            }
+        })?
 }
 
 pub async fn check_runtime() -> Result<(), String> {
@@ -108,22 +101,36 @@ pub async fn start(id: &str) -> Result<(), String> {
     call(Request::Start(id.into())).await
 }
 pub async fn wait(id: &str) -> Result<i32, String> {
+    use io::ErrorKind;
     // A runtime restart drops outstanding sockets. Reconnect only the
-    // read-only observer, never replay a lifecycle mutation or a hook.
+    // read-only observer. A daemon reply, including an error, is final.
+    let request = Request::Wait(id.into());
     let mut backoff = Duration::from_millis(25);
     let mut first_failure = None;
     loop {
-        let result = call(Request::Wait(id.into())).await;
-        let Err(ref message) = result else {
-            return result;
+        let attempt = async {
+            let mut socket = connect(&request).await?;
+            protocol::receive::<Result<i32, String>>(&mut socket).await
         };
-        if !message.starts_with("Roka runtime: ")
-            || first_failure
-                .get_or_insert_with(tokio::time::Instant::now)
-                .elapsed()
-                >= Duration::from_secs(60)
+        let failure = match attempt.await {
+            Ok(reply) => return reply,
+            Err(failure) => failure,
+        };
+        if !matches!(
+            failure.kind(),
+            ErrorKind::NotFound
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::Interrupted
+        ) || first_failure
+            .get_or_insert_with(tokio::time::Instant::now)
+            .elapsed()
+            >= Duration::from_secs(60)
         {
-            return result;
+            return Err(error(failure));
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(1));
@@ -171,7 +178,7 @@ pub async fn machine_state() -> Result<(usize, Vec<u16>), String> {
 
 /// Open a stream to a published loopback port through its current lease.
 pub async fn forward_port(port: u16) -> Result<UnixStream, String> {
-    let mut socket = connect(&Request::ForwardPort(port)).await?;
+    let mut socket = connect(&Request::ForwardPort(port)).await.map_err(error)?;
     protocol::receive::<Reply>(&mut socket)
         .await
         .map_err(error)??;
@@ -245,7 +252,9 @@ pub async fn exec_container(key: String, args: Vec<String>) -> Result<Value, Str
 }
 
 pub async fn copy_assets(image: &str, source: &str) -> Result<std::fs::File, String> {
-    let mut socket = connect(&Request::Assets(image.into(), source.into())).await?;
+    let mut socket = connect(&Request::Assets(image.into(), source.into()))
+        .await
+        .map_err(error)?;
     let reply = protocol::receive::<Reply>(&mut socket)
         .await
         .map_err(error)??;
