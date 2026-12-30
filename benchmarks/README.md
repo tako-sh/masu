@@ -1,0 +1,23 @@
+# Benchmarks
+
+Choose a branch or tag in [Run workflow](https://github.com/tako-sh/masu/actions/workflows/benchmarks.yml) and select `timing`, `memory` or `all`. The workflow builds that exact revision once in release mode. It never runs on a push or PR.
+
+```sh
+gh workflow run benchmarks.yml --ref master -f suite=all
+gh run list -w benchmarks.yml
+gh run download RUN_ID -n benchmarks -D target/bench
+```
+
+The job summary shows medians. `benchmarks.json` includes the commit, versions, per-VM samples, `timing_ms` and `engine_pss_mib`. Only update the README with a complete run. Keep the measured commit and run link with the results. The setup script installs system software on disposable GitHub-hosted runners.
+
+## Timing
+
+Three Ubuntu x86-64 VMs each preload the same local static probe. Masu and Podman run rootless. Docker and nerdctl run as root. Each round shuffles engine order. The first two trials are warmups, with trial -2 also reported separately for startup and run-rm. Warm medians and nearest-rank p95 pool the remaining samples across machines.
+
+- Startup measures CLI spawn to the first monotonic clock read inside the container. Run-rm includes the foreground CLI returning after exit. Engine startup and image loading are excluded. Masu service startup is measured separately.
+- HTTP checks a unique loopback response from a new container. Burst runs four concurrent run-rm calls. Exec runs inside an existing container.
+- Cached and rebuild time a tagged build with a BusyBox SHA-256 step over 4 MiB of deterministic input. Rebuild uses `--no-cache`. Each block ends by verifying the digest. Standalone nerdctl has no integrated builder.
+
+## Memory
+
+Each engine gets three separate VMs. After a warmup, measure at 0, 1, 10 and 50 sleeping containers. Wait five seconds at each count, then collect five readings one second apart. Report the median of the three per-VM medians. Sum proportional resident memory from Linux smaps_rollup for daemons, shims and helpers. Record application probes separately. Kernel allocations and unmapped filesystem cache are excluded.

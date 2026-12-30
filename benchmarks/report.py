@@ -1,0 +1,120 @@
+"""Plan independent VMs, then validate and aggregate their JSON samples."""
+import json
+import math
+import os
+from pathlib import Path
+from statistics import median
+import sys
+
+from compare import ENGINES, ROUNDS
+from memory import COUNTS
+
+REPLICAS = range(1, 4)
+
+
+def plan(suite):
+    if suite not in ("all", "timing", "memory"):
+        raise ValueError(suite)
+    kinds = [] if suite == "memory" else ["timing"]
+    if suite != "timing":
+        kinds.extend(engine.lower() for engine in ENGINES)
+    return [{"kind": key, "memory": "" if key == "timing" else key, "replica": i}
+            for key in kinds for i in REPLICAS]
+
+
+def timing_samples(rows, collected):
+    expected = {(engine, mode, trial)
+                for engine in ENGINES for mode, count in ROUNDS.items()
+                if engine != "nerdctl" or mode not in ("cached", "rebuild")
+                for trial in range(-2, count)}
+    for row in rows:
+        engine, mode, trial = row["engine"], row["mode"], row["trial"]
+        expected.remove((engine, mode, trial))
+        metrics = row["ns"]
+        keys = {"startup", "run-rm"} if mode == "run" else {mode}
+        if metrics.keys() != keys or min(metrics.values()) <= 0:
+            raise ValueError(row)
+        if mode == "run" and metrics["startup"] > metrics["run-rm"]:
+            raise ValueError(row)
+        for metric, ns in metrics.items():
+            if trial == -2 and mode == "run":
+                metric = "first-" + metric
+            elif trial < 0:
+                continue
+            collected.setdefault(metric, {}).setdefault(engine, []).append(ns / 1e6)
+    if expected:
+        raise ValueError(f"Missing timing samples: {len(expected)}")
+
+
+def memory_samples(rows, collected, engine, replica):
+    readings = {count: {} for count in COUNTS}
+    for row in rows:
+        samples = readings[row["containers"]]
+        if (row["engine"] != engine or row["replica"] != replica
+                or row["trial"] in samples
+                or sum(g["pss_kib"] for g in row["groups"].values()) != row["engine_kib"]):
+            raise ValueError(row)
+        samples[row["trial"]] = row["engine_kib"]
+    for count, samples in readings.items():
+        if samples.keys() != set(range(5)):
+            raise ValueError(f"Incomplete results at {count} containers")
+        collected.setdefault(str(count), {}).setdefault(engine, []).append(median(samples.values()) / 1024)
+
+
+def collect(suite, root):
+    timing, memory, machines = {}, {}, {}
+    for job in plan(suite):
+        engine, replica = job["memory"], job["replica"]
+        name = f'{job["kind"]}-{replica}'
+        folder = root / f"samples-{name}"
+        samples = folder / ("memory.jsonl" if engine else "samples.jsonl")
+        rows = [json.loads(line) for line in samples.read_text().splitlines()]
+        machine = {"versions": (folder / "versions.txt").read_text().splitlines(), "samples": rows}
+        if not engine or engine == "masu":
+            machine["masu_service_start_ns"] = int((folder / "service-start-ns").read_text())
+        machines[name] = machine
+        if engine:
+            memory_samples(rows, memory, engine, replica)
+        else:
+            timing_samples(rows, timing)
+            timing.setdefault("service-start", {}).setdefault("Masu", []).append(
+                machine["masu_service_start_ns"] / 1e6)
+
+    for metric, engines in timing.items():
+        for engine, values in engines.items():
+            engines[engine] = {"median": median(values), "samples": len(values),
+                               "p95": sorted(values)[math.ceil(len(values) * .95) - 1]}
+    for engines in memory.values():
+        for engine, values in engines.items():
+            engines[engine] = {"median": median(values), "vm_medians": values}
+
+    return {"commit": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
+            "suite": suite, "timing_ms": timing, "engine_pss_mib": memory, "machines": machines}
+
+
+def summary(report):
+    for key, label in [("timing_ms", "Time in ms"), ("engine_pss_mib", "Engine PSS in MiB")]:
+        if not report[key]:
+            continue
+        print(f"### {label} (medians)\n")
+        print("| Metric | " + " | ".join(ENGINES) + " |")
+        print("|---|" + "---:|" * len(ENGINES))
+        for metric, engines in report[key].items():
+            cells = []
+            for name in ENGINES:
+                data = engines.get(name) or engines.get(name.lower())
+                cells.append(f'{data["median"]:.2f}' if data else "—")
+            print(f"| {metric} | " + " | ".join(cells) + " |")
+        print()
+
+
+if __name__ == "__main__":
+    action, suite = sys.argv[1:]
+    if action == "plan":
+        print(json.dumps({"include": plan(suite)}))
+    elif action == "collect":
+        report = collect(suite, Path("results"))
+        Path("benchmarks.json").write_text(json.dumps(report, indent=2) + "\n")
+        summary(report)
+    else:
+        sys.exit("Expected plan or collect")

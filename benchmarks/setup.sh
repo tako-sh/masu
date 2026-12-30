@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# For a fresh GitHub-hosted Ubuntu VM only.
+set -euo pipefail
+[[ $GITHUB_ACTIONS = true && $RUNNER_ENVIRONMENT = github-hosted ]]
+mkdir results
+work=$(mktemp -d)
+cd "$work"
+
+apt=(sudo apt-get -o Acquire::Retries=3 -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+"${apt[@]}" update -qq
+"${apt[@]}" install -y --no-install-recommends uidmap netavark aardvark-dns slirp4netns \
+    iproute2 nftables bubblewrap skopeo dbus-user-session busybox-static
+
+download() {
+    local url="https://github.com/$1/releases/download/$2/$3"
+    curl --retry 3 -fsSL "$url" -o "$3"
+    echo "$4  $3" | sha256sum -c
+}
+
+sudo install -m755 "$GITHUB_WORKSPACE"/engine/{masu,masu-runtime,masu-run} /usr/local/bin/
+download opencontainers/umoci v0.6.0 umoci.linux.amd64 b51c267ec394499e42c6fde47f240b7b7dba57ea49df0b5acd304378b82a3b71
+sudo install -Dm755 umoci.linux.amd64 /usr/local/libexec/masu/umoci
+
+download containerd/nerdctl v2.4.5 nerdctl-2.4.5-linux-amd64.tar.gz 95ca9df6e7f87f0ead6408a4394078bc15df10ac3c7dee694ff09fd36a8ea343
+tar xzf nerdctl-2.4.5-linux-amd64.tar.gz nerdctl
+sudo install -m755 nerdctl /usr/local/bin/
+download containernetworking/plugins v1.10.0 cni-plugins-linux-amd64-v1.10.0.tgz ce8603d6a1bd448efba5bd6dc44f38dce349f821aa57e1bb354b52628ebf1853
+sudo mkdir -p /opt/cni/bin
+sudo tar xzf cni-plugins-linux-amd64-v1.10.0.tgz -C /opt/cni/bin
+
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+sudo mkdir -p "/etc/systemd/system/user@$(id -u).service.d"
+printf '[Service]\nDelegate=cpu memory pids cpuset\n' | sudo tee "/etc/systemd/system/user@$(id -u).service.d/masu.conf" --output-error=exit >/dev/null
+sudo systemctl daemon-reload
+sudo loginctl enable-linger "$USER"
+sudo systemctl start "user@$(id -u).service"
+units="$HOME/.config/systemd/user"
+mkdir -p "$units"
+install -m644 "$GITHUB_WORKSPACE"/systemd/*.service "$units/"
+
+# Ubuntu gates unprivileged user namespaces by executable path.
+if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
+    helpers=/usr/local/libexec/masu/userns
+    sudo install -d -m750 -g "$(id -gn)" "$helpers"
+    for binary in unshare bwrap; do
+        sudo install -m750 -g "$(id -gn)" "/usr/bin/$binary" "$helpers/$binary"
+        printf 'abi <abi/4.0>,\nprofile masu-%s %s/%s flags=(unconfined) { userns, }\n' \
+            "$binary" "$helpers" "$binary" | sudo apparmor_parser -r
+    done
+    sed -i "s|/usr/bin/unshare|$helpers/unshare|" "$units/masu-runtime-anchor.service"
+    export PATH="$helpers:$PATH"
+    echo "$helpers" >> "$GITHUB_PATH"
+fi
+
+systemctl --user daemon-reload
+if [[ -z ${MEMORY_ENGINE:-} || $MEMORY_ENGINE = masu ]]; then
+    started=$(date +%s%N)
+    systemctl --user start masu-runtime.service
+    echo "$(( $(date +%s%N) - started ))" > "$GITHUB_WORKSPACE/results/service-start-ns"
+    masu-runtime runtime-ctl check
+fi
+cd "$GITHUB_WORKSPACE"
+{
+    uname -srmo
+    nproc
+    grep -m1 'model name' /proc/cpuinfo
+    masu --version
+    podman --version
+    if [[ -z ${MEMORY_ENGINE:-} || $MEMORY_ENGINE = podman ]]; then
+        podman info --format '{{.Host.Security.Rootless}} {{.Host.OCIRuntime.Name}} {{.Host.NetworkBackend}} {{.Store.GraphDriverName}}'
+    fi
+    docker version --format '{{.Client.Version}} {{.Server.Version}}'
+    docker info --format 'Docker storage {{.Driver}} {{json .SecurityOptions}}'
+    docker buildx version
+    containerd --version
+    sudo nerdctl --version
+    runc --version
+    crun --version
+} | tee results/versions.txt
+
+mkdir fixture
+gcc -Os -static -s -o fixture/probe benchmarks/probe.c
+printf 'FROM scratch\nCOPY probe /probe\nCMD ["/probe"]\n' > fixture/Dockerfile
+image=localhost/masu-probe:test
+load=()
+if [[ -z ${MEMORY_ENGINE:-} || $MEMORY_ENGINE = masu ]]; then
+    load=(--load)
+fi
+masu build fixture -t "$image" --docker-tar "$work/probe.tar" "${load[@]}"
+sha256sum "$work/probe.tar" fixture/probe | tee -a results/versions.txt
+# A fresh, dedicated VM per engine for memory measurements. In particular,
+# containerd runs without Docker on the nerdctl VM and is counted on both.
+if [[ -n ${MEMORY_ENGINE:-} ]]; then
+    sudo systemctl stop docker.socket docker.service containerd.service
+    case "$MEMORY_ENGINE" in
+        masu) ;;
+        podman) podman load -i "$work/probe.tar" ;;
+        docker)
+            sudo systemctl start containerd.service docker.service
+            docker load -i "$work/probe.tar"
+            ;;
+        nerdctl)
+            sudo systemctl start containerd.service
+            sudo nerdctl load -i "$work/probe.tar"
+            ;;
+        *) exit 1 ;;
+    esac
+    exit 0
+fi
+podman load -i "$work/probe.tar"
+docker load -i "$work/probe.tar"
+sudo nerdctl load -i "$work/probe.tar"
