@@ -309,9 +309,19 @@ impl RegistryClient {
         self.ensure_blobs(reference, if defer_layers { &work[..1] } else { &work })
             .await?;
 
-        let config_bytes = self
-            .store
-            .read_blob_limited(&config_desc.digest, MAX_CONFIG_BYTES)?;
+        // Size is enough for scheduling downloads, but a cached config may
+        // have changed without changing length. Repair it once on a bad read.
+        let read_config = || {
+            self.store
+                .read_blob_limited(&config_desc.digest, MAX_CONFIG_BYTES)
+        };
+        let config_bytes = match read_config() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                self.download_blob(reference, &config_desc).await?;
+                read_config()?
+            }
+        };
         if config_bytes.len() as u64 != config_desc.size {
             return Err(BuildError::new(format!(
                 "config blob size mismatch for {canonical}"
@@ -564,9 +574,7 @@ impl RegistryClient {
         {
             return Ok(());
         }
-        let temp = self.download_blob(reference, descriptor).await?;
-        self.store
-            .install_blob_file(temp, &descriptor.digest, descriptor.size)
+        self.download_blob(reference, descriptor).await
     }
 
     // A remote layer may never have been unpacked. Check existing bytes
@@ -585,16 +593,10 @@ impl RegistryClient {
                 return Ok(());
             }
         }
-        let temp = self.download_blob(source, &Descriptor::from(layer)).await?;
-        temp.persist(path).map_err(|e| e.error)?;
-        Ok(())
+        self.download_blob(source, &Descriptor::from(layer)).await
     }
 
-    async fn download_blob(
-        &self,
-        reference: &ImageRef,
-        descriptor: &Descriptor,
-    ) -> Result<NamedTempFile> {
+    async fn download_blob(&self, reference: &ImageRef, descriptor: &Descriptor) -> Result<()> {
         let _slot = self
             .downloads
             .acquire()
@@ -660,7 +662,8 @@ impl RegistryClient {
                 descriptor.digest
             )));
         }
-        Ok(temp)
+        self.store
+            .install_blob_file(temp, &descriptor.digest, descriptor.size)
     }
 
     async fn get_auth(
@@ -1634,6 +1637,48 @@ mod tests {
                 .filter(|req| **req == request)
                 .count()
         }
+    }
+
+    #[tokio::test]
+    async fn pull_repairs_damaged_files_once_and_keeps_warm_hits_offline() {
+        let f = Fixture::new("").await;
+        let opts = f.options("repair", "");
+        drop(build(opts.clone()).await.unwrap());
+        let store = Store::new(opts.store.clone().unwrap()).unwrap();
+        let manifest = f.data.lock().unwrap().files["/v2/upstream/base/manifests/v1"].clone();
+        let config = store.blob_path(&f.base.config_id);
+        let layer = store.blob_path(&f.base.layers[0].digest);
+        let manifest = store.blob_path(&sha256_hex(&manifest));
+        for (path, truncate) in [
+            (&config, true),
+            (&layer, true),
+            (&manifest, true),
+            (&config, false),
+            (&manifest, false),
+        ] {
+            let original = fs::read(path).unwrap();
+            let mut damaged = original.clone();
+            damaged[0] ^= 1;
+            if truncate {
+                damaged.pop();
+            }
+            fs::write(path, &damaged).unwrap();
+            let mut old_reader = fs::File::open(path).unwrap();
+            f.data.lock().unwrap().requests.clear();
+            drop(build(opts.clone()).await.unwrap());
+            assert_eq!(fs::read(path).unwrap(), original);
+            let mut prior = Vec::new();
+            std::io::Read::read_to_end(&mut old_reader, &mut prior).unwrap();
+            assert_eq!(prior, damaged);
+            drop(build(opts.clone()).await.unwrap());
+            assert_eq!(f.data.lock().unwrap().requests.len(), 1);
+        }
+        // An invalid download must not overwrite a previous entry.
+        fs::write(&layer, b"short").unwrap();
+        let key = format!("/v2/upstream/base/blobs/{}", f.base.layers[0].digest);
+        f.data.lock().unwrap().files.get_mut(&key).unwrap()[0] ^= 1;
+        assert!(build(opts).await.is_err());
+        assert_eq!(fs::read(layer).unwrap(), b"short");
     }
 
     #[tokio::test]

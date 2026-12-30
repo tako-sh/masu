@@ -222,20 +222,14 @@ impl Store {
     pub fn put_blob_bytes(&self, bytes: &[u8]) -> Result<(String, u64)> {
         let digest = format!("sha256:{}", sha256_hex(bytes));
         self.pin_blob(&digest)?;
-        let hex = validate_digest(&digest)?.to_string();
-        let target = self.blobs_dir().join(&hex);
-        if fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64) {
-            return Ok((digest, bytes.len() as u64));
+        let size = bytes.len() as u64;
+        if self.read_blob_limited(&digest, size).is_err() {
+            let mut temp = NamedTempFile::new_in(self.blobs_dir())?;
+            temp.write_all(bytes)?;
+            temp.as_file().sync_data()?;
+            self.install_blob_file(temp, &digest, size)?;
         }
-        let mut temp = NamedTempFile::new_in(self.blobs_dir())?;
-        temp.write_all(bytes)?;
-        temp.as_file().sync_data()?;
-        match temp.persist_noclobber(&target) {
-            Ok(_) => {}
-            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.error.into()),
-        }
-        Ok((digest, bytes.len() as u64))
+        Ok((digest, size))
     }
 
     pub fn read_blob_limited(&self, digest: &str, limit: u64) -> Result<Vec<u8>> {
@@ -267,19 +261,15 @@ impl Store {
 
     /// Move a verified temporary file into the content-addressed store.
     pub fn install_blob_file(&self, temp: NamedTempFile, digest: &str, size: u64) -> Result<()> {
-        let hex = validate_digest(digest)?.to_string();
-        let target = self.blobs_dir().join(&hex);
-        if let Ok(meta) = fs::metadata(&target)
-            && meta.is_file()
-            && meta.len() == size
-        {
-            return Ok(());
+        let hex = validate_digest(digest)?;
+        if temp.as_file().metadata()?.len() != size {
+            return Err(BuildError::new(format!("wrong size for blob {digest}")));
         }
-        match temp.persist_noclobber(&target) {
-            Ok(_) => Ok(()),
-            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-            Err(e) => Err(e.error.into()),
-        }
+        // A cache miss can be an existing damaged file. Publish verified
+        // bytes atomically so readers holding the previous inode can finish.
+        temp.persist(self.blobs_dir().join(hex))
+            .map_err(|e| e.error)?;
+        Ok(())
     }
 
     pub fn workdir(&self) -> Result<tempfile::TempDir> {
