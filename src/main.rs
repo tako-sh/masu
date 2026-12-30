@@ -1,66 +1,43 @@
+mod cli;
+use cli::{Cli, Command};
+#[cfg(target_os = "linux")]
 mod build;
+#[cfg(target_os = "linux")]
 mod container;
+#[cfg(any(target_os = "macos", feature = "guest", test))]
+mod machine;
 
-use clap::{Parser, Subcommand};
+use clap::Parser;
+#[cfg(target_os = "linux")]
 use masu_oci::client;
 use std::process::ExitCode;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[derive(Parser)]
-#[command(version, about = "Build and run rootless Linux containers")]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// Build an image from a Dockerfile
-    Build(build::BuildArgs),
-    /// Download an image into the local runtime
-    Pull { image: String },
-    /// Create and start a container
-    Run(container::RunArgs),
-    /// List running containers
-    Ps {
-        /// Include stopped containers
-        #[arg(short, long)]
-        all: bool,
-    },
-    /// Show the state of a container
-    Inspect { container: String },
-    /// Print the container's retained output
-    Logs { container: String },
-    /// Run a non-interactive command inside a running container
-    Exec {
-        container: String,
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
-    },
-    /// Start a stopped container
-    Start { container: String },
-    /// Stop a container gracefully
-    Stop {
-        container: String,
-        /// Seconds before forcing termination
-        #[arg(short, long, default_value_t = 10)]
-        time: u64,
-    },
-    /// Remove a stopped container
-    Rm { container: String },
-}
-
 fn main() -> ExitCode {
+    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "guest")))]
+    if let Some(result) = machine::internal() {
+        return finish(result);
+    }
+    #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__masu-builder-helper"))
     {
         masu_builder::helper_main();
     }
     let cli = Cli::parse();
-    match tokio::runtime::Runtime::new()
+    finish(execute(cli.command))
+}
+
+fn execute(command: Command) -> Result<ExitCode> {
+    #[cfg(target_os = "macos")]
+    use machine::host::run;
+    tokio::runtime::Runtime::new()
         .map_err(Into::into)
-        .and_then(|rt| rt.block_on(run(cli.command)))
-    {
+        .and_then(|rt| rt.block_on(run(command)))
+}
+
+fn finish(result: Result<ExitCode>) -> ExitCode {
+    match result {
         Ok(code) => code,
         Err(error) => {
             eprintln!("masu: {error}");
@@ -69,6 +46,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn run(command: Command) -> Result<ExitCode> {
     use container::id;
     match command {

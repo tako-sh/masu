@@ -7,6 +7,25 @@ on:
 permissions:
   contents: read
 jobs:
+  host:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build and sign Apple Silicon host
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          sysctl kern.hv_support
+          bash macos/build-host.sh
+          tar -C dist -czf host.tgz masu masu-vm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-host
+          path: host.tgz
+          retention-days: 2
   guest:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
@@ -19,7 +38,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y libseccomp-dev debootstrap debian-archive-keyring qemu-system-arm
           rustup toolchain install stable --profile minimal
-          cargo +stable build --release --locked --workspace
+          cargo +stable build --release --locked --workspace --features guest
           mkdir guest
           sudo bash macos/build-guest.sh target/release guest
       - name: Boot guest and run a rootless container

@@ -14,12 +14,28 @@ trap 'rm -rf "$temp"' EXIT
 root=$temp/guest
 export DEBIAN_FRONTEND=noninteractive
 packages=(
-    linux-image-arm64 initramfs-tools systemd-sysv systemd-resolved systemd-timesyncd
+    linux-image-arm64 initramfs-tools zstd systemd-sysv systemd-resolved systemd-timesyncd
     dbus-user-session libpam-systemd kmod e2fsprogs ca-certificates uidmap
     netavark aardvark-dns slirp4netns iproute2 nftables bubblewrap skopeo libseccomp2
 )
-debootstrap --arch=arm64 --variant=minbase --include="$(IFS=,; echo "${packages[*]}")" \
-    trixie "$root" https://deb.debian.org/debian
+debootstrap --arch=arm64 --variant=minbase --include=ca-certificates \
+    trixie "$root" https://deb.debian.org/debian || {
+        tail -80 "$root/debootstrap/debootstrap.log"
+        exit 1
+    }
+printf '#!/bin/sh\nexit 101\n' >"$root/usr/sbin/policy-rc.d"
+chmod +x "$root/usr/sbin/policy-rc.d"
+# Let apt resolve pre-dependencies and run the kernel postinst in a private
+# mount namespace. The resulting initramfs must work on a different machine.
+unshare --mount --propagation private bash -ec '
+    root=$1; shift
+    mount -t proc proc "$root/proc"
+    mount -t sysfs -o ro sys "$root/sys"
+    mount --bind /dev "$root/dev"
+    chroot "$root" apt-get update -qq
+    chroot "$root" apt-get install --no-install-recommends -y "$@"
+' guest "$root" "${packages[@]}"
+rm "$root/usr/sbin/policy-rc.d"
 curl -fLSs --retry 3 https://github.com/opencontainers/umoci/releases/download/v0.6.0/umoci.linux.arm64 -o "$temp/umoci"
 echo "5cfd17f2e7a4bcf9ed67ea1b955ca893d200349b9ce6a3d3707dba415f458a1f  $temp/umoci" | sha256sum -c -
 install -Dm755 "$temp/umoci" "$root/usr/local/libexec/masu/umoci"
