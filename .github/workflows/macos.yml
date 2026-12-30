@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       benchmark:
-        description: Also measure on a dedicated Apple Silicon runner labelled roka-bench
+        description: Smoke test and measure on a dedicated Apple Silicon runner labelled roka-bench
         type: boolean
         default: false
       orbstack:
@@ -81,15 +81,19 @@ jobs:
         with:
           name: roka-macos-arm64
           path: preview
-      - name: Measure VM memory and command latency on Apple Silicon
+      - name: Smoke test the packaged preview on Apple Silicon
         working-directory: preview
-        env:
-          COMPARE_ORBSTACK: ${{ inputs.orbstack }}
         run: |
           shasum -a 256 -c roka-macos-arm64.tar.gz.sha256
           tar -xzf roka-macos-arm64.tar.gz
           cd roka-macos-arm64
           test "$(cat revision)" = "$GITHUB_SHA"
+          bash smoke.sh
+      - name: Measure VM memory and command latency on Apple Silicon
+        working-directory: preview/roka-macos-arm64
+        env:
+          COMPARE_ORBSTACK: ${{ inputs.orbstack }}
+        run: |
           args=()
           if [[ "$COMPARE_ORBSTACK" == true ]]; then
             args+=(--compare orbstack)

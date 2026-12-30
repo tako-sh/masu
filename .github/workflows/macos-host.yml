@@ -1,9 +1,23 @@
 name: Apple Silicon host
 on:
   workflow_call:
+  push:
+    branches: [master]
+    paths: &host-paths
+      - macos/VM.swift
+      - macos/Transport.h
+      - macos/build-host.sh
+      - macos/entitlements.plist
+      - macos/benchmark.py
+      - macos/test-benchmark.py
+      - macos/smoke.sh
+      - src/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/macos-host.yml
   pull_request:
     branches: [master]
-    paths: [macos/VM.swift, macos/Transport.h, macos/build-host.sh, macos/benchmark.py, macos/test-benchmark.py, macos/entitlements.plist, src/**, Cargo.toml, Cargo.lock, .github/workflows/macos-host.yml]
+    paths: *host-paths
 permissions:
   contents: read
 jobs:
@@ -20,6 +34,7 @@ jobs:
           rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
           rustup default stable
           bash macos/build-host.sh
+          bash -n macos/smoke.sh
           python3 macos/test-benchmark.py
           cargo test -p roka --bin roka --locked
           tar -C dist -czf host.tgz roka roka-vm

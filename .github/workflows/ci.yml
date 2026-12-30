@@ -30,6 +30,8 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
       - run: cargo fmt --all --check
+      - name: Run macOS benchmark tests
+        run: python3 -B macos/test-benchmark.py
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
       - name: Verify seccomp filter equivalence
