@@ -1,0 +1,118 @@
+"""Paired Linux COPY trials using private stores and standalone OCI exports."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import random
+import statistics
+import subprocess
+import tempfile
+
+
+def verify(layout, config):
+    def read(desc):
+        algorithm, digest = desc["digest"].split(":")
+        data = (layout / "blobs" / algorithm / digest).read_bytes()
+        if (algorithm != "sha256" or len(data) != desc["size"]
+                or hashlib.sha256(data).hexdigest() != digest):
+            raise ValueError(f"Invalid descriptor {desc}")
+        return data
+
+    desc, = json.loads((layout / "index.json").read_bytes())["manifests"]
+    manifest = json.loads(read(desc))
+    if config != manifest["config"]["digest"]:
+        raise ValueError("Build ID differs from exported config")
+    read(manifest["config"])
+    for layer in manifest["layers"]:
+        read(layer)
+    return desc["digest"]
+
+
+def fixture(root, files, mib):
+    project = root / "project"
+    src = project / "src"
+    src.mkdir(parents=True)
+    (project / "Dockerfile").write_text("FROM scratch\nCOPY src/ /app/\n")
+    if files:
+        for i in range(files):
+            (src / str(i)).write_text(f"file-{i:08d}\n")
+        target = src / str(files // 2)
+    else:
+        target = src / "data"
+        rng = random.Random(307)
+        with target.open("wb") as output:
+            for _ in range(mib):
+                output.write(rng.randbytes(1024 ** 2))
+        (project / "Dockerfile").write_text("FROM scratch\nCOPY src/data /data\n")
+    return project, target
+
+
+def measure(root, timer, binaries, args, files):
+    project, target = fixture(root, files, args.mib)
+    order = list(range(len(binaries)))
+    for index in order:
+        steps = root / str(index) / "store" / "steps"
+        steps.mkdir(parents=True)
+        for seed in range(args.seed_steps):
+            key = hashlib.sha256(str(seed).encode()).hexdigest()
+            (steps / f"{key}.json").write_text('{"kind":"Application","layer":null}')
+    rng = random.Random(124)
+    previous = None
+    samples = []
+    for mode in ["warm", "edited"]:
+        for trial in range(-2, args.rounds):
+            if mode == "edited":
+                with target.open("r+b") as f:
+                    f.write((trial + 3).to_bytes(8, "little"))
+            rng.shuffle(order)
+            expected = None
+            for index in order:
+                base = root / str(index)
+                layout = base / "oci"
+                command = [timer, binaries[index], "build", project,
+                           "--store", base / "store", "--oci", layout]
+                result = subprocess.run(command, capture_output=True, text=True)
+                if result.returncode:
+                    raise RuntimeError(result.stderr)
+                config, ms, rss, blocks = result.stdout.split()
+                digest = verify(layout, config)
+                if expected is not None and digest != expected:
+                    raise ValueError(f"Compared binaries differ on {mode} trial {trial}")
+                expected = digest
+                if trial >= 0:
+                    samples.append(dict(mode=mode, trial=trial, binary=index, ms=float(ms),
+                                        rss_mib=int(rss) / 1024, disk_mib=int(blocks) / 2048,
+                                        manifest=digest))
+            if previous is not None and (previous == expected) != (mode == "warm"):
+                raise ValueError(f"Unexpected cache result on {mode} trial {trial}")
+            previous = expected
+    medians = []
+    for index in sorted(order):
+        for mode in ["warm", "edited"]:
+            group = [s for s in samples if s["mode"] == mode and s["binary"] == index]
+            stats = {k: statistics.median(s[k] for s in group)
+                     for k in ("ms", "rss_mib", "disk_mib")}
+            medians.append(dict(mode=mode, binary=index, **stats))
+    return dict(medians=medians, samples=samples)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binaries", nargs="+", type=Path)
+    parser.add_argument("--files", type=int, default=8192)
+    parser.add_argument("--mib", type=int, default=4)
+    parser.add_argument("--rounds", type=int, default=11)
+    parser.add_argument("--seed-steps", type=int, default=0)
+    args = parser.parse_args()
+    if min(args.files, args.mib, args.rounds) < 1 or args.seed_steps < 0:
+        parser.error("Use positive sizes and rounds, and a nonnegative step count")
+    binaries = [str(p.resolve(strict=True)) for p in args.binaries]
+    output = dict(vars(args), binaries=binaries)
+    with tempfile.TemporaryDirectory(prefix="masu-copy-") as scratch:
+        directory = Path(scratch)
+        timer = directory / "timer"
+        subprocess.run(["cc", "-O2", Path(__file__).with_name("build-time.c"), "-o", timer],
+                       check=True)
+        output["tree"] = measure(directory / "tree", timer, binaries, args, args.files)
+        output["file"] = measure(directory / "file", timer, binaries, args, 0)
+    print(json.dumps(output, indent=2))

@@ -25,7 +25,25 @@ After measuring, the first VM runs concurrent short commands twice with the same
 
 Each engine gets three separate VMs. After a warmup, measure at 0, 1, 10 and 50 sleeping containers. Wait five seconds at each count, then collect five readings one second apart. Report the median of the three per-VM medians. Sum proportional resident memory from Linux smaps_rollup for daemons, shims and helpers. Record application probes separately. Kernel allocations and unmapped filesystem cache are excluded.
 
-The containers start sequentially. A separate after-burst measurement keeps all 50 alive while four additional containers start and exit, then measures engine RAM again after five seconds. Concurrent starts and removals can keep up to four launch workers resident. These steady-state readings also exclude peak memory during builds. The builder stages up to 8 MiB of each `COPY` tar in memory and spills larger layers to disk.
+The containers start sequentially. A separate after-burst measurement keeps all 50 alive while four additional containers start and exit, then measures engine RAM again after five seconds. Concurrent starts and removals can keep up to four launch workers resident. These steady-state readings also exclude peak memory during builds.
+
+## Standalone Linux COPY
+
+Use Python 3.9+, a C compiler and one or more release binaries. Set `TMPDIR` to a directory on the filesystem you want to measure. A memory-backed `/tmp` can report zero disk output. Leave room for the exported layers from each edit and run outside other builds.
+
+```sh
+mkdir -p target/bench
+TMPDIR="$PWD/target/bench" python3 benchmarks/builder.py /path/to/before/masu target/release/masu \
+  --rounds 11 --files 8192 --mib 4 > target/bench/copy.json
+jq '.tree.medians, .file.medians' target/bench/copy.json
+```
+
+The script builds a tree of small files and a single seeded file from scratch. Each binary gets a private store and OCI destination. Two warmups precede each block of unchanged builds and eight-byte edits. Binary order is shuffled every round. After each command the script verifies the exported manifest, config and layers. It rejects divergent outputs, missed edits and unstable warm builds.
+
+- `ms` covers CLI startup through exit, including export and cache maintenance. Fixture creation and descriptor checks are outside the timer.
+- `rss_mib` records Linux `wait4` peak RSS for a build. It measures the largest process, so simultaneous worker peaks are not additive. `disk_mib` converts the kernel's block output count to MiB.
+- Try `--files 16384 --mib 64` to cross the 8 MiB tar spill threshold. Eligible warm copies hash the normalized stream and stop staging at 128 KiB. A changed directory can require a second walk. Compare edited and unchanged medians separately.
+- Add `--seed-steps 10000` to populate each private store with synthetic empty step receipts. Read-only builds can defer a full scan for up to 60 seconds after an idle sweep. The builder still checks active leases, scratch cleanup, cache mutations, budget changes and available disk space.
 
 ## macOS
 
