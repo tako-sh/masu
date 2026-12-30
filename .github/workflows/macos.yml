@@ -3,29 +3,12 @@ on:
   workflow_dispatch:
   push:
     branches: [feat/macos]
-    paths: [macos/**, src/**, .github/workflows/macos.yml]
+    paths: [macos/*guest.sh, macos/masu-bridge*, .github/workflows/macos.yml]
 permissions:
   contents: read
 jobs:
   host:
-    runs-on: macos-15
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Build and sign Apple Silicon host
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          sysctl kern.hv_support
-          bash macos/build-host.sh
-          tar -C dist -czf host.tgz masu masu-vm
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: macos-host
-          path: host.tgz
-          retention-days: 2
+    uses: ./.github/workflows/macos-host.yml
   guest:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
@@ -36,7 +19,7 @@ jobs:
       - name: Build native arm64 guest
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libseccomp-dev debootstrap debian-archive-keyring qemu-system-arm
+          sudo apt-get install -y libseccomp-dev debootstrap debian-archive-keyring qemu-system-arm virtiofsd acl
           rustup toolchain install stable --profile minimal
           cargo +stable build --release --locked --workspace --features guest
           mkdir guest
@@ -51,3 +34,25 @@ jobs:
           path: guest.tgz
           compression-level: 0
           retention-days: 2
+  package:
+    needs: [host, guest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: "{linux-guest,macos-host}"
+          merge-multiple: true
+      - name: Assemble portable Apple Silicon preview
+        run: |
+          mkdir -p masu-macos-arm64/guest
+          tar -C masu-macos-arm64 -xzf host.tgz
+          tar -C masu-macos-arm64/guest -xzf guest.tgz
+          tar -cSzf masu-macos-arm64.tar.gz masu-macos-arm64
+          sha256sum masu-macos-arm64.tar.gz > masu-macos-arm64.tar.gz.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: masu-macos-arm64
+          path: masu-macos-arm64.tar.gz*
+          compression-level: 0
+          overwrite: true
