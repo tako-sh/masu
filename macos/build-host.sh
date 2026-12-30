@@ -11,10 +11,7 @@ swiftc -target "arm64-apple-macosx$MACOSX_DEPLOYMENT_TARGET" -swift-version 5 -O
     -import-objc-header macos/Transport.h -framework Virtualization macos/VM.swift -o dist/roka-vm
 codesign --force --sign - dist/roka
 codesign --force --sign - --entitlements macos/entitlements.plist dist/roka-vm
-for exe in dist/roka dist/roka-vm; do
-    lipo "$exe" -verify_arch arm64
-    codesign --verify --strict "$exe"
-done
+bash macos/verify-host.sh dist
 if [[ $(uname -m) == arm64 ]]; then
     dist/roka-vm --check
     dist/roka --version

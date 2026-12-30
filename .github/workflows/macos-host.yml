@@ -7,6 +7,7 @@ on:
       - macos/VM.swift
       - macos/Transport.h
       - macos/build-host.sh
+      - macos/verify-host.sh
       - macos/entitlements.plist
       - macos/benchmark.py
       - macos/test-benchmark.py

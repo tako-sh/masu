@@ -32,9 +32,8 @@ mkdir "$work/host"
 for exe in roka roka-vm; do
   tar -xOzf host.tgz "$exe" > "$work/host/$exe"
   chmod 755 "$work/host/$exe"
-  lipo "$work/host/$exe" -verify_arch arm64
-  codesign --verify --strict "$work/host/$exe"
 done
+bash macos/verify-host.sh "$work/host"
 
 password=$(openssl rand -hex 32)
 security create-keychain -p "$password" "$keychain"
@@ -62,14 +61,7 @@ sign=(codesign --force --sign "$identity" --options runtime --timestamp)
 "${sign[@]}" --identifier sh.roka.vm --entitlements macos/entitlements.plist "$work/host/roka-vm"
 security delete-keychain "$keychain"
 
-for exe in roka roka-vm; do
-  codesign --verify --strict "$work/host/$exe"
-done
-codesign --display --entitlements - "$work/host/roka-vm" | python3 -c '
-import plistlib, sys
-if plistlib.loads(sys.stdin.buffer.read()).get("com.apple.security.virtualization") is not True:
-    sys.exit("Missing virtualization entitlement on roka-vm")
-'
+bash macos/verify-host.sh "$work/host"
 
 # The notary service accepts ZIP. Ship the same signed Mach-O files in tar.
 (cd "$work/host" && zip -q -X "$work/host.zip" roka roka-vm)
