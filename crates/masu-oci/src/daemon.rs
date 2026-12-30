@@ -709,6 +709,7 @@ pub async fn serve() -> Result<()> {
         inventory: Mutex::default(),
         installs: RwLock::new(()),
     });
+    NetworkManager::prepare_helpers();
     runtime.recover().await?;
     let path = root.join("control.sock");
     if path.exists() {

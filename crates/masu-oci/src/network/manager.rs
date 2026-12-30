@@ -126,6 +126,48 @@ fn helper(name: &str) -> Result<PathBuf, String> {
     .ok_or_else(|| format!("Missing {name} executable"))
 }
 
+// Cold executable faults and the first nftables module loads can dominate
+// launch. Overlap both with normal startup and image preparation. Neither
+// operation holds the network gate or delays readiness. Real setup remains
+// authoritative even when a kernel ignores the hint or lacks --check.
+impl NetworkManager {
+    pub(crate) fn prepare_helpers() {
+        tokio::task::spawn_blocking(|| {
+            use rustix::fs::{Advice, fadvise};
+            use std::num::NonZeroU64;
+
+            let Ok(path) = helper("netavark") else { return };
+            let Ok(file) = File::open(path) else { return };
+            let Ok(meta) = file.metadata() else { return };
+            // Linux caps each WILLNEED request at the device readahead window.
+            // Bound the hint even if the installed binary has debug symbols.
+            const WINDOW: u64 = 128 * 1024;
+            for offset in (0..meta.len().min(16 * 1024 * 1024)).step_by(WINDOW as usize) {
+                if fadvise(&file, offset, NonZeroU64::new(WINDOW), Advice::WillNeed).is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async {
+            // In the private owner netns, check the expressions Netavark uses.
+            // nft --check aborts the transaction without installing any rules.
+            let mut nft = tokio::process::Command::new("nft");
+            const CHECK: &str = concat!(
+                "add table inet masu_check; ",
+                "add chain inet masu_check nat { type nat hook postrouting priority srcnat; }; ",
+                "add rule inet masu_check nat ct state established fib daddr type local masquerade"
+            );
+            nft.args(["--check", CHECK])
+                .env_remove("NOTIFY_SOCKET")
+                .kill_on_drop(true);
+            match tokio::time::timeout(std::time::Duration::from_secs(3), nft.output()).await {
+                Ok(Ok(result)) if result.status.success() => {}
+                _ => tracing::debug!("nftables check unavailable, deferring to Netavark"),
+            }
+        });
+    }
+}
+
 fn netavark(root: &Path, action: &str, lease: &Lease) -> Result<(), String> {
     // Keep the same serialized request for setup and teardown, even after
     // recovery. No image settings, container environment or secrets enter it.
