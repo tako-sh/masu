@@ -87,6 +87,8 @@ pub(crate) enum Request {
     ReuseImage(String, Option<String>),
     Pull(String, Option<String>),
     Tag(String, String),
+    Volumes,
+    RemoveVolume(String),
     Images,
     Image(String),
     Push(String, String),

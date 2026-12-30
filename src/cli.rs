@@ -58,6 +58,9 @@ pub(crate) enum Command {
     /// Manage local runtime images
     #[command(subcommand)]
     Image(ImageCommand),
+    /// List or remove named volumes created by run
+    #[command(subcommand)]
+    Volume(VolumeCommand),
     /// Create and start a container
     Run(RunArgs),
     /// List running containers
@@ -107,6 +110,17 @@ pub(crate) enum Command {
 pub(crate) enum SystemCommand {
     /// Install or upgrade the adjacent binaries and embedded systemd user units
     Install,
+}
+
+#[derive(Subcommand, serde::Serialize, serde::Deserialize)]
+pub(crate) enum VolumeCommand {
+    /// List standalone volumes
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Permanently delete a volume after removing every container that uses it
+    Rm { name: String },
 }
 
 #[derive(Subcommand, serde::Serialize, serde::Deserialize)]

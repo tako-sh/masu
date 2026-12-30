@@ -192,6 +192,8 @@ roka ps -a --json
 
 Set `POSTGRES_PASSWORD` in a private `postgres.env` file using literal `KEY=VALUE` lines. Later files and then `-e` take precedence. Allow time for the database to initialize. To mount a host directory on Linux, [grant access](systemd/README.md) first, then use `-v /absolute/source:/target:ro`. Writable mounts require a writable grant.
 
+List named volumes with `roka volume ls`. Removing a container keeps its data. Use `roka volume rm db-data` to permanently delete the volume after removing all containers that use it, including stopped ones.
+
 For one-shot Linux jobs, use `roka run --job --name migrate IMAGE COMMAND`. A separate systemd user unit records the result even if the supervisor restarts. Use `roka inspect migrate` to check it and `roka rm migrate` to discard it. Jobs exclude automatic removal and restarts.
 
 Container records last for the current boot. After a reboot, Roka can reclaim a container's writable layer and logs. Store persistent data in a volume or a granted host directory. Local images and the builder cache live separately. For short diagnostics, `roka exec` accepts non-interactive commands with a 15-second timeout and a 64 KiB limit per output stream. It displays output as UTF-8 text.

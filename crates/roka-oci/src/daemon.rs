@@ -108,7 +108,7 @@ struct Runtime {
     images: Arc<images::TaskImages>,
     inventory: Mutex<Inventory>,
     // A mount is protected first by this gate and then by its inventory record.
-    installs: RwLock<()>,
+    mounts: RwLock<()>,
 }
 
 #[derive(Clone, Copy)]
@@ -454,7 +454,7 @@ impl Runtime {
         // After this point recovery can discard the bundle, never restart it.
         // The normal Remove request still owns network, logs and name cleanup.
         fs::remove_file(item.bundle.join("record.json")).map_err(error)?;
-        let _guard = self.installs.read().await;
+        let _guard = self.mounts.read().await;
         let service = item.clone();
         let scope = scope.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -465,7 +465,7 @@ impl Runtime {
     }
 
     async fn gc_installs(&self, keys: Vec<String>) -> Result<tempfile::TempDir> {
-        let _guard = self.installs.write().await;
+        let _guard = self.mounts.write().await;
         let mut pins = install::Pins::default();
         pins.prepared.extend(keys);
         {
@@ -571,8 +571,11 @@ impl Runtime {
             // Store the reservation independently of the record. Even a
             // damaged record cannot make a live worker name available again.
             fs::write(bundle.join("name"), &name).map_err(error)?;
-            if installer || spec.option("roka-prepared").is_some() {
-                _mount_guard = Some(self.installs.read().await);
+            if installer
+                || spec.option("roka-prepared").is_some()
+                || spec.mounts.iter().any(|mount| mount.kind == "volume")
+            {
+                _mount_guard = Some(self.mounts.read().await);
             }
             // Prepare mounts alongside the network. Always join both operations
             // before rollback so a late mount cannot outlive its task directory.
@@ -895,6 +898,13 @@ impl Runtime {
                     .map(Value::String);
             }
             Request::Tag(source, alias) => images::tag(&source, &alias).await?,
+            Request::Volumes => {
+                let names = tokio::task::spawn_blocking(|| spec::volumes::list(&volume_root()))
+                    .await
+                    .map_err(|e| e.to_string())??;
+                return Ok(json!(names));
+            }
+            Request::RemoveVolume(name) => self.remove_volume(&name).await?,
             Request::Images => return images::list().await.map(|rows| json!(rows)),
             Request::Push(reference, destination) => {
                 return images::push(&reference, &destination)
@@ -916,7 +926,7 @@ impl Runtime {
             Request::CommitInstall(id) => self.commit_install(&id).await?,
             Request::HasInstall { key, image, scope } => {
                 let image = self.images.resolve(&image).await?;
-                let _guard = self.installs.read().await;
+                let _guard = self.mounts.read().await;
                 return install::present(&data_dir(), &key, &image.id, &scope).map(Value::Bool);
             }
             Request::Exec(id, args, input) => return self.exec(&id, &args, input).await,
@@ -931,6 +941,33 @@ impl Runtime {
             }
         }
         Ok(Value::Null)
+    }
+
+    async fn remove_volume(&self, name: &str) -> Result<()> {
+        let trash = {
+            let _guard = self.mounts.write().await;
+            {
+                let inv = self.inventory.lock().unwrap();
+                if !inv.quarantine.is_empty() {
+                    return Err("Volume removal suspended for unreconciled tasks".into());
+                }
+                for item in inv.tasks.values() {
+                    let spec = &item.record.spec;
+                    if spec
+                        .mounts
+                        .iter()
+                        .any(|m| m.kind == "volume" && m.source == name)
+                    {
+                        return Err(format!("Volume is in use by {}", spec.name));
+                    }
+                }
+            }
+            spec::volumes::retire(&volume_root(), name)?
+        };
+        tokio::task::spawn_blocking(move || trash.close())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(error)
     }
 
     fn pins(&self) -> Result<Vec<String>> {
@@ -1069,7 +1106,7 @@ pub async fn serve() -> Result<()> {
         network: NetworkManager::new(root.clone())?,
         images: Arc::default(),
         inventory: Mutex::default(),
-        installs: RwLock::new(()),
+        mounts: RwLock::new(()),
     });
     runtime.recover().await?;
     let path = root.join("control.sock");

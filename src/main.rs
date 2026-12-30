@@ -143,6 +143,28 @@ async fn dispatch(
             }
             stdout.write_all(format!("{id}\n").as_bytes()).await?;
         }
+        Command::Volume(cmd) => {
+            let prefix = format!("{}_", container::VOLUME_PROJECT);
+            match cmd {
+                cli::VolumeCommand::Ls { json } => {
+                    let all = client::volumes().await?;
+                    let names: Vec<_> =
+                        all.iter().filter_map(|n| n.strip_prefix(&prefix)).collect();
+                    if json {
+                        stdout
+                            .write_all(format!("{}\n", serde_json::to_string(&names)?).as_bytes())
+                            .await?;
+                    } else {
+                        for name in names {
+                            stdout.write_all(format!("{name}\n").as_bytes()).await?;
+                        }
+                    }
+                }
+                cli::VolumeCommand::Rm { name } => {
+                    client::remove_volume(&format!("{prefix}{name}")).await?
+                }
+            }
+        }
         Command::Run(args) => return container::run(args, stdout, stderr, interrupt).await,
         Command::Ps { all, json } => {
             stdout

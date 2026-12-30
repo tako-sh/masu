@@ -102,6 +102,27 @@ roka rm held
 # This test requires a clean network inventory to detect orphaned links.
 bash benchmarks/network.sh
 
+# A volume outlives each task. Even a stopped task holds its mount reservation.
+printf 'VALUE=from-file\n' > "$work/env"
+roka run --name records --env-file "$work/env" -v records:/data -w /data \
+    --entrypoint /bin/busybox "$client" sh -c 'echo first; echo "$VALUE" > saved; echo last'
+test "$(roka logs --tail 1 --follow records)" = last
+roka ps -a --json | jq -e 'any(.[]; .name == "records" and .state == "exited")'
+roka volume ls --json | jq -e 'index("records") != null'
+if roka volume rm records; then exit 1; fi
+roka rm records
+test "$(roka run --rm -v records:/data:ro "$client" /bin/busybox cat /data/saved)" = from-file
+roka volume rm records
+roka volume ls --json | jq -e 'index("records") == null'
+
+# Verify actual DNS and application traffic on a shared bridge without
+# publishing the server on a host port.
+roka run -d --name greeting --network services --network-alias hello "$client" \
+    /bin/busybox sh -c 'echo welcome > /index.html; exec /bin/busybox httpd -f -p 8080 -h /'
+test "$(roka run --rm --network services "$client" /bin/busybox wget -T 5 -qO- http://hello:8080/)" = welcome
+roka stop -t 1 greeting
+roka rm greeting
+
 # Kill the client while the app is live. Recovery must retain auto-removal
 # even when Stop cancels the normal restart monitor.
 roka run --rm --name abandoned "$probe" /probe hold &

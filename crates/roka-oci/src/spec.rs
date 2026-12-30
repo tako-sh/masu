@@ -18,6 +18,7 @@ mod process;
 mod seccomp;
 #[cfg(test)]
 mod tests;
+pub(crate) mod volumes;
 
 /// The launcher compiles this policy at build time and the runtime verifies it at startup.
 pub fn seccomp_profile() -> Value {

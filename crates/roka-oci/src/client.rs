@@ -73,6 +73,7 @@ impl Recovery {
             | Request::Ps { .. }
             | Request::List(_)
             | Request::Inspect(_)
+            | Request::Volumes
             | Request::Images
             | Request::Image(_) => {
                 if failure == ErrorKind::NotFound && self.first_failure.is_none() {
@@ -256,6 +257,16 @@ pub async fn forward_port(port: u16) -> Result<UnixStream, String> {
         .await
         .map_err(error)??;
     Ok(socket)
+}
+
+/// List qualified named volumes in this supervisor's data directory.
+pub async fn volumes() -> Result<Vec<String>, String> {
+    call(Request::Volumes).await
+}
+
+/// Explicitly remove a project-qualified volume not in use by any task.
+pub async fn remove_volume(name: &str) -> Result<(), String> {
+    call(Request::RemoveVolume(name.into())).await
 }
 
 /// List local images including their canonical user-visible tags.
