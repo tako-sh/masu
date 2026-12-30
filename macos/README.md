@@ -43,3 +43,18 @@ Run `python3 benchmark.py > benchmarks-macos.json` inside the unpacked bundle. U
 - `memory_mib` samples 0, 1, 10 and 50 sleeping containers, a four-command burst with 50 still running, and the empty VM after the idle reclaim window. Each phase reports five readings, the median and p95. Guest usage is Linux MemTotal minus MemAvailable, including apps. Host RSS covers the controller and helper. The separate VM service RSS is reported only when one new service is identifiable. These figures overlap and should never be added together.
 
 For automated measurements, opt in on the manual macOS preview workflow on master. The benchmark job needs a dedicated Apple Silicon runner labelled `masu-bench` with hardware virtualization. Use a disposable runner restricted to trusted workflows. Download `benchmarks-macos` for the JSON. Regular preview builds need no dedicated runner.
+
+### Compare with OrbStack
+
+Start OrbStack and make sure the Docker CLI, Buildx and the local [`orbstack` context](https://docs.orbstack.dev/docker/#docker-context-socket) are available. Close other workloads for a quiet baseline. Run this in the unpacked preview, or select `orbstack` on the manual workflow with the same setup on the runner.
+
+```sh
+python3 benchmark.py --compare orbstack > benchmarks-macos.json
+```
+
+The benchmark resolves one Linux ARM64 Alpine 3.22 digest for both engines. It measures Masu first, shuts down its disposable VM, then measures OrbStack. It leaves the active Docker context and OrbStack VM alone. It removes containers and image tags created for the run. The Alpine image and BuildKit cache remain available.
+
+The JSON keeps Masu’s measurements at the top level. `orbstack` includes engine details and samples. `comparison` pairs medians and p95 values for shared workloads.
+
+- `--suite timing` compares first output, complete `run --rm`, `exec`, four concurrent runs and builds including local image loading. The 4,096-file test runs with preserved timestamps and again with changed timestamps (`_fresh_mtime`). After each OrbStack tree build the benchmark reads the edited file from the loaded image outside the timer. If a preserved timestamp leads to stale bytes, `orbstack.validation_errors` reports it and the comparison omits that pair of metrics.
+- `--suite memory` compares `MemTotal - MemAvailable` from `/proc/meminfo` inside a sleeping container at 1, 10 and 50 containers and after the burst. This includes other activity visible to the container. It cannot isolate engine overhead or macOS physical memory. Boot, idle VM readings and host RSS remain Masu-only.

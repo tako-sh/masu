@@ -49,4 +49,4 @@ The script builds a tree of small files and a single seeded file from scratch. E
 
 ## macOS
 
-The [Apple Silicon benchmark](../macos#measure-on-your-mac) records host-side latency in milliseconds and guest memory and host process RSS in MiB. Results are separate from Linux engine PSS. Run it locally with `python3 benchmark.py > benchmarks-macos.json` in the extracted preview, or select the optional hardware job in the macOS preview workflow.
+The [Apple Silicon benchmark](../macos#measure-on-your-mac) records host-side latency in milliseconds and guest memory and host process RSS in MiB. Results are separate from Linux engine PSS. Run it locally with `python3 benchmark.py > benchmarks-macos.json` in the extracted preview, or select the optional hardware job in the macOS preview workflow. Both support an [optional OrbStack comparison](../macos#compare-with-orbstack).

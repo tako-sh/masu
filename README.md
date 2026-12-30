@@ -36,7 +36,7 @@ Masu and Podman ran rootless. Docker and nerdctl ran as root. [How we measured i
 
 ### macOS
 
-The [Apple Silicon preview](macos#measure-on-your-mac) includes a separate benchmark for VM boot, command latency and memory. Run `python3 benchmark.py > benchmarks-macos.json` from the unpacked bundle. The Mac clock includes the trip through the VM.
+The [Apple Silicon preview](macos#measure-on-your-mac) measures VM boot, command latency, builds and memory. Run `python3 benchmark.py > benchmarks-macos.json` from the unpacked bundle. To compare with a running [OrbStack installation](macos#compare-with-orbstack), add `--compare orbstack`. The Mac clock includes the trip through the VM.
 
 ## Install
 

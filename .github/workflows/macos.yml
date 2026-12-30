@@ -6,6 +6,10 @@ on:
         description: Also measure on a dedicated Apple Silicon runner labelled masu-bench
         type: boolean
         default: false
+      orbstack:
+        description: Run the benchmark with a running OrbStack installation on masu-bench
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -68,7 +72,7 @@ jobs:
           overwrite: true
 
   benchmark:
-    if: inputs.benchmark && github.ref == 'refs/heads/master'
+    if: (inputs.benchmark || inputs.orbstack) && github.ref == 'refs/heads/master'
     needs: package
     runs-on: [self-hosted, macOS, ARM64, masu-bench]
     timeout-minutes: 20
@@ -79,12 +83,18 @@ jobs:
           path: preview
       - name: Measure VM memory and command latency on Apple Silicon
         working-directory: preview
+        env:
+          COMPARE_ORBSTACK: ${{ inputs.orbstack }}
         run: |
           shasum -a 256 -c masu-macos-arm64.tar.gz.sha256
           tar -xzf masu-macos-arm64.tar.gz
           cd masu-macos-arm64
           test "$(cat revision)" = "$GITHUB_SHA"
-          python3 benchmark.py > "$RUNNER_TEMP/benchmarks-macos.json"
+          args=()
+          if [[ "$COMPARE_ORBSTACK" == true ]]; then
+            args+=(--compare orbstack)
+          fi
+          python3 benchmark.py "${args[@]}" > "$RUNNER_TEMP/benchmarks-macos.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benchmarks-macos

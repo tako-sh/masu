@@ -1,8 +1,10 @@
 """Test the host benchmark without requiring nested virtualization."""
+import io
 import json
 from pathlib import Path
 import socket
 import struct
+import tarfile
 import tempfile
 from threading import Thread
 import unittest
@@ -35,6 +37,108 @@ class CopyTest(unittest.TestCase):
     def test_unchanged_id_after_edit_fails(self):
         with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(ValueError, "reused"):
             benchmark.measure_copy_tree(Path(root) / "tree", lambda *a, **kw: b"stale", rounds=1)
+
+    def test_fresh_time_edits_have_distinct_timestamps(self):
+        with tempfile.TemporaryDirectory() as root:
+            project = Path(root) / "tree"
+            stamps = []
+
+            def run(*args, metric=None):
+                target = project / "src/32/0"
+                if metric:
+                    self.assertTrue(metric.endswith("_fresh_mtime"))
+                stamps.append(target.stat().st_mtime_ns)
+                return target.read_bytes()
+
+            benchmark.measure_copy_tree(project, run, rounds=1, preserve_time=False, marker=b"deadbeef")
+            self.assertEqual((project / "src/0/0").read_bytes(), b"deadbeef")
+            self.assertEqual(stamps, [stamps[0], stamps[0], stamps[0] + 10**9, stamps[0] + 10**9])
+
+
+class OrbStackTest(unittest.TestCase):
+    def setup_engine(self):
+        digest = "sha256:" + "a" * 64
+        index = {"manifests": [
+            {"platform": {"os": "linux", "architecture": "amd64"}, "digest": "sha256:" + "b" * 64},
+            {"platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}, "digest": digest},
+        ]}
+        info = dict(OSType="linux", Architecture="aarch64", ServerVersion="28", KernelVersion="6",
+                    NCPU=8, ContainersRunning=0)
+        with patch.dict(benchmark.os.environ, DOCKER_HOST="tcp://unused", BUILDX_BUILDER="other"):
+            with patch.object(benchmark.subprocess, "check_output", side_effect=[
+                    f"unix://{Path.home()}/.orbstack/run/docker.sock\n".encode(),
+                    json.dumps(info).encode(), json.dumps(index).encode()]) as call:
+                engine = benchmark.OrbStack()
+                for args, kwargs in call.call_args_list:
+                    self.assertEqual(args[0][:3], ["docker", "--context", "orbstack"])
+                    self.assertNotIn("DOCKER_HOST", kwargs["env"])
+                    self.assertNotIn("BUILDX_BUILDER", kwargs["env"])
+        self.assertEqual(engine.image, "docker.io/library/alpine@" + digest)
+        return engine
+
+    def test_rejects_remote_context_before_contacting_engine(self):
+        with patch.object(benchmark.subprocess, "check_output", return_value=b"tcp://remote") as call:
+            with self.assertRaisesRegex(ValueError, "local OrbStack"):
+                benchmark.OrbStack()
+            self.assertEqual(call.call_count, 1)
+            self.assertEqual(call.call_args.args[0][3:5], ["context", "inspect"])
+
+    def test_builder_and_cleanup_are_scoped(self):
+        engine = self.setup_engine()
+        args = engine.build("/work", "-t", "tree-bench", "--no-cache")
+        self.assertEqual(args[:5], ["buildx", "build", "--builder", "orbstack", "--load"])
+        self.assertIn("--no-cache", args)
+        tag = engine.tags[0]
+        self.assertIn(tag, args)
+        engine.build("/work", "-t", "tree-bench")  # Failed before producing a tag
+        with patch.object(engine, "call", side_effect=[
+                b"abc", b"", (tag + "\nother:latest").encode(), b""]) as call:
+            engine.cleanup()
+            self.assertEqual([entry.args for entry in call.call_args_list], [
+                ("ps", "-aq", "--filter", "label=" + engine.label),
+                ("rm", "-f", "abc"),
+                ("image", "ls", "--format", "{{.Repository}}:{{.Tag}}", engine.name),
+                ("image", "rm", "--no-prune", tag),
+            ])
+
+    def test_check_loaded_bytes_and_remove_probe(self):
+        engine = self.setup_engine()
+        engine.build("/tree", "-t", "tree-bench")
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tree:
+            for index in range(4096):
+                item = tarfile.TarInfo(f"src/{index // 64}/{index % 64}")
+                item.size = 8
+                tree.addfile(item, io.BytesIO(b"00000000"))
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "src/32/0"
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b"00000000")
+            with patch.object(benchmark.subprocess, "check_output",
+                              side_effect=[b"abc", archive.getvalue(), b""] * 2) as call:
+                self.assertEqual(engine.tree_value(root), b"00000000")
+                target.write_bytes(b"00000001")
+                with self.assertRaises(benchmark.StaleCopy):
+                    engine.tree_value(root)
+                self.assertEqual(call.call_args.args[0], [*engine.command, "rm", "abc"])
+
+    def test_only_shared_measurements_are_compared(self):
+        one, two = benchmark.summary([1]), benchmark.summary([2])
+        masu = dict(timing_ms=dict(exec=one, boot=one, edited_copy_4096_files=one),
+                    memory_mib={"0": {"guest_used": one}, "1": {"visible_used": one}})
+        orb = dict(timing_ms=dict(exec=two), memory_mib={"1": {"visible_used": two}})
+        result = benchmark.comparison(masu, orb)
+        self.assertEqual(set(result["timing_ms"]), {"exec"})
+        self.assertEqual(set(result["container_visible_used_mib"]), {"1"})
+        self.assertEqual(result["timing_ms"]["exec"]["median"], {"masu": 1, "orbstack": 2})
+        self.assertEqual(result["container_visible_used_mib"]["1"]["p95"], {"masu": 1, "orbstack": 2})
+
+    def test_visible_memory(self):
+        data = benchmark.visible_memory(b"MemTotal: 4096 kB\nMemFree: 150 kB\nMemAvailable: 1024 kB")
+        self.assertEqual(data, {"visible_total": 4, "visible_used": 3})
+        for invalid in (b"", b"MemTotal: 10 kB\nMemAvailable: 11 kB", b"MemTotal: 42 MB"):
+            with self.assertRaises(ValueError):
+                benchmark.visible_memory(invalid)
 
 
 class MemoryTest(unittest.TestCase):

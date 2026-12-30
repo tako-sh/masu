@@ -1,11 +1,13 @@
 """Measure the Apple Silicon preview from the host. Run in the unpacked bundle."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import io
 import json
 from math import ceil
 import os
 from pathlib import Path
 import platform
+import re
 from select import select
 import shutil
 import socket
@@ -13,7 +15,9 @@ import struct
 from statistics import median
 import subprocess
 import sys
+import tarfile
 import tempfile
+import uuid
 from time import perf_counter_ns, sleep
 
 
@@ -22,7 +26,7 @@ def summary(values):
                 samples=values)
 
 
-def measure_copy_tree(project, run, rounds=20):
+def measure_copy_tree(project, run, rounds=20, preserve_time=True, marker=None):
     # Hold the byte count small to expose directory walks over VirtioFS.
     src = project / "src"
     src.mkdir(parents=True)
@@ -33,23 +37,33 @@ def measure_copy_tree(project, run, rounds=20):
         sub.mkdir()
         for index in range(64):
             (sub / str(index)).write_bytes(b"00000000")
+    # OrbStack's BuildKit cache persists across runs. Give both engines the
+    # same unique tree so an edit can't hit a previous benchmark's layer.
+    if marker:
+        (src / "0" / "0").write_bytes(marker)
     target = src / "32" / "0"
+    # Distinct revisions keep the two edit workloads out of each other's cache.
+    base = 0 if preserve_time else 10000000
+    if base:
+        target.write_bytes(f"{base:08d}".encode())
     ignored = src / "ignored"
     ignored.write_text("initial")
     build = ("build", str(project), "-t", "tree-bench")
+    suffix = "" if preserve_time else "_fresh_mtime"
     current = run(*build)
     for trial in range(1, rounds + 1):
         ignored.write_text(str(trial))
-        if run(*build, metric="cached_copy_4096_files") != current:
+        if run(*build, metric="cached_copy_4096_files" + suffix) != current:
             raise ValueError("An ignored edit changed the image ID")
         # A same-size change must still invalidate a cached tree, including
         # when a file sync tool preserves timestamps.
         info = target.stat()
-        target.write_bytes(f"{trial:08d}".encode())
-        os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
-        edited = run(*build, metric="edited_copy_4096_files")
+        target.write_bytes(f"{base + trial:08d}".encode())
+        modified = info.st_mtime_ns if preserve_time else info.st_mtime_ns + 1_000_000_000
+        os.utime(target, ns=(info.st_atime_ns, modified))
+        edited = run(*build, metric="edited_copy_4096_files" + suffix)
         if edited == current:
-            raise ValueError("A source edit reused the previous image ID")
+            raise StaleCopy("A source edit reused the previous image ID")
         current = edited
     if run(*build, "--no-cache") != current:
         raise ValueError("Cached and uncached image IDs differ")
@@ -95,25 +109,141 @@ def sample_memory(home, baseline, expected):
     return data
 
 
-def measure(home, suite):
-    binary = str(Path.cwd() / "masu")
-    env = dict(os.environ, HOME=str(home))
+def arm_image(index):
+    for manifest in index["manifests"]:
+        target = manifest.get("platform", {})
+        if (target.get("os") == "linux" and target.get("architecture") == "arm64"
+                and target.get("variant", "v8") == "v8"
+                and re.fullmatch("sha256:[0-9a-f]{64}", manifest["digest"])):
+            return "docker.io/library/alpine@" + manifest["digest"]
+    raise ValueError("Alpine index has no Linux ARM64 image")
+
+
+class OrbStack:
+    """Use only the local OrbStack engine and its integrated BuildKit builder."""
+
+    def __init__(self):
+        self.command = ["docker", "--context", "orbstack"]
+        self.env = os.environ.copy()
+        for key in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_DEFAULT_PLATFORM",
+                    "BUILDX_BUILDER", "BUILDKIT_HOST", "DOCKER_BUILDKIT"):
+            self.env.pop(key, None)
+        self.name = "masu-bench-" + uuid.uuid4().hex
+        self.label = "dev.masu.benchmark=" + self.name
+        self.tags = []
+        endpoint = self.call("context", "inspect", "orbstack", "--format",
+                             "{{.Endpoints.docker.Host}}").decode()
+        local = Path.home() / ".orbstack/run/docker.sock"
+        if not endpoint.startswith("unix://") or Path(endpoint[7:]).resolve() != local.resolve():
+            raise ValueError("Expected the local OrbStack Docker socket at ~/.orbstack/run/docker.sock")
+        info = json.loads(self.call("info", "--format", "{{json .}}"))
+        if info["OSType"] != "linux" or info["Architecture"] not in ("arm64", "aarch64"):
+            raise ValueError("Expected the Linux ARM64 OrbStack engine")
+        self.metadata = dict(docker_server=info["ServerVersion"], kernel=info["KernelVersion"],
+                             cpus=info["NCPU"], running_at_start=info["ContainersRunning"])
+        index = self.call("buildx", "imagetools", "inspect", "--builder", "orbstack",
+                          "--raw", "docker.io/library/alpine:3.22")
+        self.image = arm_image(json.loads(index))
+
+    def call(self, *args):
+        return subprocess.check_output([*self.command, *args], env=self.env, timeout=180).strip()
+
+    def build(self, project, *args):
+        # A separate tag for each load lets cleanup remove old versions
+        # without pruning any pre-existing images or the user's build cache.
+        tag = f"{self.name}:build-{len(self.tags)}"
+        self.tags.append(tag)
+        flags = ["--no-cache"] if "--no-cache" in args else []
+        return ["buildx", "build", "--builder", "orbstack", "--load", "--quiet",
+                "--platform", "linux/arm64", "--provenance=false", "-t", tag, *flags, project]
+
+    def tree_value(self, project):
+        # BuildKit image IDs can include creation time and attestations.
+        # Check the loaded files outside the timer without starting an image.
+        container = self.call("create", "--platform", "linux/arm64", "--label", self.label,
+                              self.tags[-1], "/unused").decode()
+        try:
+            archive = subprocess.check_output([*self.command, "cp", container + ":/src", "-"],
+                                              env=self.env, timeout=60)
+        finally:
+            self.call("rm", container)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tree:
+            names = {Path(item.name): item for item in tree if item.isfile()}
+            target = Path("src/32/0")
+            if len(names) != 4096 or target not in names or Path("src/ignored") in names:
+                raise ValueError("Unexpected COPY contents in OrbStack image")
+            value = tree.extractfile(names[target]).read()
+        if value != (Path(project) / target).read_bytes():
+            raise StaleCopy("OrbStack loaded stale bytes after a source edit")
+        return value
+
+    def cleanup(self):
+        # Also catch a timed-out client that never received its container ID.
+        ids = self.call("ps", "-aq", "--filter", "label=" + self.label).decode().split()
+        if ids:
+            self.call("rm", "-f", *ids)
+        if self.tags:
+            existing = set(self.call("image", "ls", "--format", "{{.Repository}}:{{.Tag}}",
+                                     self.name).decode().split())
+            tags = sorted(existing.intersection(self.tags))
+            if tags:
+                self.call("image", "rm", "--no-prune", *tags)
+
+
+class StaleCopy(ValueError):
+    pass
+
+
+def visible_memory(data):
+    fields = {}
+    for line in data.splitlines():
+        if line.startswith((b"MemTotal:", b"MemAvailable:")):
+            name, value, unit = line.split()
+            if unit != b"kB":
+                raise ValueError("Unexpected /proc/meminfo units")
+            fields[name] = int(value)
+    total, available = fields.get(b"MemTotal:", 0), fields.get(b"MemAvailable:", 0)
+    if not 0 < available <= total:
+        raise ValueError("Invalid container memory reading")
+    return {"visible_used": (total - available) / 1024, "visible_total": total / 1024}
+
+
+def comparison(masu, orb):
+    def pair(left, right):
+        return {stat: {"masu": left[stat], "orbstack": right[stat]} for stat in ("median", "p95")}
+
+    times = {key: pair(stats, orb["timing_ms"][key])
+             for key, stats in masu["timing_ms"].items() if key in orb["timing_ms"]}
+    memory = {phase: pair(stats["visible_used"], orb["memory_mib"][phase]["visible_used"])
+              for phase, stats in masu["memory_mib"].items() if phase in orb["memory_mib"]}
+    return {"timing_ms": times, "container_visible_used_mib": memory}
+
+
+def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
+    command = orb.command if orb else [str(Path.cwd() / "masu")]
+    env = orb.env if orb else dict(os.environ, HOME=str(home))
+    prefix = orb.name + "-" if orb else ""
+    errors = {}
     samples = {}
 
     def record(name, start):
         samples.setdefault(name, []).append((perf_counter_ns() - start) / 1e6)
 
     def run(*args, metric=None, expected=None):
+        build = orb and args[0] == "build"
+        actual = orb.build(*args[1:]) if build else args
         start = perf_counter_ns()
-        data = subprocess.check_output([binary, *args], env=env, timeout=180)
+        data = subprocess.check_output([*command, *actual], env=env, timeout=180)
         if metric:
             record(metric, start)
         if expected is not None and data.strip() != expected:
             raise ValueError(f"Unexpected {args[0]} output: {data!r}")
+        if build and "tree-bench" in args:
+            return orb.tree_value(args[1])
         return data.strip()
 
-    image = "alpine:3.22"
-    probe = ("run", "--rm", image, "echo", "ready")
+    launch = ("run", "--label", orb.label) if orb else ("run",)
+    probe = (*launch, "--rm", image, "echo", "ready")
     project = home / "project"
     project.mkdir()
     (project / "Dockerfile").write_text('FROM scratch\nCOPY data /data\n')
@@ -121,14 +251,16 @@ def measure(home, suite):
     build = ("build", str(project), "-t", "copy-bench")
     timings = suite != "memory"
     ram = {}
-    baseline = processes()
-    run("machine", "start", metric="first_boot")
+    if not orb:
+        baseline = processes()
+        run("machine", "start", metric="first_boot")
     run("pull", image)
     if timings:
-        for _ in range(3):
-            run("machine", "stop")
-            baseline = processes()
-            run("machine", "start", metric="boot")
+        if not orb:
+            for _ in range(3):
+                run("machine", "stop")
+                baseline = processes()
+                run("machine", "start", metric="boot")
         run(*build)
     run(*probe, expected=b"ready")
 
@@ -138,7 +270,10 @@ def measure(home, suite):
         for i in range(5):
             if i:
                 sleep(1)
-            readings.append(sample_memory(home, baseline, count))
+            reading = {} if orb else sample_memory(home, baseline, count)
+            if comparison_id and count:
+                reading.update(visible_memory(run("exec", running[0], "cat", "/proc/meminfo")))
+            readings.append(reading)
         ram[phase] = {key: summary([r[key] for r in readings])
                       for key in sorted(set.intersection(*(set(r) for r in readings)))}
 
@@ -149,10 +284,12 @@ def measure(home, suite):
     if suite != "timing":
         running = []
         try:
-            for count in (0, 1, 10, 50):
+            if not orb:
+                sample("0", 0)
+            for count in (1, 10, 50):
                 while len(running) < count:
-                    name = f"bench-{len(running)}"
-                    run("run", "-d", "--name", name, image, "sleep", "3600")
+                    name = f"{prefix}bench-{len(running)}"
+                    run(*launch, "-d", "--name", name, image, "sleep", "3600")
                     running.append(name)
                 sample(str(count), count)
             with ThreadPoolExecutor(max_workers=4) as pool:
@@ -163,18 +300,20 @@ def measure(home, suite):
         finally:
             with ThreadPoolExecutor(max_workers=4) as pool:
                 list(pool.map(remove, running))
-        sleep(40)
-        sample("idle-after-reclaim", 0)
+        if not orb:
+            sleep(40)
+            sample("idle-after-reclaim", 0)
 
     if timings:
         run(*probe, expected=b"ready")
-        run("run", "-d", "--name", "idle", image, "sleep", "600")
+        idle = prefix + "idle"
+        run(*launch, "-d", "--name", idle, image, "sleep", "600")
         try:
             with ThreadPoolExecutor(max_workers=4) as pool:
                 for _ in range(20):
                     # All clocks stay on the Mac. The guest has its own timebase.
                     start = perf_counter_ns()
-                    with subprocess.Popen([binary, *probe], env=env, stdout=subprocess.PIPE, bufsize=0) as proc:
+                    with subprocess.Popen([*command, *probe], env=env, stdout=subprocess.PIPE, bufsize=0) as proc:
                         try:
                             if not select([proc.stdout], [], [], 30)[0]:
                                 raise TimeoutError("No container output")
@@ -187,7 +326,7 @@ def measure(home, suite):
                         finally:
                             if proc.poll() is None:
                                 proc.kill()
-                    run("exec", "idle", "echo", "ready", metric="exec", expected=b"ready")
+                    run("exec", idle, "echo", "ready", metric="exec", expected=b"ready")
                     start = perf_counter_ns()
                     jobs = [pool.submit(run, *probe, expected=b"ready") for _ in range(4)]
                     for job in jobs:
@@ -195,23 +334,44 @@ def measure(home, suite):
                     record("burst_4", start)
                     run(*build, metric="cached_copy_4mib")
         finally:
-            remove("idle")
-        measure_copy_tree(home / "tree", run)
-    return {"timing_ms": {k: summary(v) for k, v in samples.items()} if timings else {},
-            "memory_mib": ram}
+            remove(idle)
+        try:
+            measure_copy_tree(home / "tree", run, marker=comparison_id)
+        except StaleCopy as error:
+            if not orb:
+                raise
+            # Never turn a stale BuildKit cache hit into a speedup.
+            for key in ("cached_copy_4096_files", "edited_copy_4096_files"):
+                samples.pop(key, None)
+            errors["preserved_mtime"] = str(error)
+        if comparison_id:
+            measure_copy_tree(home / "fresh", run, preserve_time=False, marker=comparison_id)
+    result = {"timing_ms": {k: summary(v) for k, v in samples.items()} if timings else {},
+              "memory_mib": ram}
+    if errors:
+        result["validation_errors"] = errors
+    return result
 
 
-if __name__ == "__main__":
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--suite", choices=["all", "timing", "memory"], default="all")
+    parser.add_argument("--compare", choices=["orbstack"],
+                        help="also measure a running local OrbStack Docker engine")
+    args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         sys.exit("Requires an Apple Silicon Mac")
     if not subprocess.check_output(["./masu-vm", "--check"]).strip().endswith(b"true"):
         sys.exit("Hardware virtualization unavailable")
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--suite", choices=["all", "timing", "memory"], default="all")
-    args = parser.parse_args()
+    try:
+        orb = OrbStack() if args.compare else None
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        sys.exit(f"OrbStack setup failed. Check docker --context orbstack info, Buildx "
+                 f"and access to Docker Hub.\n{error}")
+    shared = dict(image=orb.image, comparison_id=orb.name[-8:].encode()) if orb else {}
     root = Path(tempfile.mkdtemp(prefix="masu-bench.", dir="/tmp"))
     try:
-        result = measure(root, args.suite)
+        result = measure(root, args.suite, **shared)
     finally:
         # Leave evidence and the data disk intact if shutdown fails.
         stopped = subprocess.run(["./masu", "machine", "stop"], env=dict(os.environ, HOME=str(root)),
@@ -219,7 +379,19 @@ if __name__ == "__main__":
         if stopped.returncode:
             sys.exit(f"Unable to stop benchmark VM. See {root}/.masu/machine.log")
         shutil.rmtree(root)
+    if orb:
+        with tempfile.TemporaryDirectory(prefix="masu-orb.", dir="/tmp") as other:
+            try:
+                peer = measure(Path(other), args.suite, orb=orb, **shared)
+            finally:
+                orb.cleanup()
+        result.update(image=orb.image, orbstack={**orb.metadata, **peer},
+                      comparison=comparison(result, peer))
     commit = Path("revision")
     print(json.dumps({"platform": "macos-arm64", "macos": platform.mac_ver()[0],
                       "commit": commit.read_text().strip() if commit.exists() else None,
                       "suite": args.suite, **result}, indent=2))
+
+
+if __name__ == "__main__":
+    main()
