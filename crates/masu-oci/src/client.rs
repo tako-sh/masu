@@ -183,6 +183,12 @@ pub async fn exec(id: &str, args: &[String], input: Vec<u8>) -> Result<Value, St
     call(Request::Exec(id.into(), args.to_vec(), input)).await
 }
 
+/// CLI lookup accepts names and unambiguous ID prefixes. Keep the service
+/// API above restricted to the exact task ID, including when feeding stdin.
+pub async fn exec_container(key: String, args: Vec<String>) -> Result<Value, String> {
+    call(Request::ExecContainer(key, args)).await
+}
+
 pub async fn copy_assets(image: &str, source: &str) -> Result<std::fs::File, String> {
     let mut socket = connect(&Request::Assets(image.into(), source.into())).await?;
     let reply = protocol::receive::<Reply>(&mut socket)

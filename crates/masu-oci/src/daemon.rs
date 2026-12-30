@@ -267,6 +267,20 @@ impl Runtime {
         self.find(id).ok_or_else(|| "No such task".to_string())
     }
 
+    fn resolve(&self, key: &str) -> Result<String> {
+        let inv = self.inventory.lock().unwrap();
+        resolve_task(&inv.tasks, &inv.names, key)
+    }
+
+    async fn exec(&self, id: &str, args: &[String], input: Vec<u8>) -> Reply {
+        let result = self.task(id)?.task.exec_input(args, input).await?;
+        Ok(json!({
+            "exit_code": result.status.code().unwrap_or(-1),
+            "stdout": String::from_utf8_lossy(&result.stdout),
+            "stderr": String::from_utf8_lossy(&result.stderr),
+        }))
+    }
+
     fn snapshot(&self) -> Vec<Arc<Instance>> {
         self.inventory
             .lock()
@@ -409,13 +423,18 @@ impl Runtime {
 
     async fn create(&self, service: crate::service::Service) -> Result<String> {
         let job = service.job;
-        let spec = spec::Spec::try_from(service)?;
+        let mut spec = spec::Spec::try_from(service)?;
         if spec.labels.get("sh.masu.managed").map(String::as_str) != Some("true") {
             return Err("Unmanaged container request".into());
         }
         let installer = spec.option("masu-install-cache").is_some();
         let mut _mount_guard = None;
         let image = images::resolve(&spec.image)?;
+        // Only pin the selected object. Subsequent rebuilds can move a CLI
+        // tag while this container is still running or being recovered.
+        if spec.image.starts_with(crate::client::TAG_PREFIX) {
+            spec.image.clone_from(&image.id);
+        }
         let mut entropy = [0; 32];
         io::Read::read_exact(
             &mut fs::File::open("/dev/urandom").map_err(error)?,
@@ -635,10 +654,7 @@ impl Runtime {
                     inv.published.keys().collect::<Vec<_>>()
                 )));
             }
-            Request::ResolveTask(key) => {
-                let inv = self.inventory.lock().unwrap();
-                return resolve_task(&inv.tasks, &inv.names, &key).map(Value::String);
-            }
+            Request::ResolveTask(key) => return self.resolve(&key).map(Value::String),
             Request::List(labels) => {
                 return Ok(Value::Array(
                     self.snapshot()
@@ -676,11 +692,9 @@ impl Runtime {
                 let _guard = self.installs.read().await;
                 return install::present(&data_dir(), &key, &image.id, &scope).map(Value::Bool);
             }
-            Request::Exec(id, args, input) => {
-                let result = self.task(&id)?.task.exec_input(&args, input).await?;
-                return Ok(
-                    json!({"exit_code":result.status.code().unwrap_or(-1),"stdout":String::from_utf8_lossy(&result.stdout),"stderr":String::from_utf8_lossy(&result.stderr)}),
-                );
+            Request::Exec(id, args, input) => return self.exec(&id, &args, input).await,
+            Request::ExecContainer(key, args) => {
+                return self.exec(&self.resolve(&key)?, &args, Vec::new()).await;
             }
             Request::Assets(..) | Request::GcInstalls(_) | Request::ForwardPort(_) => {
                 unreachable!()

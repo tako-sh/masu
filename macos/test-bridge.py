@@ -49,6 +49,12 @@ assert b"PORTS" in command({"Ps": {"all": False}})
 run = dict(detach=False, rm=True, name=None, publish=[], env=[], user=None, memory=None,
            cpus=None, read_only=False, image="probe", command=[])
 assert command({"Run": run}).strip().isdigit()
+# Share the agent and launch workers across simultaneous foreground clients.
+with ThreadPoolExecutor(max_workers=4) as pool:
+    stamps = list(pool.map(command, [{"Run": run}] * 8))
+    assert all(stamp.strip().isdigit() for stamp in stamps)
+with connect("State") as sock, sock.makefile("rb") as reader:
+    assert json.loads(payload(reader)) == {"containers": 0, "ports": []}
 # A bad lookup must reach stderr, with a nonzero exit code.
 try:
     command({"Inspect": {"container": "no-such-container"}})
@@ -69,6 +75,7 @@ with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as slow:
 web = dict(run, detach=True, rm=False, name="web", publish=[[18081, 8080]],
            command=["/probe", "ready"])
 assert len(command({"Run": web}).strip()) == 64
+assert command({"Exec": {"container": "web", "command": ["/probe"]}}).strip().isdigit()
 with connect("State") as sock, sock.makefile("rb") as reader:
     assert json.loads(payload(reader)) == {"containers": 1, "ports": [18081]}
 with connect({"Forward": 18081}) as sock, sock.makefile("rb") as reader:

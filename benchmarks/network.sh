@@ -3,6 +3,25 @@
 set -euo pipefail
 probe=localhost/masu-probe:test
 client=localhost/masu-build:test
+# Exercise both sides of the worker pool under contention. Reuse the
+# names immediately and check that each job receives only its own output.
+python3 - "$client" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import subprocess, sys
+
+def job(i):
+    result = subprocess.run([
+        "masu", "run", "--rm", "--name", f"short-{i}", sys.argv[1],
+        "/bin/busybox", "sh", "-c", 'printf "out-$1"; printf "err-$1" >&2; exit "$1"', "job", str(i),
+    ], capture_output=True, timeout=30)
+    assert result.returncode == i, result
+    assert result.stdout == f"out-{i}".encode(), result
+    assert result.stderr == f"err-{i}".encode(), result
+
+with ThreadPoolExecutor(max_workers=8) as pool:
+    for _ in range(2):
+        list(pool.map(job, range(1, 9)))
+PY
 port=18085
 id=$(masu run -d --name isolated -p "$port:8080" "$probe" /probe private)
 ip=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"]["ip"])' \

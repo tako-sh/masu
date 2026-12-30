@@ -95,7 +95,7 @@ async fn dispatch(
             .await?
         }
         Command::Exec { container, command } => {
-            let output = client::exec(&id(&container).await?, &command, vec![]).await?;
+            let output = client::exec_container(container, command).await?;
             stdout
                 .write_all(output["stdout"].as_str().unwrap_or_default().as_bytes())
                 .await?;

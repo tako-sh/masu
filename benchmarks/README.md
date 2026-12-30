@@ -19,7 +19,7 @@ Three Ubuntu x86-64 VMs each preload the same local static probe. Masu and Podma
 - HTTP checks a unique loopback response from a new container. Burst runs four concurrent run-rm calls. Exec runs inside an existing container.
 - Cached and rebuild time a tagged build with a BusyBox SHA-256 step over 4 MiB of deterministic input. Rebuild uses `--no-cache`. Each block ends by verifying the digest. Standalone nerdctl has no integrated builder.
 
-After measuring, the first VM checks standalone container isolation, DNS resolution, port forwarding across a supervisor restart and immediate port reuse. These checks do not contribute timing samples.
+After measuring, the first VM runs concurrent short commands twice with the same names and checks each exit code, stdout and stderr. It also checks isolation, DNS, port forwarding across a supervisor restart and immediate port reuse. A final test holds a network namespace open past removal, verifies that its link is down and checks that Linux reclaims the pair when the holder exits. These checks are outside the timed samples.
 
 The [Apple Silicon preview](../macos#measure-on-your-mac) has a separate benchmark that measures VM boot and end-to-end command latency from the Mac.
 

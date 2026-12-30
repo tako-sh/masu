@@ -20,21 +20,22 @@ pub async fn pull(image: &str) -> Result<String> {
     Ok(id)
 }
 
-async fn image_id(image: &str) -> Result<String> {
+async fn create(mut service: Service, image: &str) -> Result<String> {
     let raw = image.strip_prefix("sha256:").unwrap_or(image);
     if is_id(raw) {
-        return Ok(format!("sha256:{raw}"));
+        service.image = format!("sha256:{raw}");
+        return Ok(client::create(service).await?);
     }
     let reference = ImageRef::parse(image)?.canonical_name();
-    match client::inspect_image(&client::local_tag(&reference)).await {
-        Ok(info) => {
-            let id = info["Id"]
-                .as_str()
-                .filter(|id| is_id(id))
-                .ok_or("invalid image ID from runtime")?;
-            Ok(format!("sha256:{id}"))
+    // Resolve the tag under the same image lease used for creation. Only
+    // retry a confirmed miss, never a lost response or a failed launch.
+    service.image = client::local_tag(&reference);
+    match client::create(service.clone()).await {
+        Ok(id) => Ok(id),
+        Err(err) if err == "image not found" => {
+            service.image = pull(&reference).await?;
+            Ok(client::create(service).await?)
         }
-        Err(err) if err == "image not found" => pull(&reference).await,
         Err(err) => Err(err.into()),
     }
 }
@@ -79,9 +80,10 @@ pub async fn run(
         };
         service.env.push(pair);
     }
-    service.image = image_id(&args.image).await?;
-    service.labels.push(("sh.masu.image".into(), args.image));
-    let id = client::create(service).await?;
+    service
+        .labels
+        .push(("sh.masu.image".into(), args.image.clone()));
+    let id = create(service, &args.image).await?;
     if let Err(err) = client::start(&id).await {
         // A lost start response can mean the process is already live.
         if let Ok(info) = client::inspect(&id).await

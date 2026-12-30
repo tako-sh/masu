@@ -20,6 +20,10 @@ fn cli(home: &Path) -> Command {
 }
 
 async fn respond(socket: &UnixListener, handler: impl FnOnce(Value) -> Value) {
+    respond_raw(socket, |msg| json!({"Ok":handler(msg)})).await
+}
+
+async fn respond_raw(socket: &UnixListener, handler: impl FnOnce(Value) -> Value) {
     timeout(Duration::from_secs(10), async {
         let (mut stream, _) = socket.accept().await.unwrap();
         let len = stream.read_u32().await.unwrap();
@@ -27,7 +31,7 @@ async fn respond(socket: &UnixListener, handler: impl FnOnce(Value) -> Value) {
         let mut buf = vec![0; len as usize];
         stream.read_exact(&mut buf).await.unwrap();
         let response = handler(serde_json::from_slice(&buf).unwrap());
-        let bytes = serde_json::to_vec(&json!({"Ok":response})).unwrap();
+        let bytes = serde_json::to_vec(&response).unwrap();
         stream.write_u32(bytes.len() as u32).await.unwrap();
         stream.write_all(&bytes).await.unwrap();
     })
@@ -122,13 +126,8 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     ]);
     let serve = async {
         respond(&socket, |msg| {
-            assert_eq!(msg, json!({"Image":tag}));
-            json!({"Id":&image[7..]})
-        })
-        .await;
-        respond(&socket, |msg| {
             let request = &msg["Create"];
-            assert_eq!(request["image"], image);
+            assert_eq!(request["image"], tag);
             assert_eq!(
                 request["program"]["command"],
                 json!(["echo", "--rm", "a b"])
@@ -154,4 +153,79 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     assert_eq!(output.stdout, b"hello\n");
     assert_eq!(output.stderr, b"warning\n");
+}
+
+#[tokio::test]
+async fn only_a_missing_tag_triggers_a_pull_and_create_by_digest() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("masu-oci");
+    fs::create_dir(&runtime).unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    let mut cmd = cli(temp.path());
+    cmd.args(["run", "-d", "--name", "web", "demo"]);
+    let tag = "tag:docker.io/library/demo:latest";
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let id = "b".repeat(64);
+    let serve = async {
+        respond_raw(&socket, |msg| {
+            assert_eq!(msg["Create"]["image"], tag);
+            json!({"Err":"image not found"})
+        })
+        .await;
+        respond(&socket, |msg| {
+            assert_eq!(msg, json!({"Pull":["docker.io/library/demo:latest",null]}));
+            json!(digest)
+        })
+        .await;
+        respond(&socket, |msg| {
+            assert_eq!(msg, json!({"Tag":[digest, tag]}));
+            Value::Null
+        })
+        .await;
+        respond(&socket, |msg| {
+            assert_eq!(msg["Create"]["image"], digest);
+            assert_eq!(msg["Create"]["name"], "web");
+            json!(id)
+        })
+        .await;
+        respond(&socket, |msg| {
+            assert_eq!(msg, json!({"Start":id}));
+            Value::Null
+        })
+        .await;
+    };
+    let (status, ()) = tokio::join!(cmd.output(), serve);
+    assert_eq!(status.unwrap().stdout, format!("{id}\n").as_bytes());
+
+    let reject = respond_raw(&socket, |msg| {
+        assert_eq!(msg["Create"]["image"], tag);
+        json!({"Err":"Container name already in use"})
+    });
+    let (status, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(cmd.output(), reject)
+    })
+    .await
+    .unwrap();
+    let output = status.unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("already in use"));
+}
+
+#[tokio::test]
+async fn exec_resolves_and_runs_in_one_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("masu-oci");
+    fs::create_dir(&runtime).unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    let mut cmd = cli(temp.path());
+    cmd.args(["exec", "web", "/probe", "a b"]);
+    let run = respond(&socket, |msg| {
+        assert_eq!(msg, json!({"ExecContainer":["web",["/probe","a b"]]}));
+        json!({"exit_code": 9, "stdout":"out", "stderr":"err"})
+    });
+    let (status, ()) = tokio::join!(cmd.output(), run);
+    let output = status.unwrap();
+    assert_eq!(output.status.code(), Some(9));
+    assert_eq!(output.stdout, b"out");
+    assert_eq!(output.stderr, b"err");
 }

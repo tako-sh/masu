@@ -5,7 +5,7 @@ use super::{Response, Task, message, process::Process};
 use rustix::process::Signal;
 use std::{
     fs,
-    io::{Error, ErrorKind, Result},
+    io::{Error, ErrorKind, Result, Write},
     path::Path,
     process::{Output, Stdio},
     time::Duration,
@@ -101,7 +101,7 @@ impl Task {
             .mode(0o600)
             .open(&process)?;
         super::runtime::verify(&task.bundle)?;
-        serde_json::to_writer(&mut file, args)?;
+        file.write_all(&serde_json::to_vec(args)?)?;
         drop(file);
         let mut command = super::runtime::command()?;
         command
