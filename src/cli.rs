@@ -12,6 +12,9 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Command {
+    /// Check Linux prerequisites and the running supervisor without starting a container
+    #[cfg(target_os = "linux")]
+    Doctor,
     /// Control the shared Linux VM
     #[cfg(target_os = "macos")]
     Machine {
@@ -34,7 +37,7 @@ pub(crate) enum Command {
     Inspect { container: String },
     /// Print the container's retained output
     Logs { container: String },
-    /// Run a non-interactive command inside a running container
+    /// Run a non-interactive command (15 s timeout, 64 KiB per output stream)
     Exec {
         container: String,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]

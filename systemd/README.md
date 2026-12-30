@@ -44,9 +44,11 @@ mkdir -p ~/.config/systemd/user
 install -m 644 systemd/*.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now masu-runtime.service
-masu-runtime runtime-ctl check
+masu doctor
 masu run --rm alpine:latest echo hello
 ```
+
+`masu doctor` reports all checks and exits with status 1 if any fail. It checks for host helpers and the TUN device, runs the same umoci version check as the unpacker, reads the live anchor's ID maps and delegated controllers, and checks the supervisor's CLI protocol. It never pulls an image or starts a container. The final command above exercises the full launch path. For a supervisor-only check, use `masu-runtime runtime-ctl check`.
 
 Use `loginctl enable-linger "$USER"` if workloads need to stay up after logout. The namespace anchor retains workload scopes and network namespaces across supervisor restarts. Restart only `masu-runtime.service` when testing supervisor recovery. Stopping the anchor disrupts running containers.
 
@@ -65,4 +67,4 @@ systemctl --user status masu-runtime{,-network,-anchor}.service
 journalctl --user -u 'masu-runtime*' -n 100 --no-pager
 ```
 
-Task records are private to the current boot under `$XDG_RUNTIME_DIR/masu-oci`. Images, volumes and logs live in `~/.local/share/masu-runtime`. The builder uses a separate cache under `~/.cache/masu/builder` by default. Run the CLI as the same user that owns the runtime.
+Task records are private to the current boot under `$XDG_RUNTIME_DIR/masu-oci`. Images, volumes, writable layers and logs live in `~/.local/share/masu-runtime`. At startup the supervisor reclaims writable layers and logs whose task records have disappeared, including after a reboot. Images and persistent volumes survive this cleanup. The builder uses a separate cache under `~/.cache/masu/builder` by default. Run the CLI as the same user that owns the runtime.

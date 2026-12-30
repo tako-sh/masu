@@ -12,6 +12,7 @@ mod registry;
 mod unpack;
 
 pub use assets::{directory_in_root, open_in_root};
+pub use unpack::checked_umoci;
 
 use rustix::{
     fs::{self as sys, Mode, OFlags, RenameFlags},

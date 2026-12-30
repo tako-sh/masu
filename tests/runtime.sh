@@ -2,6 +2,7 @@
 # Use the release archive installed by benchmarks/setup.sh on a fresh runner.
 set -euo pipefail
 [[ $GITHUB_ACTIONS = true && $RUNNER_ENVIRONMENT = github-hosted ]]
+masu doctor
 work=$(mktemp -d)
 probe=localhost/masu-probe:test
 client=localhost/masu-build:test
@@ -13,6 +14,31 @@ printf 'FROM scratch\nCOPY busybox /bin/busybox\n' > "$work/client/Dockerfile"
 masu build "$work/probe" -t "$probe"
 masu build "$work/client" -t "$client"
 masu run --rm "$probe" | grep -Eq '^[0-9]+$'
+
+# Verify a cached export and repair a same-size corrupted public layer.
+layout="$work/oci"
+export_image() {
+    masu build "$work/client" --oci "$layout" "$@"
+}
+config=$(export_image)
+manifest=$(jq -er '.manifests[0].digest' "$layout/index.json")
+blobs="$layout/blobs/sha256"
+layer=$(jq -er '.layers[0].digest' "$blobs/${manifest#sha256:}")
+file="$blobs/${layer#sha256:}"
+size=$(stat -c %s "$file")
+truncate -s 0 "$file"
+truncate -s "$size" "$file"
+test "$(export_image)" = "$config"
+for digest in "$manifest" "$config" "$layer"; do
+    hash=${digest#sha256:}
+    printf '%s  %s\n' "$hash" "$blobs/$hash" | sha256sum -c -
+done
+touch -r "$work/client/busybox" "$work/stamp"
+printf 'edited' | dd of="$work/client/busybox" conv=notrunc status=none
+touch -r "$work/stamp" "$work/client/busybox"
+edited=$(export_image)
+test "$edited" != "$config"
+test "$(export_image --no-cache)" = "$edited"
 
 # Guarded removal cannot stop a live process or make its name available.
 masu run -d --name held "$probe" /probe hold

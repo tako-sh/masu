@@ -11,16 +11,15 @@ on:
     branches: ["**"]
     paths:
       - .github/workflows/linux.yml
+      - .github/workflows/release.yml
       - benchmarks/setup.sh
       - benchmarks/probe.c
       - benchmarks/network.sh
       - tests/runtime.sh
       - systemd/*.service
-      - crates/masu-oci/**
-      - crates/masu-run/**
-      - src/container.rs
-      - src/main.rs
-      - src/cli.rs
+      - crates/**
+      - src/**
+      - Cargo.toml
       - Cargo.lock
   pull_request:
     branches: [master]

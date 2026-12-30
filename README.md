@@ -50,8 +50,11 @@ cd "$(dirname "$(readlink -f /usr/local/bin/masu)")"
 [Start the user services](systemd/README.md#start-the-services), then give it a spin.
 
 ```sh
+masu doctor
 masu run --rm alpine:latest echo hello
 ```
+
+On Linux, `masu doctor` checks host tools, rootless ID mappings, cgroup delegation and the running supervisor. Upgrade all three binaries together and [restart the supervisor](systemd/README.md#start-the-services) before trying a new CLI.
 
 ## Build images
 
@@ -70,6 +73,8 @@ masu build . -t hello --oci ../hello-image
 
 You can also use `--docker-tar FILE` or `--push REGISTRY/NAME:TAG`. Add `--load` to keep a local copy too.
 
+Use UTF-8 filenames in the build context. A COPY walk reports an unsupported name with its raw bytes escaped. Keep inputs stable during the build. A directory edit can require a second read on a cache miss, and Masu rejects the result if those reads disagree.
+
 ## Run containers
 
 Masu pulls missing images on the first run. Ports bind to loopback. Try nginx on `localhost:8080`.
@@ -84,6 +89,10 @@ masu rm web
 ```
 
 `masu pull IMAGE` refreshes a tag. Running containers keep their original image. See `masu --help` for the full command list.
+
+Container records last for the current boot. After a reboot, Masu can reclaim a container's writable layer and logs. Keep important data elsewhere. Local images and the builder cache live separately. For short diagnostics, `masu exec` accepts non-interactive commands with a 15-second timeout and a 64 KiB limit per output stream. It displays output as UTF-8 text.
+
+If a foreground client disconnects, a `--rm` command can still complete. The supervisor [collects the container after exit](systemd/README.md#start-the-services). If Masu reports an unknown outcome, check the command's effects before retrying.
 
 ## Development
 

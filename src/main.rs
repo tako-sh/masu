@@ -4,6 +4,8 @@ use cli::{Cli, Command};
 mod build;
 #[cfg(target_os = "linux")]
 mod container;
+#[cfg(target_os = "linux")]
+mod doctor;
 #[cfg(any(target_os = "macos", feature = "guest", test))]
 mod machine;
 
@@ -67,6 +69,11 @@ async fn dispatch(
     use container::id;
     use tokio::io::AsyncWriteExt;
     match command {
+        Command::Doctor => {
+            let (report, ready) = doctor::check().await;
+            stdout.write_all(report.as_bytes()).await?;
+            return Ok(u8::from(!ready));
+        }
         Command::Build(args) => build::run(args).await?,
         Command::Pull { image } => {
             stdout

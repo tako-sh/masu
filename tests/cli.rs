@@ -306,6 +306,33 @@ async fn only_a_missing_tag_triggers_a_pull_and_create_by_digest() {
 }
 
 #[tokio::test]
+async fn doctor_checks_the_running_protocol_even_if_host_checks_fail() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("masu-oci");
+    fs::create_dir(&runtime).unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    for protocol in [1, 999] {
+        let mut cmd = cli(temp.path());
+        cmd.arg("doctor");
+        let serve = respond(&socket, |msg| {
+            assert_eq!(msg, "RuntimeInfo");
+            json!({"backend": "masu-run", "version": "0.1.0", "protocol": protocol})
+        });
+        let (output, ()) = tokio::join!(cmd.output(), serve);
+        let output = output.unwrap();
+        let report = String::from_utf8(output.stdout).unwrap();
+        // This disposable runtime has no anchor.
+        assert!(!output.status.success());
+        assert!(report.contains("Anchor"));
+        if protocol == 1 {
+            assert!(report.contains("masu-run, protocol 1"));
+        } else {
+            assert!(report.contains("Incompatible runtime"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn lost_launch_reply_never_replays_a_mutation() {
     let temp = tempfile::tempdir().unwrap();
     let runtime = temp.path().join("masu-oci");

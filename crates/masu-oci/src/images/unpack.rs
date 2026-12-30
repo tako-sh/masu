@@ -6,10 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-// umoci gets a synthetic, verified, local-only layout. Its only writable
-// host mount is the throwaway output directory. No ambient environment,
-// runtime sockets, application mounts, registry credentials or host /proc.
-pub(super) fn unpack(image: &Path, output: &Path) -> Result<()> {
+/// Check the actual unpack helper selected by the runtime.
+pub fn checked_umoci() -> Result<&'static str> {
     let umoci = if Path::new("/usr/local/libexec/masu/umoci").try_exists()? {
         "/usr/local/libexec/masu/umoci"
     } else {
@@ -26,6 +24,14 @@ pub(super) fn unpack(image: &Path, output: &Path) -> Result<()> {
             ),
         "requires reviewed umoci 0.6.0",
     )?;
+    Ok(umoci)
+}
+
+// umoci gets a synthetic, verified, local-only layout. Its only writable
+// host mount is the throwaway output directory. No ambient environment,
+// runtime sockets, application mounts, registry credentials or host /proc.
+pub(super) fn unpack(image: &Path, output: &Path) -> Result<()> {
+    let umoci = checked_umoci()?;
     let bubblewrap = if Path::new("/usr/local/libexec/masu/userns/bwrap").try_exists()? {
         "/usr/local/libexec/masu/userns/bwrap"
     } else {
