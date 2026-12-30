@@ -20,21 +20,28 @@ pub async fn pull(image: &str) -> Result<String> {
     Ok(id)
 }
 
-async fn launch(mut service: Service, image: &str) -> Result<String> {
+async fn launch(mut service: Service, image: &str, auto_remove: bool) -> Result<String> {
+    let run = async |service| {
+        if auto_remove {
+            client::run_auto_remove(service).await
+        } else {
+            client::run(service).await
+        }
+    };
     let raw = image.strip_prefix("sha256:").unwrap_or(image);
     if is_id(raw) {
         service.image = format!("sha256:{raw}");
-        return Ok(client::run(service).await?);
+        return Ok(run(service).await?);
     }
     let reference = ImageRef::parse(image)?.canonical_name();
     // Resolve the tag under the same image lease used for creation. Only
     // retry a confirmed miss, never a lost response or a failed launch.
     service.image = client::local_tag(&reference);
-    match client::run(service.clone()).await {
+    match run(service.clone()).await {
         Ok(id) => Ok(id),
         Err(err) if err == "image not found" => {
             service.image = pull(&reference).await?;
-            Ok(client::run(service).await?)
+            Ok(run(service).await?)
         }
         Err(err) => Err(err.into()),
     }
@@ -83,7 +90,7 @@ pub async fn run(
     service
         .labels
         .push(("sh.masu.image".into(), args.image.clone()));
-    let id = launch(service, &args.image).await?;
+    let id = launch(service, &args.image, args.rm).await?;
     if args.detach {
         stdout.write_all(format!("{id}\n").as_bytes()).await?;
         stdout.flush().await?;
@@ -108,7 +115,8 @@ pub async fn run(
         client::remove_stopped(&id).await?;
     }
     printed?;
-    Ok(u8::try_from(exit).unwrap_or(1))
+    u8::try_from(exit)
+        .map_err(|_| format!("container {id} exited, but its outcome is unknown").into())
 }
 
 pub async fn logs(

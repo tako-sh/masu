@@ -131,7 +131,7 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     ]);
     let serve = async {
         respond(&socket, |msg| {
-            let request = &msg["Run"];
+            let request = &msg["RunAutoRemove"];
             assert_eq!(request["image"], tag);
             assert_eq!(
                 request["program"]["command"],
@@ -154,6 +154,68 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     assert_eq!(output.stdout, b"hello\n");
     assert_eq!(output.stderr, b"warning\n");
+}
+
+#[tokio::test]
+async fn auto_remove_distinguishes_unknown_exit_from_a_program_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let runtime = home.join("masu-oci");
+    fs::create_dir(&runtime).unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    let id = "c".repeat(64);
+    let logs = home.join(".local/share/masu-runtime/logs").join(&id);
+    fs::create_dir_all(&logs).unwrap();
+    for name in ["stdout.log", "stderr.log"] {
+        let path = logs.join(name);
+        let mut bytes = [0; 24];
+        bytes[..8].copy_from_slice(&1024u64.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    for (reply, message) in [
+        (json!({"Ok": -1}), "outcome is unknown"),
+        (json!({"Ok": 1}), ""),
+        (
+            json!({"Err": "task observer disappeared"}),
+            "task observer disappeared",
+        ),
+    ] {
+        let mut cmd = cli(home);
+        cmd.args(["run", "--rm", "example"]);
+        let serve = async {
+            respond(&socket, |msg| {
+                assert!(msg.get("RunAutoRemove").is_some());
+                json!(id)
+            })
+            .await;
+            respond_raw(&socket, |msg| {
+                assert_eq!(msg, json!({"Wait":id}));
+                reply.clone()
+            })
+            .await;
+            // A failed observer must leave the running task to the daemon.
+            if reply.get("Ok").is_some() {
+                respond(&socket, |msg| {
+                    assert_eq!(msg, json!({"RemoveStopped":id}));
+                    Value::Null
+                })
+                .await;
+            }
+        };
+        let (output, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(cmd.output(), serve)
+        })
+        .await
+        .unwrap();
+        let output = output.unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        if message.is_empty() {
+            assert!(output.stderr.is_empty());
+        } else {
+            assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+        }
+    }
 }
 
 #[tokio::test]

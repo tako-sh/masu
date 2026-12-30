@@ -12,6 +12,7 @@ pub(crate) enum Request {
     CheckRuntimeWithTcp,
     Create(Box<crate::service::Service>),
     Run(Box<crate::service::Service>),
+    RunAutoRemove(Box<crate::service::Service>),
     Start(String),
     Wait(String),
     Stop(String, u64),

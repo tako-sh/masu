@@ -56,6 +56,8 @@ Each standalone container gets its own network namespace and a routed virtual Et
 
 Removing a standalone container disconnects its link and releases its published ports. If a diagnostic tool still holds the container’s network namespace, you may see a down interface until the tool exits. Masu skips that address until Linux removes the interface.
 
+Containers launched with `masu run --rm` are single-use. The CLI normally removes the container after it finishes reading both output streams. If the client disconnects, the runtime lets the command finish and removes the container after a 60-second grace period. Restarting the supervisor restores this cleanup policy. If the supervisor loses the original exit status, the CLI reports an unknown outcome and exits with code 1. Check the command’s effects before retrying it.
+
 ## Troubleshooting
 
 ```sh

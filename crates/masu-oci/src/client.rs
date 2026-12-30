@@ -69,6 +69,10 @@ pub async fn create(service: crate::service::Service) -> Result<String, String> 
 pub async fn run(service: crate::service::Service) -> Result<String, String> {
     call(Request::Run(Box::new(service))).await
 }
+/// A one-shot container whose cleanup survives a lost launch or wait reply.
+pub async fn run_auto_remove(service: crate::service::Service) -> Result<String, String> {
+    call(Request::RunAutoRemove(Box::new(service))).await
+}
 pub async fn start(id: &str) -> Result<(), String> {
     call(Request::Start(id.into())).await
 }

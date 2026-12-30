@@ -127,6 +127,8 @@ struct Record {
     spec: Spec,
     job: bool,
     image_id: String,
+    #[serde(default)]
+    auto_remove: bool,
 }
 
 struct Instance {
@@ -456,7 +458,35 @@ impl Runtime {
         }
     }
 
-    async fn create(&self, service: crate::service::Service) -> Result<String> {
+    // The CLI acknowledges final output with RemoveStopped. If it disappears
+    // before acknowledgement, wait for exit and give any reconnecting reader
+    // a grace period. A normally removed task releases its timer immediately.
+    fn arm_auto_remove(self: &Arc<Self>, item: &Arc<Instance>) {
+        if !item.record.auto_remove {
+            return;
+        }
+        let runtime = Arc::downgrade(self);
+        let id = item.id.clone();
+        let task = item.task.clone();
+        let lifetime = item.lifecycle.subscribe();
+        tokio::spawn(async move {
+            let _ = task.wait().await;
+            drop(task);
+            if removal_due(lifetime, Duration::from_secs(60)).await
+                && let Some(runtime) = runtime.upgrade()
+                && let Err(error) = runtime.remove(&id, Removal::Stopped).await
+            {
+                tracing::warn!(%id, %error, "Could not collect auto-remove container");
+            }
+        });
+    }
+
+    async fn create(&self, service: crate::service::Service, auto_remove: bool) -> Result<String> {
+        if auto_remove
+            && (service.job || service.restart.is_some() || service.installation.is_some())
+        {
+            return Err("auto-remove requires a single run without a restart policy".into());
+        }
         let job = service.job;
         let mut spec = spec::Spec::try_from(service)?;
         if spec.labels.get("sh.masu.managed").map(String::as_str) != Some("true") {
@@ -515,6 +545,7 @@ impl Runtime {
                 spec,
                 job,
                 image_id: image.id.clone(),
+                auto_remove,
             };
             let item = Instance::new(id.clone(), bundle.clone(), record, image, &network)?;
             let service = item.clone();
@@ -549,7 +580,7 @@ impl Runtime {
         result
     }
 
-    async fn recover_task(&self, id: &str, bundle: &Path) -> Result<()> {
+    async fn recover_task(self: &Arc<Self>, id: &str, bundle: &Path) -> Result<()> {
         private(bundle)?;
         let bytes = match fs::read(bundle.join("record.json")) {
             Ok(bytes) => bytes,
@@ -577,11 +608,12 @@ impl Runtime {
         let status = item.task.adopt().await?;
         item.recover_monitor(&status)?;
 
-        self.inventory.lock().unwrap().register(item);
+        self.inventory.lock().unwrap().register(item.clone());
+        self.arm_auto_remove(&item);
         Ok(())
     }
 
-    async fn recover(&self) -> Result<()> {
+    async fn recover(self: &Arc<Self>) -> Result<()> {
         let tasks = run_dir().join("tasks");
         for entry in fs::read_dir(&tasks).map_err(error)? {
             let dir = entry.map_err(error)?;
@@ -615,7 +647,7 @@ impl Runtime {
         Ok(())
     }
 
-    async fn handle(&self, request: Request) -> Reply {
+    async fn handle(self: &Arc<Self>, request: Request) -> Reply {
         {
             let inventory = self.inventory.lock().unwrap();
             match &request {
@@ -633,17 +665,20 @@ impl Runtime {
                 _ => (),
             }
         }
+        let auto_remove = matches!(request, Request::RunAutoRemove(_));
         match request {
             Request::CheckRuntimeWithTcp => {
                 return Ok(Value::String("masu-run".into()));
             }
             Request::Create(service) => {
-                return self.create(*service).await.map(Value::String);
+                return self.create(*service, false).await.map(Value::String);
             }
-            Request::Run(service) => {
-                let id = self.create(*service).await?;
+            Request::Run(service) | Request::RunAutoRemove(service) => {
+                let id = self.create(*service, auto_remove).await?;
                 let task = self.task(&id)?;
-                if let Err(e) = task.start().await {
+                let started = task.start().await;
+                self.arm_auto_remove(&task);
+                if let Err(e) = started {
                     // Only a confirmed create miss is safe for the CLI to retry.
                     // Preserve evidence when launch may already have succeeded.
                     let _ = self.remove(&id, Removal::Unstarted).await;
@@ -651,7 +686,15 @@ impl Runtime {
                 }
                 return Ok(Value::String(id));
             }
-            Request::Start(id) => self.task(&id)?.start().await?,
+            Request::Start(id) => {
+                let item = self.task(&id)?;
+                // An acknowledgement or timer for this ID must never apply
+                // to a different execution. Auto-remove IDs are single use.
+                if item.record.auto_remove {
+                    return Err("cannot restart an auto-remove container".into());
+                }
+                item.start().await?;
+            }
             Request::Wait(id) => return self.task(&id)?.task.wait().await.map(Value::from),
             Request::Terminate(id) => self.task(&id)?.task.terminate()?,
             Request::Stop(id, grace) => {
@@ -816,7 +859,7 @@ impl Runtime {
         }
     }
 
-    async fn connection(&self, mut stream: UnixStream) -> io::Result<()> {
+    async fn connection(self: &Arc<Self>, mut stream: UnixStream) -> io::Result<()> {
         protocol::check_peer(&stream)?;
         let request = tokio::time::timeout(
             Duration::from_secs(10),
@@ -859,6 +902,13 @@ impl Runtime {
         };
         protocol::send(&mut stream, &response).await
     }
+}
+
+async fn removal_due(mut lifetime: watch::Receiver<u64>, grace: Duration) -> bool {
+    // Stop and restart notifications are not acknowledgements. Only dropping
+    // the instance (and therefore the sender) cancels deferred collection.
+    let removed = async { while lifetime.changed().await.is_ok() {} };
+    tokio::time::timeout(grace, removed).await.is_err()
 }
 
 pub async fn serve() -> Result<()> {
@@ -920,6 +970,36 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn auto_remove_intent_survives_recovery_and_defaults_off_for_old_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = json!({"spec": Spec::default(), "image_id": "image", "job": false});
+        let mut old: Record = serde_json::from_value(record.take()).unwrap();
+        assert!(!old.auto_remove);
+        old.auto_remove = true;
+        save(dir.path(), &old).unwrap();
+        let bytes = fs::read(dir.path().join("record.json")).unwrap();
+        assert!(
+            serde_json::from_slice::<Record>(&bytes)
+                .unwrap()
+                .auto_remove
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_waits_for_output_ack_or_collects_after_grace() {
+        let (sender, lifetime) = watch::channel(0);
+        sender.send_replace(1);
+        // A stop notification must not cancel collection after the CLI dies.
+        assert!(removal_due(lifetime.clone(), Duration::ZERO).await);
+        let ack = async {
+            tokio::task::yield_now().await;
+            drop(sender);
+        };
+        let (due, ()) = tokio::join!(removal_due(lifetime, Duration::from_secs(5)), ack);
+        assert!(!due);
+    }
 
     #[test]
     fn stale_removal_cannot_stop_a_new_run_or_cancel_a_pending_restart() {
