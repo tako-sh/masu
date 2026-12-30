@@ -6,7 +6,8 @@ Masu runs as a regular Linux user. The CLI connects to a private Unix socket. Ea
 
 - Native Linux amd64 or arm64 with user namespaces, rootless OverlayFS, TUN, nftables, cgroup v2 and a systemd user manager. The manager needs delegated CPU, memory and PID controllers. Use a recent systemd with `DelegateSubgroup` and `systemd-run --expand-environment`.
 - Subordinate ranges in `/etc/subuid` and `/etc/subgid`, the `newuidmap` and `newgidmap` helpers, and util-linux with `unshare --map-auto`.
-- Netavark, Aardvark DNS, slirp4netns, iproute2, nftables, coreutils, Bubblewrap and Skopeo.
+- slirp4netns, iproute2, nftables with FIB support, coreutils, Bubblewrap and Skopeo. The kernel needs veth support.
+- For named networks and service DNS, also install Netavark and Aardvark DNS.
 - [umoci 0.6.0](https://github.com/opencontainers/umoci/releases/tag/v0.6.0) at `/usr/bin/umoci` or `/usr/local/libexec/masu/umoci`. Masu checks this version before unpacking images.
 - For source builds only, a recent Rust toolchain, C/C++ build tools, pkg-config, CMake and libseccomp development files (Debian package `libseccomp-dev`).
 
@@ -48,6 +49,8 @@ masu run --rm alpine:latest echo hello
 ```
 
 Use `loginctl enable-linger "$USER"` if workloads need to stay up after logout. The namespace anchor retains workload scopes and network namespaces across supervisor restarts. Restart only `masu-runtime.service` when testing supervisor recovery. Stopping the anchor disrupts running containers.
+
+Each standalone container gets its own network namespace and a routed virtual Ethernet pair. Masu installs isolation rules in the user's private network namespace when the runtime starts. Outbound traffic goes through slirp4netns. Containers cannot connect directly to each other's private addresses. Publish ports with `-p` to reach them on host loopback.
 
 ## Troubleshooting
 

@@ -10,27 +10,27 @@ Masu is experimental. Releases run on Linux (amd64 and arm64). There’s also an
 
 ## Performance
 
-With the engine running and the image already local, Masu started its first container in **22.1 ms**. Docker took **127.5 ms**. Those are medians from three fresh Linux VMs.
+With the engine running and the image already local, Masu started its first container in **8.2 ms**. Docker took **171.6 ms**. Those are medians from three fresh Linux VMs.
 
-After warmup, Masu took **27.8 ms** to start a container and **4.4 ms** to run a command inside one.
+After warmup, Masu took **6.8 ms** to start a container and **4.1 ms** to run a command inside one.
 
 <p>
   <picture>
     <source media="(max-width: 700px)" srcset="assets/benchmark-speed-mobile.svg">
-    <img src="assets/benchmark-speed.svg" alt="Masu median startup, run --rm and exec times were 27.8, 70.0 and 4.4 ms." width="100%">
+    <img src="assets/benchmark-speed.svg" alt="Masu median startup, run --rm and exec times were 6.8, 17.5 and 4.1 ms." width="100%">
   </picture>
 </p>
 
-Masu used **10.7 MiB of RAM** with one sleeping container and **11.8 MiB** with 50. That counts the engine and its helpers, excluding the apps.
+Masu used **12.3 MiB of RAM** with one sleeping container and **13.1 MiB** with 50. That counts the engine and its helpers, excluding the apps.
 
 <p>
   <picture>
     <source media="(max-width: 700px)" srcset="assets/benchmark-memory-mobile.svg">
-    <img src="assets/benchmark-memory.svg" alt="Masu used 10.7, 10.9 and 11.8 MiB with 1, 10 and 50 containers." width="100%">
+    <img src="assets/benchmark-memory.svg" alt="Masu used 12.3, 12.4 and 13.1 MiB with 1, 10 and 50 containers." width="100%">
   </picture>
 </p>
 
-Masu and Podman ran rootless. Docker and nerdctl ran as root. [How we measured it](benchmarks) · [Run at `5c995c7`](https://github.com/tako-sh/masu/actions/runs/52644233892)
+Masu and Podman ran rootless. Docker and nerdctl ran as root. [How we measured it](benchmarks) · [Run at `7173f1a`](https://github.com/tako-sh/masu/actions/runs/52661202389)
 
 ## Install
 
