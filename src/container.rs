@@ -3,7 +3,7 @@ use crate::cli::RunArgs;
 use roka_builder::ImageRef;
 use roka_oci::{
     client,
-    service::{PublishedPort, Service},
+    service::{Mount, Network, PublishedPort, Service},
 };
 use std::{fmt::Write, io::Read};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -62,6 +62,34 @@ fn default_name() -> Result<String> {
     Ok(format!("roka-{}", hex::encode(bytes)))
 }
 
+pub(crate) const VOLUME_PROJECT: &str = "local";
+
+fn mount(value: &str) -> Result<Mount> {
+    let mut parts = value.split(':');
+    let source = parts.next().unwrap();
+    let target = parts.next().ok_or("expected SOURCE:/TARGET[:ro|rw]")?;
+    if source.is_empty() || !target.starts_with('/') {
+        return Err("expected SOURCE:/TARGET[:ro|rw]".into());
+    }
+    let read_only = match (parts.next(), parts.next()) {
+        (Some("ro"), None) => true,
+        (None | Some("rw"), None) => false,
+        _ => return Err("expected mount mode ro or rw".into()),
+    };
+    if source.starts_with('/') {
+        return Ok(Mount::bind(source, target, read_only)?);
+    }
+    if source.contains('/') {
+        return Err("bind sources must be absolute paths".into());
+    }
+    Ok(Mount::Volume {
+        source: format!("{VOLUME_PROJECT}_{source}"),
+        target: target.into(),
+        read_only,
+        nocopy: false,
+    })
+}
+
 pub async fn run(
     args: RunArgs,
     mut stdout: impl AsyncWrite + Unpin,
@@ -86,16 +114,38 @@ pub async fn run(
     service.limits.cpus = args.cpus;
     service.limits.memory = args.memory;
     service.program.command = args.command;
-    for entry in args.env {
-        let pair = if let Some((k, v)) = entry.split_once('=') {
-            (k.to_owned(), v.to_owned())
-        } else {
-            let value = std::env::var(&entry)
-                .map_err(|_| format!("missing environment variable {entry}"))?;
-            (entry, value)
-        };
-        service.env.push(pair);
+    service.program.entrypoint = args
+        .entrypoint
+        .map(|value| (!value.is_empty()).then_some(value).into_iter().collect());
+    service.limits.pids = args.pids_limit;
+    service.workdir = args.workdir;
+    service.job = args.job;
+    service.restart = args.restart;
+    if let Some(network) = args.network {
+        let mut network = Network::named(network);
+        network.aliases.push(name);
+        for alias in args.network_alias {
+            if !network.aliases.contains(&alias) {
+                network.aliases.push(alias);
+            }
+        }
+        service.networks.push(network);
     }
+    for source in args.volume {
+        let mount = mount(&source)?;
+        if matches!(&mount, Mount::Volume { .. }) {
+            service.volume_project = Some(VOLUME_PROJECT.into());
+        }
+        service.mounts.push(mount);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for entry in args.env.iter().rev() {
+        let (key, value) = entry.split_once('=').ok_or("expected KEY=VALUE")?;
+        if seen.insert(key) {
+            service.env.push((key.to_owned(), value.to_owned()));
+        }
+    }
+    service.env.reverse();
     service
         .labels
         .push(("sh.roka.image".into(), args.image.clone()));
@@ -149,10 +199,13 @@ pub async fn id(key: &str) -> Result<String> {
     Ok(client::resolve_task(key).await?)
 }
 
-pub async fn list(all: bool) -> Result<String> {
+pub async fn list(all: bool, json: bool) -> Result<String> {
     let mut output = String::new();
     let mut tasks = client::ps(all).await?;
     tasks.sort_by(|a, b| a.name.cmp(&b.name));
+    if json {
+        return Ok(format!("{}\n", serde_json::to_string(&tasks)?));
+    }
     writeln!(
         output,
         "{:<12}  {:<20}  {:<12}  {:<24}  PORTS",

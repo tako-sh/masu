@@ -102,14 +102,14 @@ async fn connect(dir: &Path) -> io::Result<UnixStream> {
 fn local_args(cmd: &mut Command) -> io::Result<()> {
     match cmd {
         Command::Run(args) => {
-            for pair in &mut args.env {
-                if !pair.contains('=') {
-                    let value = env::var(&*pair).map_err(|_| {
-                        Error::other(format!("missing environment variable {pair}"))
-                    })?;
-                    pair.push('=');
-                    pair.push_str(&value);
-                }
+            args.resolve_env()?;
+            if args.job {
+                return Err(Error::other("--job requires a Linux user service manager"));
+            }
+            if args.volume.iter().any(|source| source.starts_with('/')) {
+                return Err(Error::other(
+                    "host bind mounts require Linux. Use a named volume on macOS",
+                ));
             }
         }
         Command::Build(args) => {

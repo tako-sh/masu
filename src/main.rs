@@ -48,7 +48,10 @@ fn finish(result: Result<ExitCode>) -> ExitCode {
 }
 
 #[cfg(target_os = "linux")]
-async fn run(command: Command) -> Result<ExitCode> {
+async fn run(mut command: Command) -> Result<ExitCode> {
+    if let Command::Run(args) = &mut command {
+        args.resolve_env()?;
+    }
     use tokio::{
         io,
         signal::unix::{SignalKind, signal},
@@ -120,9 +123,9 @@ async fn dispatch(
             stdout.write_all(report.as_bytes()).await?;
         }
         Command::Run(args) => return container::run(args, stdout, stderr, interrupt).await,
-        Command::Ps { all } => {
+        Command::Ps { all, json } => {
             stdout
-                .write_all(container::list(all).await?.as_bytes())
+                .write_all(container::list(all, json).await?.as_bytes())
                 .await?
         }
         Command::Inspect { container } => {

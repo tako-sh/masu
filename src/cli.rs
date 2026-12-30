@@ -35,6 +35,9 @@ pub(crate) enum Command {
         /// Include stopped containers
         #[arg(short, long)]
         all: bool,
+        /// Emit the complete list as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Show the state of a container
     Inspect { container: String },
@@ -169,6 +172,14 @@ pub struct RunArgs {
     /// Remove the container after it exits
     #[arg(long, conflicts_with = "detach")]
     pub(crate) rm: bool,
+    /// Record a one-shot command result independently of the Linux supervisor
+    #[arg(long, conflicts_with = "rm")]
+    #[serde(default)]
+    pub(crate) job: bool,
+    /// Restart a detached service after exit
+    #[arg(long, requires = "detach", conflicts_with = "job", value_parser = ["always", "unless-stopped", "on-failure"])]
+    #[serde(default)]
+    pub(crate) restart: Option<String>,
     /// Assign a container name
     #[arg(long)]
     pub(crate) name: Option<String>,
@@ -178,6 +189,34 @@ pub struct RunArgs {
     /// Set an environment variable or inherit it by name
     #[arg(short, long, value_name = "KEY[=VALUE]")]
     pub(crate) env: Vec<String>,
+    /// Read KEY=VALUE lines before applying -e (repeatable)
+    #[arg(long, value_name = "FILE")]
+    #[serde(skip)]
+    pub(crate) env_file: Vec<PathBuf>,
+    /// Join a named bridge with service DNS
+    #[arg(long)]
+    #[serde(default)]
+    pub(crate) network: Option<String>,
+    /// Additional DNS name on the named bridge (repeatable)
+    #[arg(long, requires = "network")]
+    #[serde(default)]
+    pub(crate) network_alias: Vec<String>,
+    /// Mount a named volume or a permitted absolute Linux host path
+    #[arg(short, long, value_name = "SOURCE:/TARGET[:ro|rw]")]
+    #[serde(default)]
+    pub(crate) volume: Vec<String>,
+    /// Override the executable. An empty value clears the entrypoint
+    #[arg(long)]
+    #[serde(default)]
+    pub(crate) entrypoint: Option<String>,
+    /// Set the absolute working directory inside the container
+    #[arg(short, long)]
+    #[serde(default)]
+    pub(crate) workdir: Option<String>,
+    /// Limit the number of processes
+    #[arg(long)]
+    #[serde(default)]
+    pub(crate) pids_limit: Option<String>,
     /// Override the image user
     #[arg(short, long)]
     pub(crate) user: Option<String>,
@@ -195,6 +234,46 @@ pub struct RunArgs {
     /// Override the image command and its arguments
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub(crate) command: Vec<String>,
+}
+
+impl RunArgs {
+    // Resolve local paths and inherited values before crossing the VM boundary.
+    pub(crate) fn resolve_env(&mut self) -> std::io::Result<()> {
+        use std::io::Error;
+        let mut entries = Vec::new();
+        for path in self.env_file.drain(..) {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| Error::other(format!("{}: {e}", path.display())))?;
+            for (index, line) in text.lines().enumerate() {
+                let line = line.trim_start();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if !line
+                    .split_once('=')
+                    .is_some_and(|(key, _)| !key.is_empty() && !key.contains(char::is_whitespace))
+                {
+                    return Err(Error::other(format!(
+                        "{}:{}: expected KEY=VALUE",
+                        path.display(),
+                        index + 1
+                    )));
+                }
+                entries.push(line.to_owned());
+            }
+        }
+        for mut pair in self.env.drain(..) {
+            if !pair.contains('=') {
+                let value = std::env::var(&pair)
+                    .map_err(|_| Error::other(format!("missing environment variable {pair}")))?;
+                pair.push('=');
+                pair.push_str(&value);
+            }
+            entries.push(pair);
+        }
+        self.env = entries;
+        Ok(())
+    }
 }
 
 fn port(value: &str) -> std::result::Result<(u16, u16), String> {

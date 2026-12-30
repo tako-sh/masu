@@ -176,7 +176,20 @@ roka rm web
 
 `roka pull IMAGE` refreshes a tag. Running containers keep their original image. See `roka --help` for the full command list.
 
-Container records last for the current boot. After a reboot, Roka can reclaim a container's writable layer and logs. Keep important data elsewhere. Local images and the builder cache live separately. For short diagnostics, `roka exec` accepts non-interactive commands with a 15-second timeout and a 64 KiB limit per output stream. It displays output as UTF-8 text.
+Use a named network for service discovery. Each container registers its name and any additional `--network-alias` values. Named volumes persist across container removal and reboot.
+
+```sh
+roka run -d --name db --network app -v db-data:/var/lib/postgresql/data \
+  --env-file postgres.env --restart unless-stopped postgres:16-alpine
+roka run --rm --network app postgres:16-alpine pg_isready -h db
+roka ps -a --json
+```
+
+Set `POSTGRES_PASSWORD` in a private `postgres.env` file using literal `KEY=VALUE` lines. Later files and then `-e` take precedence. Allow time for the database to initialize. To mount a host directory on Linux, [grant access](systemd/README.md) first, then use `-v /absolute/source:/target:ro`. Writable mounts require a writable grant.
+
+For one-shot Linux jobs, use `roka run --job --name migrate IMAGE COMMAND`. A separate systemd user unit records the result even if the supervisor restarts. Use `roka inspect migrate` to check it and `roka rm migrate` to discard it. Jobs exclude automatic removal and restarts.
+
+Container records last for the current boot. After a reboot, Roka can reclaim a container's writable layer and logs. Store persistent data in a volume or a granted host directory. Local images and the builder cache live separately. For short diagnostics, `roka exec` accepts non-interactive commands with a 15-second timeout and a 64 KiB limit per output stream. It displays output as UTF-8 text.
 
 If the supervisor restarts, a foreground wait can reconnect for up to a minute per outage. Interrupted status queries such as `roka ps` and `roka inspect` retry for up to three seconds. Roka never automatically repeats a command that changes container state after a lost reply.
 

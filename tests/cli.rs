@@ -651,3 +651,69 @@ async fn exec_resolves_and_runs_in_one_request() {
     assert_eq!(output.stdout, b"out");
     assert_eq!(output.stderr, b"err");
 }
+
+#[tokio::test]
+async fn run_resolves_files_and_maps_service_options_before_launch() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("roka-oci");
+    fs::create_dir(&runtime).unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    fs::write(
+        temp.path().join("config"),
+        " # note\r\nK=old\r\n\nB=x=y z \n",
+    )
+    .unwrap();
+    let mut cmd = cli(temp.path());
+    cmd.current_dir(temp.path()).env("K", "new").args([
+        "run",
+        "-d",
+        "--job",
+        "--name",
+        "web",
+        "--env-file",
+        "config",
+        "-e",
+        "K",
+        "--network",
+        "apps",
+        "--network-alias",
+        "api",
+        "-v",
+        "data:/db",
+        "-v",
+        "/srv/conf:/etc/app:ro",
+        "--pids-limit",
+        "64",
+        "-w",
+        "/db",
+        "--entrypoint",
+        "/bin/sh",
+        "demo",
+        "-c",
+        "echo ok",
+    ]);
+    let serve = respond(&socket, |msg| {
+        let s = &msg["Launch"]["service"];
+        assert_eq!(s["job"], true);
+        assert_eq!(s["env"], json!([["B", "x=y z "], ["K", "new"]]));
+        assert_eq!(s["networks"][0]["aliases"], json!(["web", "api"]));
+        assert_eq!(s["networks"][0]["name"], "apps");
+        assert_eq!(s["networks"][0]["dns"], true);
+        assert_eq!(s["volume_project"], "local");
+        assert_eq!(s["mounts"][0]["Volume"]["source"], "local_data");
+        assert_eq!(s["mounts"][1]["Bind"]["read_only"], true);
+        assert_eq!(s["workdir"], "/db");
+        assert_eq!(s["limits"]["pids"], "64");
+        assert_eq!(s["program"]["entrypoint"], json!(["/bin/sh"]));
+        assert_eq!(s["program"]["command"], json!(["-c", "echo ok"]));
+        json!({"Started":"a".repeat(64)})
+    });
+    let (out, ()) = tokio::join!(cmd.output(), serve);
+    assert!(out.unwrap().status.success());
+
+    fs::write(temp.path().join("config"), "bad-secret-line").unwrap();
+    let out = cmd.output().await.unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("config:1") && !err.contains("bad-secret-line"));
+}
