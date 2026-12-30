@@ -1,0 +1,19 @@
+name: Dockerfile compatibility
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '41 6 * * 2'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compatibility-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    uses: ./.github/workflows/linux.yml
+    with:
+      compatibility: true

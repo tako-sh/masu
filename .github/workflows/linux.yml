@@ -1,6 +1,13 @@
 name: Linux runtime
 on:
   workflow_call:
+    inputs:
+      compatibility:
+        type: boolean
+        default: false
+      stress:
+        type: boolean
+        default: false
   workflow_dispatch:
   push:
     branches-ignore: [master]
@@ -11,6 +18,9 @@ on:
       - benchmarks/probe.c
       - benchmarks/network.sh
       - tests/runtime.sh
+      - tests/reliability.sh
+      - tests/compatibility.sh
+      - tests/compatibility/**
       - systemd/*.service
       - systemd/test-install.sh
       - crates/**
@@ -37,7 +47,7 @@ jobs:
             runner: ubuntu-24.04-arm
     name: Build Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ inputs.stress && 90 || 30 }}
+    timeout-minutes: ${{ inputs.stress && 90 || inputs.compatibility && 50 || 30 }}
     env:
       ARCH: ${{ matrix.arch }}
     steps:
@@ -75,6 +85,12 @@ jobs:
         run: bash tests/runtime.sh
       - name: Verify user installation, upgrade and rollback with a live task
         run: bash systemd/test-install.sh
+      - name: Build and serve application Dockerfiles
+        if: inputs.compatibility
+        run: bash tests/compatibility.sh
+      - name: Exercise sustained runtime workloads
+        if: inputs.stress
+        run: bash tests/reliability.sh
       - name: Show runtime diagnostics
         if: failure()
         run: |

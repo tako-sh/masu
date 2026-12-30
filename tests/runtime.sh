@@ -129,3 +129,6 @@ test ! -d "$XDG_RUNTIME_DIR/roka-oci/tasks/$id"
 test ! -d "$HOME/.local/share/roka-runtime/logs/$id"
 test ! -d "$HOME/.local/share/roka-runtime/writable/$id"
 roka run --rm --name abandoned "$probe" | grep -Eq '^[0-9]+$'
+
+# Force an outage while two containers complete.
+bash tests/reliability.sh --recovery-only

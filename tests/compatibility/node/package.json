@@ -1,0 +1,7 @@
+{
+  "name": "roka-http",
+  "private": true,
+  "dependencies": {
+    "greeting": "file:./greeting"
+  }
+}

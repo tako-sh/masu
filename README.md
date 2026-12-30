@@ -62,6 +62,8 @@ On Linux, `roka doctor` checks host tools, rootless ID mappings, cgroup delegati
 
 ## Build images
 
+See the [Dockerfile support matrix and runnable application tests](docs/compatibility.md).
+
 From a directory with a Dockerfile, build and run your image locally.
 
 ```sh
