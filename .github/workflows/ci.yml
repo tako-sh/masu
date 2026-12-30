@@ -26,11 +26,13 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libseccomp-dev
+          sudo apt-get install -y libseccomp-dev z3
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
+      - name: Verify seccomp filter equivalence
+        run: cargo test --locked -p masu-run --all-features --test filter_equivalence -- --ignored
       - name: Verify crates as consumers will build them
         run: cargo publish --workspace --locked --dry-run

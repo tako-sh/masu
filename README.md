@@ -96,6 +96,8 @@ mise run ci
 
 `mise install` sets up Rust and the hk hooks. Use `mise run fmt` to format and `mise run build` for release binaries.
 
+CI also checks that the optimized seccomp filter matches libseccomp for every input. To run it locally, install `z3` and run `cargo test -p masu-run --test filter_equivalence -- --ignored`.
+
 [CLI](src) · [Builder](crates/masu-builder) · [OCI service and client](crates/masu-oci) · [Linux launcher](crates/masu-run)
 
 <details>
