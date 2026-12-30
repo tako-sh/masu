@@ -69,7 +69,7 @@ vsock=()
 if sudo modprobe vhost_vsock && test -e /dev/vhost-vsock; then
     # Only on a dedicated, disposable GitHub runner.
     sudo setfacl -m "u:$USER:rw" /dev/vhost-vsock
-    vsock=(-device vhost-vsock-pci,guest-cid=73)
+    vsock=(-device "vhost-vsock-pci,guest-cid=73")
 else
     echo "::warning::Runner has no vhost-vsock device. Skipping host connection test."
 fi
@@ -85,6 +85,7 @@ DEBUG
     sudo /usr/libexec/virtiofsd --socket-path="$PWD/$socket" --shared-dir="$PWD/share" \
         --socket-group="$(id -gn)" &
     fs=$!
+    # shellcheck disable=SC2317 # invoked by the EXIT trap
     cleanup() {
         if [[ -n ${vm:-} ]] && kill -0 "$vm" 2>/dev/null; then
             kill "$vm" || true
@@ -93,7 +94,7 @@ DEBUG
         sudo kill "$fs" 2>/dev/null || true
     }
     trap cleanup EXIT
-    for i in {1..100}; do [[ -S $socket ]] && break; sleep .1; done
+    for _ in {1..100}; do [[ -S $socket ]] && break; sleep .1; done
     test -S "$socket"
     timeout 360 qemu-system-aarch64 -M virt -cpu max -accel tcg -m 2048 -smp 2 -no-reboot -nographic \
         -object memory-backend-memfd,id=mem,size=2G,share=on -numa node,memdev=mem \

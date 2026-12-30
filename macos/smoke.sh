@@ -1,33 +1,125 @@
 #!/bin/bash
-# macOS 15+ with hardware virtualization. Run from the extracted archive.
+# macOS 15+ with hardware virtualization. Run from the extracted candidate.
 set -euo pipefail
-roka="$PWD/roka"
+candidate=$(pwd -P)
+previous=
+if (( $# )); then
+    [[ $# == 2 && $1 == --previous && -n "$2" ]] || {
+        echo 'Usage: bash smoke.sh [--previous EXTRACTED_BUNDLE]' >&2
+        exit 2
+    }
+    previous=$(cd -- "$2" && pwd -P)
+    for bundle in "$previous" "$candidate"; do
+        [[ -x "$bundle/roka" && -x "$bundle/roka-vm" && -s "$bundle/revision" &&
+            -s "$bundle/guest/root.img" && -s "$bundle/guest/kernel" && -s "$bundle/guest/initrd" ]] || {
+            echo "Incomplete bundle at $bundle" >&2
+            exit 2
+        }
+    done
+    if [[ $(cat "$previous/revision") == "$(cat "$candidate/revision")" ]]; then
+        echo 'Upgrade validation needs two distinct bundle revisions' >&2
+        exit 2
+    fi
+fi
 test "$(uname -sm)" = 'Darwin arm64'
-"$PWD/roka-vm" --check | grep -q 'true$' || { echo "Hardware virtualization unavailable" >&2; exit 1; }
+command -v python3 >/dev/null
 # Isolate this test from the user's containers and images.
 root=$(mktemp -d /tmp/roka.XXXXXXXX)
 export HOME="$root"
+roka="$candidate/roka"
 name="probe-$$"
+client=
 cleanup() {
-    if [[ $("$roka" machine status) == running ]]; then
+    local state
+    if [[ -n "$client" ]]; then
+        kill "$client" 2>/dev/null || true
+        wait "$client" 2>/dev/null || true
+    fi
+    state=$("$roka" machine status) || return 1
+    if [[ "$state" == running ]]; then
         "$roka" stop "$name" 2>/dev/null || true
         "$roka" rm "$name" 2>/dev/null || true
-        "$roka" machine stop || return
+        "$roka" machine stop || return 1
+    elif [[ "$state" != stopped ]]; then
+        return 1
+    fi
+    # A failed boot can leave the helper holding the disk before the
+    # controller's status socket opens. Never unlink a disk still in use.
+    if [[ -f "$root/.roka/machine.lock" ]]; then
+        python3 - "$root/.roka/machine.lock" <<'PYLOCK' || return 1
+import fcntl
+import sys
+import time
+
+with open(sys.argv[1], "r+b") as lock:
+    for _ in range(20):
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            time.sleep(0.1)
+    else:
+        sys.exit("VM disk still in use")
+PYLOCK
     fi
     rm -rf "$root"
 }
-trap cleanup EXIT
+finish() {
+    local result=$?
+    cleanup || { echo "Cannot confirm VM cleanup. Retained HOME=$root" >&2; exit 1; }
+    if [[ "$result" == 0 ]]; then echo "Mac smoke test passed"; fi
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+check_host() {
+    "$1/roka-vm" --check | grep -q 'true$' || { echo "Hardware virtualization unavailable" >&2; exit 1; }
+}
+
+# An already running controller would keep using the old guest and helper.
+switch_bundle() {
+    "$roka" machine stop
+    roka="$1/roka"
+    test "$("$roka" machine status)" = stopped
+}
+
+build_and_write() {
+    echo "$2" > "$root/project/hello"
+    "$roka" build "$root/project" -t "$1"
+    "$roka" run --rm -v records:/data "$1" cp /hello "/data/$1"
+}
+
+check_saved() {
+    # Check the local tag before run can fall back to a registry pull.
+    "$roka" image inspect "$1" >/dev/null
+    local actual
+    if ! actual=$("$roka" run --rm -v records:/data:ro "$1" sh -ec 'cmp /hello "$1"; cat /hello' sh "/data/$1") ||
+        [[ "$actual" != "$2" ]]; then
+        echo "Unexpected image or volume contents for $1 using $roka" >&2
+        exit 1
+    fi
+}
+
+check_host "$candidate"
 mkdir "$root/project"
 printf 'FROM alpine:latest\nCOPY hello /hello\nCMD ["cat", "/hello"]\n' > "$root/project/Dockerfile"
-echo "hello from the Mac" > "$root/project/hello"
-"$roka" build "$root/project" -t smoke
+if [[ -n "$previous" ]]; then
+    check_host "$previous"
+    echo "Testing upgrade from $(cat "$previous/revision") to $(cat "$candidate/revision")"
+    roka="$previous/roka"
+    build_and_write before "before upgrade"
+    switch_bundle "$candidate"
+    check_saved before "before upgrade"
+fi
+build_and_write smoke "hello from the Mac"
 "$roka" save smoke -o "$root/smoke.tar"
 "$roka" load -i "$root/smoke.tar" -t restored
 test "$("$roka" run --rm restored)" = "hello from the Mac"
 "$roka" image rm restored
 test "$("$roka" run --rm smoke)" = "hello from the Mac"
-"$roka" machine stop
-test "$("$roka" run --rm smoke)" = "hello from the Mac"
+switch_bundle "$candidate"
+check_saved smoke "hello from the Mac"
 # Lose the local client while guest cleanup is deliberately slow. The next
 # run must be able to reuse its port without an explicit rm or VM restart.
 "$roka" run --rm --name "$name" -p 18081:8080 smoke sh -c \
@@ -40,6 +132,7 @@ done
 grep -qx ready "$root/ready"
 kill "$client"
 wait "$client" 2>/dev/null || true
+client=
 for _ in {1..150}; do
     "$roka" inspect "$name" >/dev/null 2>&1 || break
     sleep 0.1
@@ -72,5 +165,10 @@ with closing(HTTPConnection("127.0.0.1", 18081, timeout=10)) as conn:
 PY
 "$roka" stop "$name"
 "$roka" rm "$name"
+if [[ -n "$previous" ]]; then
+    echo "Testing rollback to $(cat "$previous/revision")"
+    switch_bundle "$previous"
+    check_saved before "before upgrade"
+    check_saved smoke "hello from the Mac"
+fi
 "$roka" machine stop
-echo "Mac smoke test passed"

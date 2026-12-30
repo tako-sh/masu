@@ -37,9 +37,21 @@ One guest agent handles concurrent commands and forwarded ports. Builds use a se
 
 ## Validation
 
-CI builds the host and guest in parallel. The Mac job runs the host tests, cross-compiles both executables for ARM64 with the Apple SDK and checks their ad hoc signatures. The ARM64 job boots Debian under QEMU and builds and runs a probe from a read-only shared directory. On runners with vhost-vsock it also checks concurrent launches, `exec`, port forwarding and cleanup after disconnection. GitHub’s hosted Mac runner lacks nested virtualization, so an actual Apple Silicon boot still needs hardware validation.
+CI builds the host and guest in parallel. The Mac job runs the host tests, cross-compiles both executables for ARM64 with the Apple SDK and checks their ad hoc signatures. The ARM64 job boots Debian under QEMU and builds and runs a probe from a read-only shared directory. It boots a fresh OS disk with the same data disk and checks the boot ID, stored image, task inventory and ownership of a file in a named volume. On runners with vhost-vsock it also checks concurrent launches, `exec`, port forwarding and cleanup after disconnection. GitHub’s hosted Mac runner lacks nested virtualization, so an actual Apple Silicon boot still needs hardware validation.
 
-On a supported Mac with Python 3, run `bash smoke.sh` from the extracted bundle. The test uses a disposable home directory, pulls Alpine, builds a local image, checks archive transfer and binary exec, and checks persistence across a reboot. It disconnects a foreground client, reuses localhost:18081 after guest cleanup, checks that repeating `start` preserves a download in progress and verifies shutdown protection. Linux benchmarks exclude VM overhead.
+On a supported Mac with Python 3, run `bash smoke.sh` from the extracted bundle. The test uses a disposable home directory, pulls Alpine, builds a local image, checks archive transfer and binary exec, and verifies that the image and a named volume survive a VM restart. It disconnects a foreground client, reuses localhost:18081 after guest cleanup, checks that repeating `start` preserves a download in progress and verifies shutdown protection. Linux benchmarks exclude VM overhead.
+
+### Test an upgrade and rollback
+
+Verify two trusted archives and extract them into separate directories. Both revisions need named volumes and `image inspect`. From the **new** bundle, pass the directory of the previous bundle.
+
+```sh
+bash smoke.sh --previous ../previous/roka-macos-arm64
+```
+
+The script checks for distinct revisions and uses one disposable VM home. The previous bundle creates an image and writes a file to a named volume. After shutdown, the new bundle reads both, builds a different image and adds a second file. It restarts and runs the smoke test, then switches back to the previous bundle and checks both images and both files. The script stops the VM between bundles. If it cannot confirm shutdown, it reports the retained home directory for inspection.
+
+For an actual upgrade, back up persistent data and keep the earlier bundle. Stop and remove containers, run `roka machine stop`, then switch to the new bundle as a unit. Returning to the previous bundle uses the same sequence. Switching bundles preserves writes to the data disk. Restoring old application data requires a backup.
 
 ## Measure on your Mac
 
