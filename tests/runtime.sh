@@ -15,6 +15,24 @@ roka build "$work/probe" -t "$probe"
 roka build "$work/client" -t "$client"
 roka run --rm "$probe" | grep -Eq '^[0-9]+$'
 
+# Exercise the installed builder under a different executable name. A RUN
+# with non-root IDs must use the opted-in host with subordinate mappings.
+cp "$(command -v roka)" "$work/build-host"
+mkdir "$work/mapped"
+cp "$work/client/busybox" "$work/mapped/"
+touch "$work/mapped/result"
+cat > "$work/mapped/Dockerfile" <<'EOF'
+FROM scratch
+COPY busybox /bin/busybox
+COPY --chown=1000:1000 result /result
+USER 1000:1000
+RUN ["/bin/busybox", "sh", "-c", "/bin/busybox id -u > /result"]
+EOF
+mapped=localhost/roka-mapped:test
+"$work/build-host" build "$work/mapped" -t "$mapped"
+test "$(roka run --rm "$mapped" /bin/busybox cat /result)" = 1000
+test "$(roka run --rm "$mapped" /bin/busybox stat -c '%u:%g' /result)" = 1000:1000
+
 # Verify a cached export and repair a same-size corrupted public layer.
 layout="$work/oci"
 export_image() {

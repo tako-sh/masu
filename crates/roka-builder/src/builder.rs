@@ -269,15 +269,7 @@ async fn prepare(opts: BuildOptions, push_only: bool) -> Result<PreparedImage> {
             store.pin_blob(&layer.digest)?;
         }
     }
-    let prepared = if should_wrap_in_unshare()
-        && let Some(result) = build_via_unshare_helper(&opts, store.lease_name(), push_only).await
-    {
-        let mut prepared = result?;
-        prepared.image.store = store;
-        prepared
-    } else {
-        build_core(opts, store, push_only).await?
-    };
+    let prepared = build_core(opts, store, push_only).await?;
     prepared.image.store.retain_output(&prepared.image.layers)?;
     Ok(prepared)
 }
@@ -442,6 +434,14 @@ async fn build_core(
         .map_err(|e| BuildError::new(format!("read Dockerfile {}: {e}", dockerfile.display())))?;
     let instructions = dockerfile::parse(&text)?;
     let mut plan = Plan::parse(instructions, &opts)?;
+    if should_wrap_in_unshare()
+        && !plan.direct_scratch()
+        && let Some(result) = build_via_unshare_helper(&opts, store.lease_name(), push_only).await
+    {
+        let mut prepared = result?;
+        prepared.image.store = store;
+        return Ok(prepared);
+    }
 
     crate::store::ensure_free_space(store.root(), "image builder cache")?;
     let mut bases: HashMap<String, BaseImage> = HashMap::new();

@@ -154,6 +154,29 @@ impl Plan {
         })
     }
 
+    // A single local COPY into an empty image writes ownership directly
+    // into tar headers. No tree to unpack, no inherited ONBUILD, no RUN.
+    // Keep other plans on the mapped path, including external COPY sources.
+    pub fn direct_scratch(&self) -> bool {
+        let stage = &self.stages[self.target];
+        if !matches!(stage.base, BaseSpec::Scratch)
+            || !self.registry_bases.is_empty()
+            || self.required[..self.target].contains(&true)
+        {
+            return false;
+        }
+        let mut copied = false;
+        for instruction in &stage.instructions {
+            match instruction.keyword.as_str() {
+                "copy" if !copied => copied = true,
+                "arg" | "cmd" | "entrypoint" | "env" | "expose" | "healthcheck" | "label"
+                | "maintainer" | "onbuild" | "shell" | "stopsignal" | "user" | "volume" => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub fn base_kind(&self, reference: &ImageRef) -> CacheKind {
         // A single reference can supply both stages. Keep the higher priority.
         let mut kind = CacheKind::Builder;
@@ -364,6 +387,30 @@ mod tests {
         opts.dockerfile = None;
         let _ = dockerfile;
         opts
+    }
+
+    #[test]
+    fn only_independent_scratch_layers_skip_mapped_builds() {
+        let direct = |text| {
+            Plan::parse(dockerfile::parse(text).unwrap(), &options(text))
+                .unwrap()
+                .direct_scratch()
+        };
+        assert!(direct("FROM scratch\nCOPY --chown=123:456 a /b\nUSER 123"));
+        assert!(direct(
+            "FROM alpine AS unused\nFROM scratch\nCOPY --link src/ /app/"
+        ));
+        for text in [
+            "FROM alpine",
+            "FROM scratch\nRUN true",
+            "FROM scratch\nADD archive.tar /",
+            "FROM scratch\nWORKDIR /work",
+            "FROM scratch\nCOPY a /b\nCOPY c /d",
+            "FROM scratch\nCOPY --from=alpine /a /b",
+            "FROM scratch AS base\nFROM scratch\nCOPY --from=base /a /b",
+        ] {
+            assert!(!direct(text), "{text}");
+        }
     }
 
     #[test]

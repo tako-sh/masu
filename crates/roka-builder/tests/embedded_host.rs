@@ -41,9 +41,11 @@ fn main() -> Result<()> {
     let missing_request = child("enabled").arg("__roka-builder-helper").status()?;
     assert_eq!(missing_request.code(), Some(2));
     fs::create_dir(dir.path().join("context"))?;
+    let recipe = dir.path().join("context/Dockerfile");
+    fs::write(dir.path().join("context/input"), b"data")?;
     fs::write(
-        dir.path().join("context/Dockerfile"),
-        "FROM scratch\nLABEL origin=host\n",
+        &recipe,
+        "FROM scratch\nCOPY input /out\nLABEL origin=host\n",
     )?;
     // Stand in for util-linux when the test runner lacks user namespaces.
     // Require the host to handle the request and produce a response. Falling
@@ -55,6 +57,12 @@ fn main() -> Result<()> {
     )?;
     fs::set_permissions(unshare, fs::Permissions::from_mode(0o755))?;
     let invoked = dir.path().join("invoked");
+    // Cold and cached direct copies stay in-process even after opt-in.
+    for _ in 0..2 {
+        assert!(child("enabled").status()?.success());
+        assert!(!invoked.exists());
+    }
+    fs::write(&recipe, "FROM scratch\nWORKDIR /app\nLABEL origin=host\n")?;
     assert!(child("disabled").status()?.success());
     assert!(!invoked.exists());
     assert!(child("enabled").status()?.success());
