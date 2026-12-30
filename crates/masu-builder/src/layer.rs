@@ -110,8 +110,8 @@ fn scan_dir(root: &Path, rel: &str, out: &mut Snapshot, depth: u32) -> Result<()
     Ok(())
 }
 
-pub struct TarBuilder {
-    writer: TarWriter<HashingWriter<File>>,
+pub struct TarBuilder<W: Write = File> {
+    writer: TarWriter<HashingWriter<W>>,
 }
 
 impl TarBuilder {
@@ -129,21 +129,34 @@ impl TarBuilder {
         })
     }
 
-    pub fn writer(&mut self) -> &mut TarWriter<HashingWriter<File>> {
+    pub fn finish(self) -> Result<String> {
+        let (id, file, _) = self.finish_scratch()?;
+        file.sync_data()?;
+        Ok(id)
+    }
+}
+
+impl TarBuilder<tempfile::SpooledTempFile> {
+    pub fn for_copy(dir: &Path) -> Self {
+        // Only one COPY is staged at a time. Large contexts spill to a
+        // private, unnamed file on the same volume as the build workspace.
+        let spool = tempfile::spooled_tempfile_in(8 * 1024 * 1024, dir);
+        Self {
+            writer: TarWriter::new(HashingWriter::new(spool)),
+        }
+    }
+}
+
+impl<W: Write> TarBuilder<W> {
+    pub fn writer(&mut self) -> &mut TarWriter<HashingWriter<W>> {
         &mut self.writer
     }
 
     /// Finalize the stream for a cache lookup. Sync the file before consuming
     /// its contents, or discard it when the stored layer already matches.
-    pub fn finish_scratch(self) -> Result<(String, File, u64)> {
+    pub fn finish_scratch(self) -> Result<(String, W, u64)> {
         let (file, digest, length) = self.writer.finish()?.finish();
         Ok((format!("sha256:{}", hex::encode(digest)), file, length))
-    }
-
-    pub fn finish(self) -> Result<String> {
-        let (id, file, _) = self.finish_scratch()?;
-        file.sync_data()?;
-        Ok(id)
     }
 }
 

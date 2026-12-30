@@ -298,11 +298,18 @@ impl Store {
 
     /// Compress a raw layer tar into the blob store with Zstandard level 3.
     pub fn store_layer_from_tar(&self, tar_path: &Path, diff_id: &str) -> Result<Layer> {
+        self.store_layer_from_reader(File::open(tar_path)?, diff_id)
+    }
+
+    pub(crate) fn store_layer_from_reader(
+        &self,
+        mut source: impl Read,
+        diff_id: &str,
+    ) -> Result<Layer> {
         validate_digest(diff_id)?;
         let temp = NamedTempFile::new_in(self.blobs_dir())?;
         let writer = HashingWriter::new(temp.as_file().try_clone()?);
         let mut encoder = zstd::stream::write::Encoder::new(writer, 3)?;
-        let mut source = File::open(tar_path)?;
         io::copy(&mut source, &mut encoder)?;
         let (mut file, digest, _) = encoder.finish()?.finish();
         file.flush()?;

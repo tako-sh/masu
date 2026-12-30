@@ -843,3 +843,31 @@ async fn large_local_copies_reuse_verified_bytes_and_repair_corruption() {
     fs::write(context.join("input"), vec![41; 256 * 1024]).unwrap();
     assert_ne!(first.config_id, build(opts).await.unwrap().config_id);
 }
+
+#[tokio::test]
+async fn oversized_copy_spills_and_verifies_content_after_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("src");
+    fs::create_dir(&context).unwrap();
+    let store = dir.path().join("cache");
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY input /data\n",
+    )
+    .unwrap();
+    let mut input = vec![33; 9 * 1024 * 1024];
+    *input.last_mut().unwrap() = 42;
+    fs::write(context.join("input"), &input).unwrap();
+    let opts = options(&context, &store);
+    let first = build(opts.clone()).await.unwrap();
+    let repeated = build(opts).await.unwrap();
+    assert_eq!(first.config_id, repeated.config_id);
+    let blob = File::open(first.blob_path(&first.layers[0].digest)).unwrap();
+    let mut layer = tar::Archive::new(zstd::Decoder::new(blob).unwrap());
+    let mut entries = layer.entries().unwrap();
+    let mut file = entries.next().unwrap().unwrap();
+    let mut result = Vec::new();
+    file.read_to_end(&mut result).unwrap();
+    assert_eq!(result.len(), input.len());
+    assert!(result == input);
+}

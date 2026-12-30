@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::dockerignore::{DockerIgnore, component_match};
 use crate::layer::{self, LinkTracker};
-use crate::tarwrite::{HashingWriter, TarWriter};
+use crate::tarwrite::TarWriter;
 use crate::unpack::IdMap2;
 use crate::{BuildError, Result};
 
@@ -397,7 +397,7 @@ fn collect_dirs_including_root(
 
 #[allow(clippy::too_many_arguments)]
 pub fn emit_source(
-    writer: &mut TarWriter<HashingWriter<std::fs::File>>,
+    writer: &mut TarWriter<impl std::io::Write>,
     links: &mut LinkTracker,
     root: &Path,
     rel: &str,

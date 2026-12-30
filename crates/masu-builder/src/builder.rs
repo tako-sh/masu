@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, SpooledData};
 
 use crate::copy;
 use crate::dockerfile::{self, Instruction};
@@ -239,7 +239,10 @@ pub fn helper_main() -> ! {
             std::fs::read(&request_path).map_err(|e| format!("read helper request: {e}"))?;
         let (opts, lease): (BuildOptions, String) =
             serde_json::from_slice(&bytes).map_err(|e| format!("parse helper request: {e}"))?;
-        let runtime = tokio::runtime::Runtime::new().map_err(|e| format!("start runtime: {e}"))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("start runtime: {e}"))?;
         let store = build_store(&opts)?.join_build(lease)?;
         store.retry_retired();
         runtime.block_on(build_core(opts, store))
@@ -1317,7 +1320,7 @@ impl<'a> Engine<'a> {
                 }
                 return Ok(false);
             }
-            self.append_layer(stage, layer, false, None)?;
+            self.append_cached(stage, layer)?;
         }
         self.record_history(stage, keyword, produced);
         Ok(true)
@@ -1410,8 +1413,7 @@ impl<'a> Engine<'a> {
                 })?;
             }
             let diff_id = builder.finish()?;
-            let layer = self.store.store_layer_from_tar(&tar_path, &diff_id)?;
-            self.append_layer(stage, layer, false, Some(&tar_path))?;
+            self.append_tar(stage, &diff_id, File::open(&tar_path)?)?;
             drop(temp);
         }
         let produced = !missing_rels.is_empty();
@@ -1626,9 +1628,7 @@ impl<'a> Engine<'a> {
         } else {
             file_sources = copy_sources;
         }
-        let temp = NamedTempFile::new_in(&self.workspace_path)?;
-        let tar_path = temp.path().to_path_buf();
-        let mut builder = TarBuilder::new(&tar_path)?;
+        let mut builder = TarBuilder::for_copy(&self.workspace_path);
         let mut links = LinkTracker::new();
         let mut emitted = 0usize;
         let mut seen = BTreeMap::new();
@@ -1733,12 +1733,10 @@ impl<'a> Engine<'a> {
             && layer.is_zstd()
             && self.store.verify_blob(&layer)
         {
-            self.append_layer(stage, layer, false, None)?;
+            self.append_cached(stage, layer)?;
             self.record_history(stage, if is_add { "add" } else { "copy" }, true);
             return Ok(());
         }
-        scratch.sync_data()?;
-        drop(scratch);
         let validation =
             (!self.opts.no_cache && stage.base_count > 0 && copy_key.is_none() && !reuse)
                 .then(|| self.filesystem_key(stage, json!(["copy-merge-v0", diff_id])));
@@ -1748,15 +1746,19 @@ impl<'a> Engine<'a> {
         if !validated {
             self.materialize_stage(stage)?;
         }
-        let layer = self.store.store_layer_from_tar(&tar_path, &diff_id)?;
-        self.append_layer(stage, layer, false, Some(&tar_path))?;
+        match scratch.into_inner() {
+            SpooledData::InMemory(bytes) => self.append_tar(stage, &diff_id, bytes)?,
+            SpooledData::OnDisk(file) => {
+                file.sync_data()?;
+                self.append_tar(stage, &diff_id, file)?;
+            }
+        }
         if let Some(key) = copy_key.as_ref().or(compressed.as_ref()) {
             self.store
                 .write_step(key, stage.layers.last(), CacheKind::Application)?;
         } else if !validated && let Some(key) = &validation {
             self.store.write_step(key, None, CacheKind::Application)?;
         }
-        drop(temp);
         self.record_history(stage, if is_add { "add" } else { "copy" }, true);
         Ok(())
     }
@@ -1973,21 +1975,25 @@ impl<'a> Engine<'a> {
         Ok(None)
     }
 
-    fn append_layer(
+    fn append_tar(
         &self,
         stage: &mut StageState,
-        layer: Layer,
-        tree_reflects: bool,
-        raw_apply: Option<&Path>,
+        diff_id: &str,
+        mut tar: impl std::io::Read + std::io::Seek,
     ) -> Result<()> {
-        if let Some(tree) = &stage.tree
-            && !tree_reflects
-        {
-            if let Some(raw) = raw_apply {
-                unpack::unpack_raw_tar(raw, &tree.root, self.ids)?;
-            } else {
-                unpack::unpack_blob(&self.store, &layer, &tree.root, self.ids, false)?;
-            }
+        tar.rewind()?;
+        let layer = self.store.store_layer_from_reader(&mut tar, diff_id)?;
+        if let Some(tree) = &stage.tree {
+            tar.rewind()?;
+            unpack::unpack_raw_tar(tar, &tree.root, self.ids)?;
+        }
+        stage.layers.push(layer);
+        Ok(())
+    }
+
+    fn append_cached(&self, stage: &mut StageState, layer: Layer) -> Result<()> {
+        if let Some(tree) = &stage.tree {
+            unpack::unpack_blob(&self.store, &layer, &tree.root, self.ids, false)?;
         }
         stage.layers.push(layer);
         Ok(())
@@ -2220,7 +2226,7 @@ impl<'a> Engine<'a> {
             let store_started = std::time::Instant::now();
             let layer = self.store.store_layer_from_tar(&tar_path, &diff_id)?;
             trace(format!("store delta layer {:?}", store_started.elapsed()));
-            self.append_layer(stage, layer.clone(), true, None)?;
+            stage.layers.push(layer.clone());
             if let Some(key) = &cache_key {
                 self.store.write_step(key, Some(&layer), kind)?;
             }

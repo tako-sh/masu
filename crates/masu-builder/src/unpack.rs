@@ -188,10 +188,8 @@ impl IdMap2 {
     }
 }
 
-pub fn unpack_raw_tar(path: &Path, root: &Path, ids: IdMap2) -> Result<()> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    extract_tar(reader, root, ids, None)
+pub fn unpack_raw_tar(source: impl Read, root: &Path, ids: IdMap2) -> Result<()> {
+    extract_tar(BufReader::new(source), root, ids, None)
 }
 
 #[derive(Default, Clone)]
@@ -1392,7 +1390,7 @@ mod tests {
             })
             .unwrap();
         writer.finish().unwrap();
-        let result = unpack_raw_tar(&path, &root, IdMap2::detect());
+        let result = unpack_raw_tar(File::open(&path).unwrap(), &root, IdMap2::detect());
         assert!(
             result.is_err(),
             "symlinked directory metadata must be rejected"
@@ -1455,7 +1453,7 @@ mod tests {
         raw.write_all(&[0u8; 511]).unwrap();
         raw.write_all(&[0u8; 1024]).unwrap();
         drop(raw);
-        let result = unpack_raw_tar(&path, &root, IdMap2::detect());
+        let result = unpack_raw_tar(File::open(&path).unwrap(), &root, IdMap2::detect());
         assert!(result.is_err());
     }
 }
