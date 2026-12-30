@@ -46,13 +46,38 @@ pub struct CopyPrefix<'a> {
     pub body: &'a str,
 }
 
+pub fn find_unquoted_space(input: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' | b'"' => {
+                if quote == Some(b) {
+                    quote = None;
+                } else if quote.is_none() {
+                    quote = Some(b);
+                }
+            }
+            b'\\' if quote != Some(b'\'') => {
+                i += 1;
+            }
+            b if quote.is_none() && b.is_ascii_whitespace() => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn copy_prefix(args: &str, allow_from: bool) -> Result<CopyPrefix<'_>> {
     let mut prefix = CopyPrefix {
         body: args.trim_start(),
         ..Default::default()
     };
     while let Some(rest) = prefix.body.strip_prefix("--") {
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let end = find_unquoted_space(rest).unwrap_or(rest.len());
         let token = &rest[..end];
         if token == "from" || token.starts_with("from=") {
             if !allow_from {

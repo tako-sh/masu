@@ -1667,6 +1667,12 @@ impl<'a> Engine<'a> {
     ) -> Result<()> {
         let vars = self.vars(stage);
         let (flags, rest) = parse_copy_flags(&instruction.args, &vars, !is_add)?;
+        let exclude = IgnoreRules::from_excludes(&flags.exclude)?;
+        if !flags.exclude.is_empty() && !instruction.heredocs.is_empty() {
+            return Err(BuildError::unsupported(
+                "--exclude with inline sources is not supported",
+            ));
+        }
         let args = if rest.trim_start().starts_with('[') {
             dockerfile::parse_json_strings(rest.trim(), instruction.line)?
                 .into_iter()
@@ -1708,24 +1714,27 @@ impl<'a> Engine<'a> {
             && let Some(index) = plan.find_stage(from)
             && let Some(source) = stages.get(index).and_then(Option::as_ref)
         {
-            Some(self.filesystem_key(
-                stage,
-                json!([
-                    // Earlier multi-source receipts discarded repeated inputs.
-                    match (flags.link, sources.len() > 1) {
-                        (true, true) => "copy-stage-linked-v2",
-                        (false, true) => "copy-stage-v1",
-                        (true, false) => "copy-stage-linked-v1",
-                        (false, false) => "copy-stage-v0",
-                    },
-                    source.ancestry(),
-                    sources,
-                    joined,
-                    as_dir,
-                    flags.chown,
-                    flags.chmod,
-                ]),
-            ))
+            let mut input = json!([
+                // Earlier multi-source receipts discarded repeated inputs.
+                match (flags.link, sources.len() > 1) {
+                    (true, true) => "copy-stage-linked-v2",
+                    (false, true) => "copy-stage-v1",
+                    (true, false) => "copy-stage-linked-v1",
+                    (false, false) => "copy-stage-v0",
+                },
+                source.ancestry(),
+                sources,
+                joined,
+                as_dir,
+                flags.chown,
+                flags.chmod,
+            ]);
+            // Keep existing keys for unfiltered stage copies. Filtered copies
+            // depend on the expanded patterns in their original order.
+            if !flags.exclude.is_empty() {
+                input = json!(["copy-exclude-v1", input, flags.exclude]);
+            }
+            Some(self.filesystem_key(stage, input))
         } else {
             None
         };
@@ -1736,18 +1745,13 @@ impl<'a> Engine<'a> {
         }
         let destination = self.copy_destination(stage, &joined, &mut as_dir, flags.link)?;
         let base_rel = &destination.path;
-        let (source_root, preserve_owner, context_mode, source_ignore): (
-            PathBuf,
-            bool,
-            bool,
-            Option<IgnoreRules>,
-        ) = if let Some(from) = &flags.from {
+        let (source_root, preserve_owner, source_ignore) = if let Some(from) = &flags.from {
             if let Some(index) = plan.find_stage(from) {
                 let root = self.stage_root(stages, index)?;
-                (root, true, false, None)
+                (root, true, None)
             } else if let Some(context) = self.named_contexts.get(from) {
                 let ignore = load_context_ignore(context)?;
-                (context.clone(), false, true, Some(ignore))
+                (context.clone(), false, Some(ignore))
             } else {
                 let reference = ImageRef::parse(from)?;
                 let base = self.bases.get(&reference.canonical_name()).ok_or_else(|| {
@@ -1759,10 +1763,10 @@ impl<'a> Engine<'a> {
                     .extracted_base(&base.layers, plan.base_kind(&reference), Some(&reference))?
                     .path()
                     .to_owned();
-                (root, true, false, None)
+                (root, true, None)
             }
         } else {
-            (self.context.clone(), false, true, Some(self.ignore.clone()))
+            (self.context.clone(), false, Some(self.ignore.clone()))
         };
         let owner = match &flags.chown {
             Some(raw) => Some(self.resolve_chown(stage, raw)?),
@@ -1813,12 +1817,27 @@ impl<'a> Engine<'a> {
                 continue;
             }
             for expanded in copy::expand_source(&source_root, source, flags.from.is_some())? {
+                // Wildcards select top-level entries too. A literal directory
+                // defines the root for its own descendants' patterns.
+                if !exclude.is_empty()
+                    && !expanded.logical.is_empty()
+                    && exclude.excluded(Path::new(copy::filename_of(&expanded.logical)?))
+                    && (source.contains(['*', '?', '['])
+                        || !fs::symlink_metadata(source_root.join(&expanded.path))?.is_dir())
+                {
+                    continue;
+                }
                 let item = if is_add
                     && !source_ignore
                         .as_ref()
                         .is_some_and(|rules| rules.excluded(Path::new(&expanded.path)))
                     && unpack::is_tar_archive(&source_root.join(&expanded.path))?
                 {
+                    if !flags.exclude.is_empty() {
+                        return Err(BuildError::unsupported(
+                            "ADD --exclude with tar archives is not supported",
+                        ));
+                    }
                     CopySource::Archive(source_root.join(expanded.path))
                 } else {
                     CopySource::File(expanded)
@@ -1868,9 +1887,10 @@ impl<'a> Engine<'a> {
             let mut links = LinkTracker::for_copy(overlapping);
             let mut emitted = 0usize;
             let sparse = flags.link
-                && source_ignore
+                && (source_ignore
                     .as_ref()
-                    .is_some_and(IgnoreRules::has_includes);
+                    .is_some_and(IgnoreRules::has_includes)
+                    || exclude.has_includes());
             let mut seen = (overlapping || sparse).then(BTreeMap::new);
             // The first source to emit a destination owns it. Walk backwards
             // across every source kind so the last argument takes precedence.
@@ -1891,7 +1911,7 @@ impl<'a> Engine<'a> {
                             mode: modes,
                             preserve_owner: true,
                             ignore: None,
-                            context: false,
+                            exclude: None,
                         };
                         copy::emit_source(
                             &mut builder,
@@ -1944,9 +1964,9 @@ impl<'a> Engine<'a> {
                     ignore: if is_heredoc {
                         None
                     } else {
-                        source_ignore.clone()
+                        source_ignore.as_ref()
                     },
-                    context: context_mode && !is_heredoc,
+                    exclude: (!exclude.is_empty()).then_some((&exclude, expanded.logical.as_str())),
                 };
                 copy::emit_source(
                     &mut builder,
@@ -1964,7 +1984,7 @@ impl<'a> Engine<'a> {
             }
             if emitted == 0 {
                 return Err(BuildError::new(
-                    "COPY failed: no source files were copied (sources may be excluded by .dockerignore)",
+                    "COPY failed: no source files were copied (check .dockerignore and --exclude)",
                 ));
             }
             Ok(builder.finish()?)
@@ -3349,6 +3369,7 @@ struct CopyFlags {
     from: Option<String>,
     chown: Option<String>,
     chmod: Option<u32>,
+    exclude: Vec<String>,
 }
 
 fn parse_copy_flags<'a>(
@@ -3362,13 +3383,14 @@ fn parse_copy_flags<'a>(
         from: prefix.from,
         chown: None,
         chmod: None,
+        exclude: Vec::new(),
     };
     for body in prefix.flags {
         if body == "link" && allow_from {
             flags.link = true;
             continue;
         }
-        if matches!(body, "link" | "parents" | "exclude" | "keep-git-dir") {
+        if matches!(body, "link" | "parents" | "keep-git-dir") {
             return Err(BuildError::unsupported(format!(
                 "COPY flag --{body} is not supported"
             )));
@@ -3392,7 +3414,8 @@ fn parse_copy_flags<'a>(
             "chmod" => {
                 flags.chmod = Some(parse_octal_mode(&value)?);
             }
-            "link" | "parents" | "exclude" | "keep-git-dir" | "checksum" | "unpack" => {
+            "exclude" => flags.exclude.push(value),
+            "link" | "parents" | "keep-git-dir" | "checksum" | "unpack" => {
                 return Err(BuildError::unsupported(format!(
                     "COPY flag --{name} is not supported"
                 )));
@@ -3415,7 +3438,7 @@ fn parse_key_values(
         return Err(BuildError::new("missing key/value arguments"));
     }
     // Detect the legacy `KEY value with spaces` form before lexing.
-    let first_end = find_unquoted_space(trimmed).unwrap_or(trimmed.len());
+    let first_end = dockerfile::find_unquoted_space(trimmed).unwrap_or(trimmed.len());
     let first_token = &trimmed[..first_end];
     if allow_legacy && !first_token.contains('=') {
         let key = dockerfile::expand_words(first_token, vars)?;
@@ -3454,31 +3477,6 @@ fn validate_key(key: &str) -> Result<()> {
         return Err(BuildError::new(format!("invalid key '{key}'")));
     }
     Ok(())
-}
-
-fn find_unquoted_space(input: &str) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    let bytes = input.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match b {
-            b'\'' | b'"' => {
-                if quote == Some(b) {
-                    quote = None;
-                } else if quote.is_none() {
-                    quote = Some(b);
-                }
-            }
-            b'\\' if quote != Some(b'\'') => {
-                i += 1;
-            }
-            b if quote.is_none() && b.is_ascii_whitespace() => return Some(i),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 fn parse_octal_mode(raw: &str) -> Result<u32> {

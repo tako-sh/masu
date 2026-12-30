@@ -9,7 +9,7 @@ use crate::tarwrite::TarWriter;
 use crate::unpack::IdMap2;
 use crate::{BuildError, Result};
 
-pub struct CopyMode {
+pub struct CopyMode<'a> {
     /// Create the destination independently of any parent filesystem.
     pub linked: bool,
     /// Force an owner for every copied entry (--chown).
@@ -18,10 +18,17 @@ pub struct CopyMode {
     pub mode: Option<u32>,
     /// Preserve source ownership for COPY --from when IDs can be mapped.
     pub preserve_owner: bool,
-    /// Context-relative ignore rules (None for COPY --from).
-    pub ignore: Option<DockerIgnore>,
-    /// Whether this is a COPY from the build context (ignore + default root).
-    pub context: bool,
+    /// Context-relative ignore rules, including named contexts.
+    pub ignore: Option<&'a DockerIgnore>,
+    /// --exclude patterns and the logical root of this source tree.
+    pub exclude: Option<(&'a DockerIgnore, &'a str)>,
+}
+
+impl CopyMode<'_> {
+    fn has_includes(&self) -> bool {
+        self.ignore.is_some_and(DockerIgnore::has_includes)
+            || self.exclude.is_some_and(|(rules, _)| rules.has_includes())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -403,7 +410,7 @@ pub fn emit_source(
     rel: &str,
     logical_rel: &str,
     dest: &str,
-    mode: &CopyMode,
+    mode: &CopyMode<'_>,
     ids: IdMap2,
     emitted: &mut usize,
     seen: &mut Option<BTreeMap<String, bool>>,
@@ -422,17 +429,26 @@ pub fn emit_source(
     } else {
         logical_rel
     };
-    let excluded = mode.context
-        && !rel.is_empty()
-        && mode
-            .ignore
-            .as_ref()
-            .is_some_and(|rules| rules.excluded(Path::new(ignore_rel)));
-    // An include pattern can bring back children of an excluded directory.
-    // Use the same traversal for both, skipping only the parent's tar entry.
-    if excluded && !mode.ignore.as_ref().is_some_and(DockerIgnore::has_includes) {
+    // .dockerignore applies to the whole context. --exclude starts at
+    // each source directory and cannot bring back ignored context files.
+    let ignored = mode
+        .ignore
+        .filter(|rules| rules.excluded(Path::new(ignore_rel)));
+    let filtered = if let Some((rules, root)) = mode.exclude {
+        let relative = ignore_rel
+            .strip_prefix(root)
+            .ok_or_else(|| BuildError::new("COPY path is outside its --exclude root"))?;
+        rules.excluded(Path::new(relative)).then_some(rules)
+    } else {
+        None
+    };
+    // A negation can bring back children only within its own rule set.
+    if ignored.is_some_and(|rules| !rules.has_includes())
+        || filtered.is_some_and(|rules| !rules.has_includes())
+    {
         return Ok(());
     }
+    let excluded = ignored.is_some() || filtered.is_some();
     let meta = match fs::symlink_metadata(&source) {
         Ok(meta) => meta,
         Err(_) if excluded => return Ok(()),
@@ -464,9 +480,7 @@ pub fn emit_source(
             }
             None => {
                 // An include rule can bring back a child without its parent.
-                if mode.linked
-                    && (depth == 0 || mode.ignore.as_ref().is_some_and(DockerIgnore::has_includes))
-                {
+                if mode.linked && (depth == 0 || mode.has_includes()) {
                     emit_link_parents(writer, dest, mode.owner, seen)?;
                 }
                 layer::append_fs_entry(writer, &source, &meta, dest, owner, mode.mode, links)?;

@@ -16,61 +16,59 @@ pub struct DockerIgnore {
 
 impl DockerIgnore {
     pub fn parse(text: &str) -> Result<Self> {
-        let mut rules = Vec::new();
-        let mut has_includes = false;
+        let mut matcher = Self::default();
         for (idx, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let (include, pattern) = match line.strip_prefix('!') {
-                Some(rest) => (true, rest),
-                None => (false, line),
-            };
-            if pattern.is_empty() {
-                return Err(BuildError::new(format!(
-                    ".dockerignore line {}: empty pattern",
-                    idx + 1
-                )));
-            }
-            let pattern = pattern.replace('\\', "/");
-            let pattern = pattern.trim_start_matches('/').trim_end_matches('/');
-            if pattern.is_empty() || pattern == "." {
-                continue;
-            }
-            let mut parts = Vec::new();
-            for part in pattern.split('/') {
-                match part {
-                    "" | "." => continue,
-                    ".." => {
-                        return Err(BuildError::new(format!(
-                            ".dockerignore line {}: parent path is not allowed",
-                            idx + 1
-                        )));
-                    }
-                    other => parts.push(other.to_string()),
-                }
-            }
-            if parts.is_empty() {
-                continue;
-            }
-            // Validate character classes early.
-            for part in &parts {
-                if part != "**" {
-                    validate_component_pattern(part).map_err(|e| {
-                        BuildError::new(format!(".dockerignore line {}: {e}", idx + 1))
-                    })?;
-                }
-            }
-            if include {
-                has_includes = true;
-            }
-            rules.push(Rule { parts, include });
+            matcher
+                .push(line)
+                .map_err(|e| e.context(format!(".dockerignore line {}", idx + 1)))?;
         }
-        Ok(Self {
-            rules,
-            has_includes,
-        })
+        Ok(matcher)
+    }
+
+    // Each flag is one pattern. A leading '#' is a filename character, and
+    // interpolating a newline must never introduce an extra rule.
+    pub fn from_excludes(patterns: &[String]) -> Result<Self> {
+        let mut matcher = Self::default();
+        for pattern in patterns {
+            if pattern.contains(['\0', '\r', '\n']) {
+                return Err(BuildError::new("invalid --exclude pattern"));
+            }
+            matcher
+                .push(pattern.trim())
+                .map_err(|e| e.context("--exclude"))?;
+        }
+        Ok(matcher)
+    }
+
+    fn push(&mut self, line: &str) -> Result<()> {
+        let (include, pattern) = match line.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
+        if pattern.is_empty() {
+            return Err(BuildError::new("empty pattern"));
+        }
+        let pattern = pattern.replace('\\', "/");
+        let mut parts = Vec::new();
+        for part in pattern.split('/') {
+            match part {
+                "" | "." => continue,
+                ".." => return Err(BuildError::new("parent path is not allowed")),
+                _ => {
+                    validate_component_pattern(part)?;
+                    parts.push(part.to_string());
+                }
+            }
+        }
+        if !parts.is_empty() {
+            self.has_includes |= include;
+            self.rules.push(Rule { parts, include });
+        }
+        Ok(())
     }
 
     pub fn has_includes(&self) -> bool {
@@ -115,6 +113,9 @@ fn validate_component_pattern(pattern: &str) -> std::result::Result<(), String> 
                 i += 1;
                 if i < bytes.len() && (bytes[i] == b'^' || bytes[i] == b'!') {
                     i += 1;
+                }
+                if bytes.get(i) == Some(&b']') {
+                    return Err(format!("empty character class in '{pattern}'"));
                 }
                 let mut closed = false;
                 while i < bytes.len() {

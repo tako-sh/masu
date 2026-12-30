@@ -251,7 +251,7 @@ fn write_inputs<W: Write>(inputs: &BTreeMap<&str, &Input>, out: W) -> Result<W> 
                         mode: *mode,
                         preserve_owner: false,
                         ignore: None,
-                        context: false,
+                        exclude: None,
                     },
                     IdMap2 { uids: 1, gids: 1 },
                     &mut emitted,
