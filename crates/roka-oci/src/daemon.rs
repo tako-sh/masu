@@ -6,10 +6,10 @@ use crate::{
     data_dir,
     images::{self, Image},
     network::{NetworkManager, NetworkState, PublishedPort},
-    protocol::{self, LaunchResult, Reply, Request},
+    protocol::{self, LaunchResult, Reply, Request, TaskSummary},
     run_dir,
     spec::{self, Spec, install},
-    task::Task,
+    task::{Status, Task},
     valid_id, volume_root,
 };
 use serde::{Deserialize, Serialize};
@@ -131,6 +131,45 @@ struct Record {
     auto_remove: bool,
 }
 
+fn task_state(status: &Status, restarting: bool) -> &'static str {
+    if status.running {
+        "running"
+    } else if restarting {
+        "restarting"
+    } else if status.exit_code.is_some() {
+        "exited"
+    } else {
+        "created"
+    }
+}
+
+impl Record {
+    fn summary(
+        &self,
+        id: &str,
+        ports: &[PublishedPort],
+        status: &Status,
+        restarting: bool,
+        all: bool,
+    ) -> Option<TaskSummary> {
+        if !all && !status.running {
+            return None;
+        }
+        Some(TaskSummary {
+            id: id.into(),
+            name: self.spec.name.clone(),
+            state: task_state(status, restarting).into(),
+            image: self
+                .spec
+                .labels
+                .get("sh.roka.image")
+                .unwrap_or(&self.image_id)
+                .clone(),
+            ports: ports.iter().map(|port| (port.host, port.target)).collect(),
+        })
+    }
+}
+
 struct Instance {
     id: String,
     bundle: PathBuf,
@@ -221,15 +260,7 @@ impl Instance {
         let status = self.task.inspect();
         let backend = self.task.backend();
         let monitor = self.monitor.lock().unwrap();
-        let state = if status.running {
-            "running"
-        } else if monitor.restarting {
-            "restarting"
-        } else if status.exit_code.is_some() {
-            "exited"
-        } else {
-            "created"
-        };
+        let state = task_state(&status, monitor.restarting);
         let mounts=spec.mounts.iter().map(|m|json!({"kind":m.kind,"source":m.source,"target":m.target,"read_only":m.read_only})).collect::<Vec<_>>();
         json!({
             "id":self.id,"name":spec.name,"image":self.image.id,"labels":spec.labels,
@@ -809,6 +840,23 @@ impl Runtime {
                 )));
             }
             Request::ResolveTask(key) => return self.resolve(&key).map(Value::String),
+            Request::Ps { all } => {
+                // Stay in memory. Full inspect also checks each task's on-disk
+                // bundle and serializes its mounts, health and arbitrary labels.
+                let rows = self
+                    .snapshot()
+                    .iter()
+                    .filter_map(|item| {
+                        let status = item.task.inspect();
+                        let restarting =
+                            all && !status.running && item.monitor.lock().unwrap().restarting;
+                        item.record
+                            .summary(&item.id, &item.ports, &status, restarting, all)
+                    })
+                    .map(|row| json!(row))
+                    .collect();
+                return Ok(Value::Array(rows));
+            }
             Request::List(labels) => {
                 return Ok(Value::Array(
                     self.snapshot()
@@ -1018,6 +1066,53 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn ps_filters_before_copying_labels_and_ports() {
+        let mut record = Record {
+            spec: Spec::default(),
+            job: false,
+            auto_remove: false,
+            image_id: "sha256:fixture".into(),
+        };
+        record.spec.name = "web".into();
+        record
+            .spec
+            .labels
+            .insert("sh.roka.image".into(), "demo".into());
+        record
+            .spec
+            .labels
+            .insert("unrelated".into(), "x".repeat(8192));
+        let ports = [PublishedPort {
+            host: 8080,
+            target: 80,
+            peer_address: None,
+        }];
+        let stopped = Status {
+            exit_code: Some(0),
+            ..Status::default()
+        };
+        let running = Status {
+            running: true,
+            ..Status::default()
+        };
+        let id = "a".repeat(64);
+        let rows = std::iter::repeat_n(&stopped, 10_000)
+            .chain([&running])
+            .filter_map(|status| record.summary(&id, &ports, status, false, false))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].image, "demo");
+        assert_eq!(rows[0].ports, [(8080, 80)]);
+        let bytes = serde_json::to_vec(&Reply::Ok(json!(rows))).unwrap();
+        assert!(bytes.len() < 256, "{} bytes", bytes.len());
+        record.spec.labels.clear();
+        let full = record.summary(&id, &ports, &stopped, false, true).unwrap();
+        assert_eq!(full.image, record.image_id);
+        assert_eq!(full.state, "exited");
+        assert_eq!(task_state(&stopped, true), "restarting");
+    }
 
     #[test]
     fn auto_remove_intent_survives_recovery_and_defaults_off_for_old_records() {

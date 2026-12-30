@@ -1,5 +1,5 @@
 //! Control operations never invoke a shell or expose environment values on argv.
-pub use crate::protocol::{LaunchResult, RuntimeInfo};
+pub use crate::protocol::{LaunchResult, RuntimeInfo, TaskSummary};
 use crate::{
     protocol::{self, Reply, Request},
     run_dir,
@@ -164,6 +164,11 @@ pub async fn probe_tcp(id: &str, host_port: u16) -> Result<bool, String> {
 
 pub async fn list(labels: &[String]) -> Result<Vec<Value>, String> {
     call(Request::List(labels.to_vec())).await
+}
+
+/// Compact CLI view. The label-filtered list API retains full inspection data.
+pub async fn ps(all: bool) -> Result<Vec<TaskSummary>, String> {
+    call(Request::Ps { all }).await
 }
 
 /// Resolve an unambiguous container name or ID prefix without inspecting every task.

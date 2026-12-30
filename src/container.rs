@@ -151,36 +151,24 @@ pub async fn id(key: &str) -> Result<String> {
 
 pub async fn list(all: bool) -> Result<String> {
     let mut output = String::new();
-    let mut tasks = client::list(&[]).await?;
-    tasks.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let mut tasks = client::ps(all).await?;
+    tasks.sort_by(|a, b| a.name.cmp(&b.name));
     writeln!(
         output,
         "{:<12}  {:<20}  {:<12}  {:<24}  PORTS",
         "ID", "NAME", "STATE", "IMAGE"
     )?;
     for task in tasks {
-        if !all && task["running"] != true {
-            continue;
-        }
-        let ports = task["ports"]
-            .as_array()
+        let ports = task
+            .ports
             .into_iter()
-            .flatten()
-            .map(|port| format!("{}->{}", port["host"], port["target"]))
+            .map(|(host, target)| format!("{host}->{target}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let image = task["labels"]["sh.roka.image"]
-            .as_str()
-            .or_else(|| task["image"].as_str())
-            .unwrap_or("-");
         writeln!(
             output,
             "{:<12.12}  {:<20}  {:<12}  {:<24}  {}",
-            task["id"].as_str().unwrap_or_default(),
-            task["name"].as_str().unwrap_or_default(),
-            task["state"].as_str().unwrap_or_default(),
-            image,
-            ports
+            task.id, task.name, task.state, task.image, ports
         )?;
     }
     Ok(output)

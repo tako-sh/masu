@@ -430,6 +430,49 @@ async fn only_a_missing_tag_triggers_a_pull_and_create_by_digest() {
 }
 
 #[tokio::test]
+async fn ps_requests_a_compact_filtered_view_and_sorts_by_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("roka-oci");
+    fs::create_dir(&runtime).unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    for all in [false, true] {
+        let mut cmd = cli(temp.path());
+        cmd.arg("ps");
+        if all {
+            cmd.arg("-a");
+        }
+        let serve = respond(&socket, |msg| {
+            assert_eq!(msg, json!({"Ps":{"all":all}}));
+            let mut rows = vec![json!({
+                "id":"a".repeat(64), "name":"web", "image":"demo",
+                "state":"running", "ports":[[8080,80]]
+            })];
+            if all {
+                rows.push(json!({
+                    "id":"b".repeat(64), "name":"api", "image":"demo:v2",
+                    "state":"exited", "ports":[]
+                }));
+            }
+            Value::Array(rows)
+        });
+        let (output, ()) = tokio::join!(cmd.output(), serve);
+        let output = output.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let table = String::from_utf8(output.stdout).unwrap();
+        let mut rows = table.lines().skip(1);
+        if all {
+            let api = rows.next().unwrap();
+            assert!(api.contains("api") && api.contains("exited") && api.contains("demo:v2"));
+        }
+        let web = rows.next().unwrap();
+        assert!(
+            web.starts_with("aaaaaaaaaaaa ") && web.contains("web") && web.ends_with("8080->80")
+        );
+        assert_eq!(rows.next(), None);
+    }
+}
+
+#[tokio::test]
 async fn doctor_checks_the_running_protocol_even_if_host_checks_fail() {
     let temp = tempfile::tempdir().unwrap();
     let runtime = temp.path().join("roka-oci");

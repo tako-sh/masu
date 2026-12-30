@@ -26,6 +26,16 @@ pub enum LaunchResult {
     MissingTag,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TaskSummary {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub image: String,
+    /// Published (host, target) port pairs.
+    pub ports: Vec<(u16, u16)>,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Request {
     // Require a controller that can check readiness inside the task network.
@@ -50,6 +60,9 @@ pub(crate) enum Request {
         host_port: u16,
     },
     List(Vec<String>),
+    Ps {
+        all: bool,
+    },
     ResolveTask(String),
     MachineState,
     ForwardPort(u16),
