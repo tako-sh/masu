@@ -5,20 +5,27 @@ hk = "2.19.0"
 [hooks]
 postinstall = "hk install --mise"
 
+[vars]
+# The builder and runtime require Linux. On macOS, check the native CLI.
+rust_scope = "{% if os() == 'macos' %}-p roka{% else %}--workspace --all-features{% endif %}"
+
 [tasks.fmt]
 description = "Format the Rust workspace"
 run = "cargo fmt --all"
 
+[tasks.fmt-check]
+run = "cargo fmt --all --check"
+
+[tasks.clippy]
+run = "cargo clippy {{vars.rust_scope}} --all-targets --locked -- -D warnings"
+
 [tasks.lint]
 description = "Check formatting and run Clippy"
-run = [
-  "cargo fmt --all --check",
-  "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
-]
+run = [{ task = "fmt-check" }, { task = "clippy" }]
 
 [tasks.test]
-description = "Run workspace tests"
-run = "cargo test --workspace --all-features --locked"
+description = "Run Rust tests for this host"
+run = "cargo test {{vars.rust_scope}} --locked"
 
 [tasks.build]
 description = "Build the CLI, runtime and launcher for this Linux host"

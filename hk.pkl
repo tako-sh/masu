@@ -1,6 +1,35 @@
 amends "package://github.com/jdx/hk/releases/download/v2.19.0/hk@2.19.0#/Config.pkl"
 import "package://github.com/jdx/hk/releases/download/v2.19.0/hk@2.19.0#/Builtins.pkl"
 
+local rustInputs = List(
+  "*.rs", "**/Cargo.toml", "Cargo.lock", "crates/roka-run/masked.txt",
+  ".cargo/**", "mise.toml", "hk.pkl"
+)
+
+steps {
+  ["case-conflicts"] = Builtins.check_case_conflict
+  ["merge-conflicts"] = Builtins.check_merge_conflict
+  ["private-keys"] = Builtins.detect_private_key
+  ["rustfmt"] {
+    glob = rustInputs
+    check = "mise run fmt-check"
+  }
+  ["clippy"] {
+    glob = rustInputs
+    depends = "rustfmt"
+    check = "mise run clippy"
+  }
+  ["rust-tests"] {
+    glob = rustInputs
+    depends = "clippy"
+    check = "mise run test"
+  }
+  ["benchmark-tests"] {
+    glob = List("macos/benchmark.py", "macos/test-benchmark.py")
+    check = "python3 -B macos/test-benchmark.py"
+  }
+}
+
 hooks {
   ["commit-msg"] {
     steps {
@@ -8,15 +37,7 @@ hooks {
     }
   }
   ["pre-commit"] {
+    fix = false
     stash = "git"
-    steps {
-      ["case-conflicts"] = Builtins.check_case_conflict
-      ["merge-conflicts"] = Builtins.check_merge_conflict
-      ["private-keys"] = Builtins.detect_private_key
-      ["rust"] {
-        glob = List("*.rs", "**/Cargo.toml", "Cargo.lock", "crates/roka-run/masked.txt", ".cargo/**")
-        check = "mise run lint && mise run test"
-      }
-    }
   }
 }

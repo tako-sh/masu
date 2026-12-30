@@ -124,14 +124,16 @@ If a foreground client disconnects, a `--rm` command can still complete. The sup
 
 ## Development
 
-Grab [mise](https://mise.jdx.dev/) and the [native build dependencies](systemd/README.md#prerequisites), then run the checks from the repo root.
+Install [mise](https://mise.jdx.dev/) and Python 3. Linux also needs the [native build dependencies](systemd/README.md#prerequisites). Run these commands from the repo root to install Rust and the Git hooks, then check the whole repo.
 
 ```sh
 mise install
-mise run ci
+mise exec -- hk check --all
 ```
 
-`mise install` sets up Rust and the hk hooks. Use `mise run fmt` to format and `mise run build` for release binaries.
+When you stage Rust or build changes, hk runs rustfmt, Clippy and Rust tests in order. Clippy and tests cover the full workspace on Linux and the native CLI on macOS. Changes to the macOS benchmark or its tests trigger the Python unit tests, which run without a VM.
+
+Use `mise run fmt` to format the workspace. On Linux, `mise run build` builds release binaries and `mise run ci` runs the Rust checks and a crates.io dry run.
 
 CI also checks that the optimized seccomp filter matches libseccomp for every input. To run it locally, install `z3` and run `cargo test -p roka-run --test filter_equivalence -- --ignored`.
 
