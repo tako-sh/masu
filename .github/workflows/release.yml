@@ -20,6 +20,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.verify.outputs.version }}
+      publish: ${{ steps.verify.outputs.publish }}
       run: ${{ steps.ci.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -39,11 +40,17 @@ jobs:
             echo "::error::Expected a stable version (MAJOR.MINOR.PATCH)"
             exit 1
           fi
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != "refs/tags/v$version" ]]; then
-            echo "::error::Expected tag v$version"
-            exit 1
+          publish=false
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            revision=$(git rev-parse HEAD)
+            case "$GITHUB_REF" in
+              "refs/tags/v$version") publish=true ;;
+              "refs/tags/v$version-check.${revision:0:12}") echo "Signing rehearsal only" ;;
+              *) echo "::error::Unexpected tag for v$version at $revision"; exit 1 ;;
+            esac
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
       - name: Find the tested packages for this commit
         id: ci
         env:
@@ -163,7 +170,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: github.event_name == 'push'
         with:
-          name: signed-release
+          name: ${{ needs.source.outputs.publish == 'true' && 'signed-release' || 'signing-check' }}
           path: dist/
           if-no-files-found: error
           compression-level: 0
@@ -171,8 +178,10 @@ jobs:
           overwrite: true
 
   crates:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: package
+    needs: [source, package]
+    if: >-
+      github.event_name == 'push' && needs.source.outputs.publish == 'true' &&
+      github.ref == format('refs/tags/v{0}', needs.source.outputs.version)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
@@ -187,7 +196,10 @@ jobs:
         run: bash .github/scripts/publish-crates.sh
 
   github:
-    needs: crates
+    needs: [source, crates]
+    if: >-
+      github.event_name == 'push' && needs.source.outputs.publish == 'true' &&
+      github.ref == format('refs/tags/v{0}', needs.source.outputs.version)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

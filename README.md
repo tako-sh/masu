@@ -273,6 +273,8 @@ Restrict the GitHub `release` environment to `v*` tags and add these secrets.
 | `APPLE_NOTARY_KEY_ID` | API key ID |
 | `APPLE_NOTARY_ISSUER_ID` | Team API issuer ID |
 
+To rehearse signing without publishing, push a public tag of the form `vVERSION-check.COMMIT` with the first 12 lowercase hex digits of the tested commit. The workflow verifies both parts against the checkout, signs the Linux archives, signs and notarizes the Mac binaries, and uploads a `signing-check` Actions artifact for seven days. The crates.io and GitHub publication jobs require the exact version tag and are skipped for rehearsals.
+
 Push a matching tag such as `v0.1.0` to publish. Release takes all four inputs from one successful `master` CI run for the tagged commit. It signs the Linux archives with Packslip, signs and notarizes both Mac executables, and attests the assembled Mac archive. It then publishes the crates and GitHub release. If publishing stops midway, rerun failed jobs on the same tag.
 
 </details>
