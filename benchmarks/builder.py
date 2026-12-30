@@ -1,5 +1,7 @@
 """Paired Linux COPY trials using private stores and standalone OCI exports."""
 import argparse
+from contextlib import ExitStack
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -47,6 +49,18 @@ def fixture(root, files, mib):
     return project, target
 
 
+def trials(root, count, rounds, mode):
+    with ExitStack() as leases:
+        if mode == "held":
+            # Model a build waiting on its first download. Lock an empty lease
+            # after warming the store, without adding CPU or network traffic.
+            for index in range(count):
+                path = root / str(index) / "store" / "leases" / "peer"
+                lease = leases.enter_context(path.open("xb"))
+                fcntl.flock(lease, fcntl.LOCK_SH)
+        yield from range(-2, rounds)
+
+
 def measure(root, timer, binaries, args, files):
     project, target = fixture(root, files, args.mib)
     order = list(range(len(binaries)))
@@ -60,12 +74,15 @@ def measure(root, timer, binaries, args, files):
     previous = None
     samples = []
     modes = ["warm", "edited"]
+    if args.held:
+        modes.insert(1, "held")
     if files and args.revisit:
         modes.append("revisit")
     recent = []
     for mode in modes:
-        for trial in range(-2, args.rounds):
-            if mode != "warm":
+        unchanged = mode in ("warm", "held")
+        for trial in trials(root, len(binaries), args.rounds, mode):
+            if not unchanged:
                 # The edit warmups guarantee two versions even for one round.
                 revision = recent[trial % 2][0] if mode == "revisit" else trial + 3
                 with target.open("r+b") as f:
@@ -89,7 +106,7 @@ def measure(root, timer, binaries, args, files):
                     samples.append(dict(mode=mode, trial=trial, binary=index, ms=float(ms),
                                         rss_mib=int(rss) / 1024, disk_mib=int(blocks) / 2048,
                                         manifest=digest))
-            if previous is not None and (previous == expected) != (mode == "warm"):
+            if previous is not None and (previous == expected) != unchanged:
                 raise ValueError(f"Unexpected cache result on {mode} trial {trial}")
             if mode == "edited":
                 recent = recent[-1:] + [(revision, expected)]
@@ -113,6 +130,8 @@ if __name__ == "__main__":
     parser.add_argument("--mib", type=int, default=4)
     parser.add_argument("--rounds", type=int, default=11)
     parser.add_argument("--seed-steps", type=int, default=0)
+    parser.add_argument("--held", action="store_true",
+                        help="also measure warm hits with a second build lease held")
     parser.add_argument("--revisit", action="store_true",
                         help="also alternate between the last two directory revisions")
     args = parser.parse_args()

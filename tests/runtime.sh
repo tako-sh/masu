@@ -40,6 +40,17 @@ edited=$(export_image)
 test "$edited" != "$config"
 test "$(export_image --no-cache)" = "$edited"
 
+# Drop a private store's budget on a hit. The exported image must survive
+# eviction and a subsequent cold build must reproduce it.
+store="$work/pressure"
+test "$(export_image --store "$store")" = "$edited"
+test -n "$(find "$store/blobs/sha256" -type f -print -quit)"
+sha256sum "$layout/index.json" "$blobs"/* > "$work/export.sha256"
+test "$(ROKA_BUILDER_CACHE_MAX_BYTES=0 export_image --store "$store")" = "$edited"
+test -z "$(find "$store/blobs/sha256" "$store/steps" -type f -print -quit)"
+sha256sum -c "$work/export.sha256"
+test "$(export_image --store "$store")" = "$edited"
+
 # Guarded removal cannot stop a live process or make its name available.
 roka run -d --name held "$probe" /probe hold
 roka ps | grep -Eq ' held +running '
