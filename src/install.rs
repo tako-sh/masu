@@ -32,8 +32,14 @@ fn systemctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn restart() -> Result<()> {
+fn restart(upgrade: bool) -> Result<()> {
     systemctl(&["daemon-reload"])?;
+    if upgrade {
+        // Each explicit switch needs a fresh start budget. A failed candidate
+        // may already have exhausted it before we restore the previous files.
+        // An inactive, unloaded unit may have no counter to reset.
+        let _ = systemctl(&["reset-failed", SERVICE]);
+    }
     systemctl(&["restart", SERVICE])
 }
 
@@ -170,7 +176,7 @@ pub(crate) fn install() -> Result<()> {
         symlink(dir, stage.path().join("restore"))?;
     }
     let created = activate(&links, stage.path(), &current)?;
-    let started = restart();
+    let started = restart(previous.is_some());
     // Print host diagnostics even if a missing prerequisite blocked startup.
     let doctor = Command::new(bin.join("roka")).arg("doctor").status();
     if started.is_err() || !doctor.is_ok_and(|status| status.success()) {
@@ -179,7 +185,7 @@ pub(crate) fn install() -> Result<()> {
         }
         if previous.is_some() {
             fs::rename(stage.path().join("restore"), &current)?;
-            restart()
+            restart(true)
                 .map_err(|e| format!("previous files restored, supervisor restart failed: {e}"))?;
             return Err("installation failed, restored the previous release".into());
         }
