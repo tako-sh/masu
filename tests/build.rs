@@ -229,6 +229,44 @@ CMD ["/app/a.txt"]
 }
 
 #[tokio::test]
+async fn copy_rejects_non_utf8_names_in_every_directory_walk() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    let src = context.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("ok.txt"), "included").unwrap();
+    let bad = src.join(std::ffi::OsStr::from_bytes(b"bad-\xff.txt"));
+    for (pattern, ignore) in [
+        ("src/", ""),
+        ("src/*.txt", ""),
+        ("src/**", ""),
+        ("src/**/*.txt", ""),
+        (".", "src/\n!src/ok.txt\n"),
+    ] {
+        fs::write(context.join(".dockerignore"), ignore).unwrap();
+        fs::write(
+            context.join("Dockerfile"),
+            format!("FROM scratch\nCOPY {pattern} /app/\n"),
+        )
+        .unwrap();
+        build(options(&context, &store)).await.unwrap();
+        fs::write(&bad, "must not silently disappear").unwrap();
+        for no_cache in [false, true] {
+            let mut opts = options(&context, &store);
+            opts.no_cache = no_cache;
+            let error = build(opts).await.unwrap_err().to_string();
+            assert!(
+                error.contains("not UTF-8") && error.contains("bad-"),
+                "{pattern}: {error}"
+            );
+        }
+        fs::remove_file(&bad).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn dockerignore_explicit_source_is_rejected_and_context_ignores_apply() {
     let dir = tempfile::tempdir().unwrap();
     let context = dir.path().join("project");

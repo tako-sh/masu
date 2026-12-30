@@ -177,6 +177,20 @@ pub fn resolve_path_below(
     Ok(Some(resolved.join("/")))
 }
 
+// All COPY paths and patterns use UTF-8. A partial tree must never be
+// mistaken for a successful build or a cache hit.
+fn sorted_names(dir: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        names.push(entry.file_name().into_string().map_err(|_| {
+            BuildError::new(format!("COPY source name is not UTF-8: {:?}", entry.path()))
+        })?);
+    }
+    names.sort_unstable();
+    Ok(names)
+}
+
 fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<(String, String)>> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -255,16 +269,7 @@ fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<(String, String)>> {
                 if !meta.is_dir() {
                     continue;
                 }
-                let mut names = Vec::new();
-                for entry in fs::read_dir(&dir_path)? {
-                    let entry = entry?;
-                    let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                        continue;
-                    };
-                    names.push(name);
-                }
-                names.sort();
-                for name in names {
+                for name in sorted_names(&dir_path)? {
                     if !component_match(part, &name) {
                         continue;
                     }
@@ -330,15 +335,7 @@ fn collect_all(root: &Path, rel: &str, out: &mut Vec<String>, depth: u32) -> Res
         out.push(rel.to_string());
         return Ok(());
     }
-    let mut names = Vec::new();
-    for entry in fs::read_dir(&dir)? {
-        let entry = entry?;
-        if let Some(name) = entry.file_name().to_str().map(str::to_string) {
-            names.push(name);
-        }
-    }
-    names.sort();
-    for name in names {
+    for name in sorted_names(&dir)? {
         let child = if rel.is_empty() {
             name
         } else {
@@ -373,15 +370,7 @@ fn collect_dirs_including_root(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     }
-    let mut names = Vec::new();
-    for entry in fs::read_dir(&dir)? {
-        let entry = entry?;
-        if let Some(name) = entry.file_name().to_str().map(str::to_string) {
-            names.push(name);
-        }
-    }
-    names.sort();
-    for name in names {
+    for name in sorted_names(&dir)? {
         let child = if rel.is_empty() {
             name
         } else {
@@ -429,15 +418,7 @@ pub fn emit_source(
     {
         let is_dir = fs::symlink_metadata(&source).is_ok_and(|m| m.is_dir());
         if is_dir && ignore.has_includes() {
-            let mut names = Vec::new();
-            for entry in fs::read_dir(&source)? {
-                let entry = entry?;
-                if let Some(name) = entry.file_name().to_str().map(str::to_string) {
-                    names.push(name);
-                }
-            }
-            names.sort();
-            for name in names {
+            for name in sorted_names(&source)? {
                 let child_rel = if rel.is_empty() {
                     name.clone()
                 } else {
@@ -511,15 +492,7 @@ pub fn emit_source(
         }
     }
     if meta.is_dir() {
-        let mut names = Vec::new();
-        for entry in fs::read_dir(&source)? {
-            let entry = entry?;
-            if let Some(name) = entry.file_name().to_str().map(str::to_string) {
-                names.push(name);
-            }
-        }
-        names.sort();
-        for name in names {
+        for name in sorted_names(&source)? {
             let child_rel = if rel.is_empty() {
                 name.clone()
             } else {
