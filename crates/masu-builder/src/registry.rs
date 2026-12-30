@@ -1384,7 +1384,7 @@ impl RegistryClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BuildOptions, build, build_and_push};
+    use crate::{BuildOptions, build, build_and_push, build_and_push_platforms};
 
     #[test]
     fn parses_bearer_challenges_with_quoted_values() {
@@ -1749,6 +1749,88 @@ mod tests {
             data.files
                 .contains_key(&format!("/v2/out/blobs/{}", pushed.layers[0].digest))
         );
+    }
+
+    #[tokio::test]
+    async fn derives_an_index_without_downloading_shared_layers_or_publishing_partial_builds() {
+        let f = Fixture::new("").await;
+        let platforms = [
+            Platform::parse("linux/amd64").unwrap(),
+            Platform::parse("linux/arm64").unwrap(),
+        ];
+        let mut base = BuildOptions::new(f.dir.path().join("context"));
+        base.store = Some(f.dir.path().join("multi-base"));
+        let base_digest = build_and_push_platforms(base, &platforms, &f.source)
+            .await
+            .unwrap();
+        f.data.lock().unwrap().requests.clear();
+        let dest = f.dest("team/multi");
+        let mut opts = f.options(
+            "multi",
+            "ARG TARGETARCH\nCOPY --link app /config\nENV TARGET=$TARGETARCH",
+        );
+        opts.pull = true;
+        let digest = build_and_push_platforms(opts.clone(), &platforms, &dest)
+            .await
+            .unwrap();
+        assert_ne!(digest, base_digest);
+        assert_eq!(f.downloads(), 0);
+        let tag = "/v2/team/multi/manifests/out";
+        {
+            let data = f.data.lock().unwrap();
+            assert_eq!(
+                data.requests
+                    .iter()
+                    .filter(|s| s.contains("?mount="))
+                    .count(),
+                1
+            );
+            let index = &data.files[tag];
+            assert_eq!(format!("sha256:{}", sha256_hex(index)), digest);
+            let index: Value = serde_json::from_slice(index).unwrap();
+            assert_eq!(index["manifests"].as_array().unwrap().len(), 2);
+            for (i, platform) in platforms.iter().enumerate() {
+                let child = &index["manifests"][i];
+                assert_eq!(child["platform"]["architecture"], platform.arch);
+                let id = child["digest"].as_str().unwrap();
+                let manifest: Value =
+                    serde_json::from_slice(&data.files[&format!("/v2/team/multi/manifests/{id}")])
+                        .unwrap();
+                assert_eq!(manifest["layers"][0]["digest"], f.base.layers[0].digest);
+                let config_id = manifest["config"]["digest"].as_str().unwrap();
+                let config: Value = serde_json::from_slice(
+                    &data.files[&format!("/v2/team/multi/blobs/{config_id}")],
+                )
+                .unwrap();
+                assert_eq!(config["architecture"], platform.arch);
+                assert!(
+                    config["config"]["Env"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!(format!("TARGET={}", platform.arch)))
+                );
+            }
+        }
+        f.data.lock().unwrap().requests.clear();
+        let invalid = [
+            platforms[0].clone(),
+            Platform::parse("linux/amd64/v1").unwrap(),
+        ];
+        assert!(
+            build_and_push_platforms(opts.clone(), &invalid, &dest)
+                .await
+                .is_err()
+        );
+        assert!(f.data.lock().unwrap().requests.is_empty());
+        fs::write(opts.context.join("amd64"), "only available on amd64").unwrap();
+        let failed = f.options("multi", "ARG TARGETARCH\nCOPY --link $TARGETARCH /app");
+        let error = build_and_push_platforms(failed, &platforms, &dest)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("linux/arm64"), "{error}");
+        let data = f.data.lock().unwrap();
+        assert!(!data.requests.iter().any(|s| s.starts_with("PUT ")));
+        assert_eq!(format!("sha256:{}", sha256_hex(&data.files[tag])), digest);
     }
 
     #[tokio::test]

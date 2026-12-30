@@ -3,12 +3,18 @@ use std::time::Instant;
 
 use crate::cli::BuildArgs;
 use masu_builder::{
-    BuildOptions, ImageRef, NetworkMode, Platform, Result, build, build_and_push, export_bundle,
-    export_docker_archive, export_oci_layout,
+    BuildOptions, ImageRef, NetworkMode, Platform, Result, build, build_and_push,
+    build_and_push_platforms, export_bundle, export_docker_archive, export_oci_layout,
 };
 
 pub async fn run(args: BuildArgs) -> Result<()> {
     let destination = args.push.as_deref().map(ImageRef::parse).transpose()?;
+    if destination
+        .as_ref()
+        .is_some_and(|reference| reference.digest.is_some())
+    {
+        return Err("registry push requires a tagged repository".into());
+    }
     let export = args.oci.is_some() || args.docker_tar.is_some() || args.bundle.is_some();
     let load = args.load || (!export && destination.is_none());
     let tag = args
@@ -31,9 +37,12 @@ pub async fn run(args: BuildArgs) -> Result<()> {
         }
         build_args.insert(key.to_string(), value.to_string());
     }
-    let platform = match &args.platform {
-        Some(raw) => Platform::parse(raw)?,
-        None => Platform::host(),
+    let platforms = match &args.platform {
+        Some(raw) => raw
+            .split(',')
+            .map(|item| Platform::parse(item.trim()))
+            .collect::<Result<Vec<_>>>()?,
+        None => vec![Platform::host()],
     };
     let network = match args.network.as_str() {
         "default" => NetworkMode::Default,
@@ -46,7 +55,6 @@ pub async fn run(args: BuildArgs) -> Result<()> {
     };
     let mut opts = BuildOptions::new(&args.context);
     opts.dockerfile = args.file.clone();
-    opts.platform = platform;
     opts.target = args.target.clone();
     opts.build_args = build_args;
     opts.no_cache = args.no_cache;
@@ -58,6 +66,23 @@ pub async fn run(args: BuildArgs) -> Result<()> {
         opts.run_timeout_secs = seconds;
     }
     let started = Instant::now();
+    if platforms.len() > 1 {
+        let Some(reference) = destination.as_ref().filter(|_| !load && !export) else {
+            return Err("multiple platforms require --push without --load or local exports".into());
+        };
+        let digest = build_and_push_platforms(opts, &platforms, reference).await?;
+        eprintln!(
+            "pushed {}/{}@{} ({} platforms) in {:.2}s",
+            reference.registry,
+            reference.repository,
+            digest,
+            platforms.len(),
+            started.elapsed().as_secs_f64()
+        );
+        println!("{digest}");
+        return Ok(());
+    }
+    opts.platform = platforms.into_iter().next().expect("one platform");
     if let Some(reference) = &destination
         && !load
         && !export

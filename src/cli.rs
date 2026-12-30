@@ -66,7 +66,7 @@ pub struct BuildArgs {
     #[arg(short = 'f', long = "file")]
     pub(crate) file: Option<PathBuf>,
 
-    /// Target platform: linux/amd64 or linux/arm64
+    /// Target linux/amd64 or linux/arm64. Use a comma-separated list with --push alone
     #[arg(long)]
     pub(crate) platform: Option<String>,
 
@@ -122,7 +122,7 @@ pub struct BuildArgs {
     #[arg(long = "run-timeout")]
     pub(crate) run_timeout_secs: Option<u64>,
 
-    /// Push the built image to a tagged registry repository
+    /// Push the image or index. COPY --link allows registry-side base layer reuse
     #[arg(long, value_name = "REGISTRY/NAME:TAG")]
     pub(crate) push: Option<String>,
 }

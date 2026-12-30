@@ -173,19 +173,58 @@ pub async fn build(opts: BuildOptions) -> Result<BuiltImage> {
 /// Use `build` and `push_images` when you also need a local export.
 pub async fn build_and_push(opts: BuildOptions, destination: &ImageRef) -> Result<PushedImage> {
     crate::registry::validate_destination(destination)?;
-    let PreparedImage { image, remote } = prepare(opts, true).await?;
-    // Publish only from the parent. A failed helper invocation can be
-    // retried locally without ever replaying a tag update.
-    let registry = RegistryClient::new(image.store.clone())?;
-    let manifest_digest = registry
-        .push_images(destination, [(&image, remote.as_ref())])
-        .await?;
+    let prepared = prepare(opts, true).await?;
+    let manifest_digest = publish(std::slice::from_ref(&prepared), destination).await?;
+    let image = prepared.image;
     Ok(PushedImage {
         manifest_digest,
         config_id: image.config_id,
         layers: image.layers,
         platform: image.platform,
     })
+}
+
+/// Build the requested platforms in order and return the published digest.
+/// The platform list overrides `opts.platform`. With multiple platforms the
+/// tag points to an OCI index, published only after every build has succeeded.
+pub async fn build_and_push_platforms(
+    opts: BuildOptions,
+    platforms: &[Platform],
+    destination: &ImageRef,
+) -> Result<String> {
+    crate::registry::validate_destination(destination)?;
+    if platforms.is_empty() {
+        return Err(BuildError::new("at least one build platform is required"));
+    }
+    let mut seen = BTreeSet::new();
+    for platform in platforms {
+        // The supported variants (arm64/v8 and amd64/v1) are defaults.
+        if !seen.insert((&platform.os, &platform.arch)) {
+            return Err(BuildError::new(format!(
+                "duplicate build platform {platform}"
+            )));
+        }
+    }
+    let mut prepared = Vec::with_capacity(platforms.len());
+    for platform in platforms {
+        let mut options = opts.clone();
+        options.platform = platform.clone();
+        prepared.push(
+            prepare(options, true)
+                .await
+                .map_err(|e| e.context(platform))?,
+        );
+    }
+    publish(&prepared, destination).await
+}
+
+async fn publish(prepared: &[PreparedImage], destination: &ImageRef) -> Result<String> {
+    // Publish only from the parent. A failed helper invocation can be
+    // retried locally without ever replaying a tag update. All build leases
+    // stay active through the last manifest PUT.
+    let registry = RegistryClient::new(prepared[0].image.store.clone())?;
+    let images = prepared.iter().map(|p| (&p.image, p.remote.as_ref()));
+    registry.push_images(destination, images).await
 }
 
 async fn prepare(opts: BuildOptions, push_only: bool) -> Result<PreparedImage> {

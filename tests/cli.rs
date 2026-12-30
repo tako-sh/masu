@@ -40,6 +40,32 @@ async fn respond_raw(socket: &UnixListener, handler: impl FnOnce(Value) -> Value
 }
 
 #[tokio::test]
+async fn multi_platform_build_requires_a_single_registry_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let platforms = "linux/amd64,linux/arm64";
+    for args in [
+        vec![],
+        vec!["--push", "localhost:1/demo:v1", "--load"],
+        vec!["--push", "localhost:1/demo:v1", "--oci", "layout"],
+    ] {
+        let output = cli(temp.path())
+            .current_dir(temp.path())
+            .args(["build", "--platform", platforms])
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("multiple platforms require --push"),
+            "{error}"
+        );
+        assert!(!temp.path().join("layout").exists());
+    }
+}
+
+#[tokio::test]
 async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
