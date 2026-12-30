@@ -80,3 +80,17 @@ The JSON keeps Roka’s measurements at the top level. `orbstack` includes engin
 
 - `--suite timing` compares first output, complete `run --rm`, `exec`, four concurrent runs and builds including local image loading. The 4,096-file test runs with preserved timestamps and again with changed timestamps (`_fresh_mtime`). After each OrbStack tree build the benchmark reads the edited file from the loaded image outside the timer. If a preserved timestamp leads to stale bytes, `orbstack.validation_errors` reports it and the comparison omits that pair of metrics.
 - `--suite memory` compares `MemTotal - MemAvailable` from `/proc/meminfo` inside a sleeping container at 1, 10 and 50 containers and after the burst. This includes other activity visible to the container. It cannot isolate engine overhead or macOS physical memory. Boot, idle VM readings and host RSS remain Roka-only.
+
+### M1 results
+
+The [README timings](../README.md#macos) are from one Apple M1 on macOS 27.2.1. The test used the signed Roka v0.1.0 host with the [`f35d4e4` guest](https://github.com/tako-sh/roka/commit/f35d4e4718d33d3bb33a0dcea43efdd4dc7fa281). OrbStack reported Docker Engine 29.10.2 with no running containers at the start. Both used the same Alpine 3.22 ARM64 image (`sha256:e233f2058b0628266762f745a2c17e623b418e0090f47d223909d1f9a7d4367e`).
+
+Guest DNS failed immediately after boot, so this run allowed 15 seconds before Roka’s untimed image pull. The 4,096-file comparison uses edits that changed the timestamp. With timestamps preserved, the image loaded by OrbStack contained stale bytes, so that pair was excluded.
+
+| Sleeping containers | Roka | OrbStack |
+| --- | ---: | ---: |
+| 1 | 172.1 MiB | 183.8 MiB |
+| 10 | 175.3 MiB | 197.9 MiB |
+| 50 | 204.1 MiB | 270.2 MiB |
+
+These are medians of five readings of Linux memory visible inside a container. They include the apps and other VM activity. They don’t measure macOS physical memory or engine overhead alone.

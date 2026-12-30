@@ -35,7 +35,19 @@ Roka and Podman ran rootless. Docker ran as root. [Methodology](benchmarks) · [
 
 ### macOS
 
-[Compare Roka and OrbStack on your Mac](macos/README.md#compare-with-orbstack).
+Apple M1 · 20 warm trials · median latency in milliseconds
+
+| Operation | Roka | OrbStack |
+| --- | ---: | ---: |
+| First output | 7.6 | 70.4 |
+| `run --rm` | 27.0 | 93.0 |
+| `exec` | 6.6 | 20.0 |
+| Four parallel runs | 32.1 | 183.0 |
+| Cached COPY · 4 MiB file | 11.0 | 153.1 |
+| Cached COPY · 4,096 files | 1,290.8 | 242.8 |
+| Edit one of 4,096 files | 1,612.7 | 462.5 |
+
+Both engines used the same Alpine image. VM boot and image pulls are excluded. [Setup, memory and validation](macos/README.md#m1-results) · [Run it yourself](macos/README.md#compare-with-orbstack)
 
 ## Build from Rust
 
