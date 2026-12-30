@@ -196,10 +196,19 @@ pub(super) fn build(
     // or native service gateways. Probe collisions under the lease lock.
     if spec.networks.is_empty() {
         let first = u32::from_str_radix(&id[..8], 16).map_err(|_| "Invalid task ID")?;
-        let ip = (0..(1 << 19))
-            .map(|n| Ipv4Addr::from(0x0a60_0002 | ((first.wrapping_add(n) & 0x7ffff) << 2)))
-            .find(|ip| !leases.values().any(|l| l.state.ip == *ip))
-            .ok_or("No free standalone subnet")?;
+        let mut address = None;
+        for n in 0..(1 << 19) {
+            let ip = Ipv4Addr::from(0x0a60_0002 | ((first.wrapping_add(n) & 0x7ffff) << 2));
+            if !leases.values().any(|l| l.state.ip == ip)
+                && super::direct::peer_index(ip)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+            {
+                address = Some(ip);
+                break;
+            }
+        }
+        let ip = address.ok_or("No free standalone subnet")?;
         let hostname = spec.hostname.as_deref().unwrap_or(&id[..12]);
         if !token(hostname) {
             return Err("Invalid container hostname".into());

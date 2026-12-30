@@ -162,19 +162,45 @@ async fn create(path: &Path, ip: Ipv4Addr) -> io::Result<()> {
         .map_err(Error::other)
 }
 
-async fn delete(ip: Ipv4Addr) -> io::Result<()> {
-    let host = connect()?;
-    let idx = match index(&host, &interface(ip)).await {
-        Ok(idx) => idx,
-        Err(e) if e.raw_os_error() == Some(libc::ENODEV) => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    host.link().del(idx).execute().await.map_err(Error::other)
+// The kernel releases a veth pair when the last reference to the task
+// namespace goes away. That can lag behind unmount, e.g. during diagnostics.
+// The owner-side name is derived from the IP and survives supervisor restart.
+pub(super) fn peer_index(ip: Ipv4Addr) -> io::Result<Option<u32>> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, netdevice, socket_with};
+    let socket = socket_with(
+        AddressFamily::INET,
+        SocketType::DGRAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    match netdevice::name_to_index(&socket, &interface(ip)) {
+        Ok(index) => Ok(Some(index)),
+        Err(rustix::io::Errno::NODEV) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
-pub(super) fn configure(ip: Ipv4Addr, path: Option<&Path>) -> Result<(), String> {
-    // Never unshare on a recycled Tokio worker. A bounded number of threads
-    // can run here, and the caller waits for the kernel before freeing the IP.
+// Disconnect synchronously before unpinning. Explicit RTM_DELLINK waits
+// for kernel grace periods even when nothing still uses the namespace.
+pub(super) fn disconnect(ip: Ipv4Addr) -> io::Result<()> {
+    let Some(idx) = peer_index(ip)? else {
+        return Ok(());
+    };
+    tokio::runtime::Handle::current().block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            connect()?
+                .link()
+                .set(LinkUnspec::new_with_index(idx).down().build())
+                .execute(),
+        )
+        .await?
+        .map_err(Error::other)
+    })
+}
+
+pub(super) fn setup(ip: Ipv4Addr, path: &Path) -> Result<(), String> {
+    // Never unshare on a recycled Tokio worker.
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("masu-link".into())
@@ -183,13 +209,7 @@ pub(super) fn configure(ip: Ipv4Addr, path: Option<&Path>) -> Result<(), String>
                     .enable_all()
                     .build()?;
                 executor.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(10), async {
-                        match path {
-                            Some(path) => create(path, ip).await,
-                            None => delete(ip).await,
-                        }
-                    })
-                    .await?
+                    tokio::time::timeout(Duration::from_secs(10), create(path, ip)).await?
                 })
             })?
             .join()

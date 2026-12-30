@@ -318,7 +318,7 @@ impl Manager {
             let ns = &lease.state.namespace;
             File::create_new(ns).map_err(err)?;
             if lease.direct {
-                direct::configure(lease.state.ip, Some(ns))?;
+                direct::setup(lease.state.ip, ns)?;
             } else {
                 netavark(&self.root, "setup", &lease)?;
             }
@@ -398,11 +398,13 @@ impl Manager {
                 if fs::read_to_string(&marker).map_err(err)? != inode.to_string() {
                     return Err("Task namespace identity changed during cleanup".into());
                 }
+                if lease.direct {
+                    direct::disconnect(lease.state.ip).map_err(err)?;
+                }
                 fs::remove_file(marker).map_err(err)?;
             }
-            if lease.direct {
-                direct::configure(lease.state.ip, None)?;
-            } else if let Err(e) = netavark(&self.root, "teardown", &lease)
+            if !lease.direct
+                && let Err(e) = netavark(&self.root, "teardown", &lease)
                 && (complete || !detached(&self.root, ns, id)?)
             {
                 return Err(e);

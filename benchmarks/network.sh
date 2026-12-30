@@ -24,3 +24,26 @@ test "$(curl -fsS --max-time 5 "http://127.0.0.1:$port/")" = replacement
 masu stop -t 1 replacement
 masu rm replacement
 masu run --rm "$client" /bin/busybox nslookup example.com 10.0.2.3
+
+# A diagnostic process can pin the old namespace past rm. Its uplink must
+# already be down. The kernel should reclaim it after the last user leaves.
+owner=$(cat "$XDG_RUNTIME_DIR/masu-oci/owner.pid")
+links() { sudo -n nsenter --target "$owner" --net ip -j link show type veth; }
+masu run -d --name pinned "$probe" /probe hold
+pid=$(masu inspect pinned | python3 -c 'import json,sys; print(json.load(sys.stdin)["pid"])')
+coproc PIN { sudo -n nsenter --target "$pid" --net /bin/sh -c 'echo ready; read -r release'; }
+read -r ready <&"${PIN[0]}"
+test "$ready" = ready
+masu stop -t 1 pinned
+masu rm pinned
+links | python3 -c 'import json,sys; peers=[v for v in json.load(sys.stdin) if v["ifname"].startswith("msv")]; assert peers and all("UP" not in p["flags"] for p in peers), peers'
+pin_pid=$PIN_PID
+echo release >&"${PIN[1]}"
+wait "$pin_pid"
+for _ in {1..100}; do
+    remaining=$(links)
+    if [[ $remaining != *msv* ]]; then exit 0; fi
+    sleep .05
+done
+echo "Orphaned standalone links: $remaining" >&2
+exit 1
