@@ -15,6 +15,21 @@ roka build "$work/probe" -t "$probe"
 roka build "$work/client" -t "$client"
 roka run --rm "$probe" | grep -Eq '^[0-9]+$'
 
+# Round-trip an admitted image through a local archive. Remove both the
+# tag and the underlying object so a warm store cannot mask a broken export.
+archive="$work/roundtrip.tar"
+roka save "$client" -o "$archive"
+client_id=$(roka images --json | jq -er --arg tag "$client" '.[] | select(.tags | index($tag)) | .id')
+roka tag "$client" localhost/roundtrip:alias
+roka image rm "$client"
+roka image inspect localhost/roundtrip:alias | jq -e --arg id "${client_id#sha256:}" '.Id == $id'
+if roka image rm "$client_id"; then exit 1; fi
+roka image rm localhost/roundtrip:alias
+roka image rm "$client_id"
+if roka image inspect "$client_id"; then exit 1; fi
+test "$(roka load -i "$archive" -t "$client")" = "$client_id"
+test "$(roka run --rm "$client" /bin/busybox echo ok)" = ok
+
 # Exercise the installed builder under a different executable name. A RUN
 # with non-root IDs must use the opted-in host with subordinate mappings.
 cp "$(command -v roka)" "$work/build-host"

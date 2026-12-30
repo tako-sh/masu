@@ -895,6 +895,13 @@ impl Runtime {
                     .map(Value::String);
             }
             Request::Tag(source, alias) => images::tag(&source, &alias).await?,
+            Request::Images => return images::list().await.map(|rows| json!(rows)),
+            Request::Push(reference, destination) => {
+                return images::push(&reference, &destination)
+                    .await
+                    .map(Value::String);
+            }
+            Request::Load(path) => return images::load_archive(&path).await.map(Value::String),
             Request::Image(reference) => return images::inspect(&reference).await,
             Request::Evict(reference) => images::remove(&reference, &self.pins()?).await?,
             Request::Gc(mut pins) => {
@@ -916,7 +923,10 @@ impl Runtime {
             Request::ExecContainer(key, args) => {
                 return self.exec(&self.resolve(&key)?, &args, Vec::new()).await;
             }
-            Request::Assets(..) | Request::GcInstalls(_) | Request::ForwardPort(_) => {
+            Request::Assets(..)
+            | Request::Save(_)
+            | Request::GcInstalls(_)
+            | Request::ForwardPort(_) => {
                 unreachable!()
             }
         }
@@ -989,8 +999,15 @@ impl Runtime {
             self.reap_installers().await;
             return sent;
         }
-        if let Request::Assets(reference, source) = request {
-            match images::copy_assets(&reference, &source).await {
+        let download = match &request {
+            Request::Assets(reference, source) => {
+                Some(images::copy_assets(reference, source).await)
+            }
+            Request::Save(reference) => Some(images::save(reference).await),
+            _ => None,
+        };
+        if let Some(result) = download {
+            match result {
                 Ok(file) => {
                     protocol::send(&mut stream, &Reply::Ok(json!(file.metadata()?.len()))).await?;
                     tokio::io::copy(&mut tokio::fs::File::from_std(file), &mut stream).await?;

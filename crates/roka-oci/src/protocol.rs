@@ -37,6 +37,14 @@ pub struct TaskSummary {
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ImageSummary {
+    pub id: String,
+    pub digest: String,
+    pub tags: Vec<String>,
+    pub allocated_bytes: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PrunableImage {
     /// Full sha256 config ID, suitable for an explicit keep pin.
     pub id: String,
@@ -79,7 +87,11 @@ pub(crate) enum Request {
     ReuseImage(String, Option<String>),
     Pull(String, Option<String>),
     Tag(String, String),
+    Images,
     Image(String),
+    Push(String, String),
+    Save(String),
+    Load(PathBuf),
     Evict(String),
     Gc(Vec<String>),
     PruneImages {

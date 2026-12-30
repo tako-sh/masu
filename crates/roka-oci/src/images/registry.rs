@@ -54,7 +54,9 @@ fn require_skopeo(path: &Path) -> Result<(), String> {
         .metadata()
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     {
-        return Err("Registry pulls require /usr/bin/skopeo. Install skopeo on the server or deploy an uploaded image.".into());
+        return Err(
+            "Registry transfers require /usr/bin/skopeo. Install skopeo on the server.".into(),
+        );
     }
     Ok(())
 }
@@ -189,6 +191,8 @@ fn skopeo(arch: &str, stage: &Path, seconds: u64, unit: &str) -> Command {
         "no_proxy",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
+        "REGISTRY_AUTH_FILE",
+        "DOCKER_CONFIG",
     ] {
         if std::env::var_os(name).is_some() {
             cmd.arg(format!("--setenv={name}"));
@@ -387,6 +391,58 @@ pub(super) async fn copy(source: &str, arch: &str, layout: &Path) -> Result<Stri
         .file_name()
         .and_then(|p| p.to_str())
         .ok_or("invalid layout name")?;
+    let pin = transfer(source, &format!("dir:{file}"), arch, stage, Some(layout)).await?;
+    check_budget(layout, Scan::Complete)
+        .and_then(|()| arrange(layout, &pin))
+        .map_err(|e| e.to_string())?;
+    Ok(pin)
+}
+
+fn destination(target: &str, digest: &str) -> Result<String, String> {
+    let (name, requested) = reference(target)?;
+    if let Some(pin) = requested {
+        if pin != digest {
+            return Err("push digest does not match the stored manifest".into());
+        }
+        return Ok(pinned(name, pin));
+    }
+    if !name.rsplit('/').next().is_some_and(|leaf| {
+        leaf.split_once(':')
+            .is_some_and(|(repo, tag)| !repo.is_empty() && !tag.is_empty())
+    }) {
+        return Err("push requires a tagged registry destination".into());
+    }
+    Ok(format!("docker://{name}"))
+}
+
+pub(super) async fn push(
+    image: &super::Image,
+    source: &Path,
+    target: &str,
+    stage: &Path,
+) -> Result<String, String> {
+    let dest = destination(target, &image.source_digest)?;
+    checked_skopeo()?;
+    let source = source.to_str().ok_or("invalid image transport path")?;
+    let arch = image.manifest["architecture"]
+        .as_str()
+        .ok_or("missing image architecture")?;
+    let digest = transfer(&format!("dir:{source}"), &dest, arch, stage, None).await?;
+    if digest != image.source_digest {
+        return Err("registry did not preserve the stored manifest digest".into());
+    }
+    Ok(digest)
+}
+
+// Only downloads create a new blob set. Uploads use an already admitted,
+// leased, immutable dir: source and write only the resulting digest to stage.
+async fn transfer(
+    source: &str,
+    destination: &str,
+    arch: &str,
+    stage: &Path,
+    download: Option<&Path>,
+) -> Result<String, String> {
     let mut unit = SkopeoUnit::new();
     let mut child = match skopeo(arch, stage, 1200, &unit.name)
         .stderr(Stdio::piped())
@@ -398,7 +454,7 @@ pub(super) async fn copy(source: &str, arch: &str, layout: &Path) -> Result<Stri
             "digest",
             "--",
             source,
-            &format!("dir:{file}"),
+            destination,
         ])
         .spawn()
     {
@@ -420,6 +476,9 @@ pub(super) async fn copy(source: &str, arch: &str, layout: &Path) -> Result<Stri
         Ok::<_, io::Error>(())
     };
     let wait = async {
+        let Some(layout) = download else {
+            return child.wait().await;
+        };
         loop {
             tokio::select! {
                 status=child.wait()=>break status,
@@ -439,13 +498,13 @@ pub(super) async fn copy(source: &str, arch: &str, layout: &Path) -> Result<Stri
         }
         Err(_) => {
             abort_copy(&mut unit, &mut child).await;
-            return Err("registry download timed out".into());
+            return Err("registry transfer timed out".into());
         }
     };
     if !status.success() {
         unit.cleanup().await;
         return Err(format!(
-            "failed to copy the pinned registry image ({status}, {})",
+            "failed to copy the registry image ({status}, {})",
             copy_failure(&diagnostic)
         ));
     }
@@ -457,9 +516,6 @@ pub(super) async fn copy(source: &str, arch: &str, layout: &Path) -> Result<Stri
     if !value.starts_with("sha256:") || parse_id(value).is_err() {
         return Err("invalid copied manifest digest".into());
     }
-    check_budget(layout, Scan::Complete)
-        .and_then(|()| arrange(layout, value))
-        .map_err(|e| e.to_string())?;
     Ok(value.into())
 }
 
@@ -555,7 +611,7 @@ mod tests {
         check_budget(&layout, Scan::Complete)?;
         assert!(arrange(&layout, &format!("sha256:{}", sha(&layer))).is_err());
         arrange(&layout, &digest)?;
-        let admitted = admission::stage(
+        let (admitted, _transport) = admission::stage(
             &layout,
             &stage.path().join("prepared"),
             &digest,
@@ -582,7 +638,14 @@ mod tests {
                 .get_args()
                 .any(|arg| arg.to_string_lossy() == expected)
         );
-        for name in ["HTTPS_PROXY", "https_proxy", "SSL_CERT_FILE", "NO_PROXY"] {
+        for name in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "SSL_CERT_FILE",
+            "NO_PROXY",
+            "REGISTRY_AUTH_FILE",
+            "DOCKER_CONFIG",
+        ] {
             let option = format!("--setenv={name}");
             let passed = cmd
                 .as_std()
@@ -592,6 +655,29 @@ mod tests {
                 passed,
                 std::env::var_os(name).map(|_| std::ffi::OsStr::new(&option))
             );
+        }
+    }
+
+    #[test]
+    fn push_preserves_registry_ports_and_requires_an_explicit_matching_destination() {
+        let pin = format!("sha256:{}", "a".repeat(64));
+        assert_eq!(
+            destination("registry.example:5443/team/app:v2", &pin).unwrap(),
+            "docker://registry.example:5443/team/app:v2"
+        );
+        let pinned = format!("registry.example:5443/team/app@{pin}");
+        assert_eq!(
+            destination(&pinned, &pin).unwrap(),
+            format!("docker://{pinned}")
+        );
+        assert!(destination(&pinned, &format!("sha256:{}", "b".repeat(64))).is_err());
+        for invalid in [
+            "registry.example:5443/team/app",
+            "registry/app:",
+            "file:///tmp:latest",
+            "user:pass@registry/app:latest",
+        ] {
+            assert!(destination(invalid, &pin).is_err(), "{invalid}");
         }
     }
 

@@ -36,6 +36,7 @@ include = ["src/**", "tests/**", "systemd/**", "assets/readme-banner.webp", "REA
 guest = []
 
 [dependencies]
+tempfile.workspace = true
 libc = "0.2"
 serde.workspace = true
 clap = { version = "4.6", features = ["derive"] }
@@ -45,7 +46,6 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 roka-oci.workspace = true
-tempfile.workspace = true
 roka-builder.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -53,7 +53,6 @@ rustix = { version = "1.1", features = ["net"] }
 
 [dev-dependencies]
 rustix = { version = "1.1", features = ["net"] }
-tempfile.workspace = true
 zstd.workspace = true
 tar.workspace = true
 

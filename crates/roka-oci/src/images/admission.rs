@@ -19,7 +19,7 @@ use std::{
 };
 
 pub(super) const METADATA: u64 = 16 * 1024 * 1024;
-const STORED: u64 = 512 * 1024 * 1024;
+pub(super) const STORED: u64 = 512 * 1024 * 1024;
 const EXPANDED: u64 = 2 * 1024 * 1024 * 1024;
 const ENTRIES: usize = 200_000;
 
@@ -84,7 +84,12 @@ fn configuration(root: &File, desc: &Descriptor) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn stream(mut input: impl Read, output: &mut File, max: u64, expected: &str) -> Result<u64> {
+pub(super) fn stream(
+    mut input: impl Read,
+    output: &mut impl Write,
+    max: u64,
+    expected: &str,
+) -> Result<u64> {
     let mut hash = Sha256::new();
     let mut size = 0;
     let mut block = [0; 65536];
@@ -102,7 +107,6 @@ fn stream(mut input: impl Read, output: &mut File, max: u64, expected: &str) -> 
         format!("sha256:{}", hex::encode(hash.finalize())) == expected,
         "layer digest mismatch",
     )?;
-    output.rewind()?;
     Ok(size)
 }
 
@@ -446,7 +450,12 @@ pub(super) fn write_json(
     ))
 }
 
-pub(super) fn stage(layout: &Path, image: &Path, pin: &str, map: &Mapping) -> Result<Vec<u8>> {
+pub(super) fn stage(
+    layout: &Path,
+    image: &Path,
+    pin: &str,
+    map: &Mapping,
+) -> Result<(Vec<u8>, tempfile::TempDir)> {
     let root = File::from(sys::openat2(
         sys::CWD,
         layout,
@@ -455,7 +464,8 @@ pub(super) fn stage(layout: &Path, image: &Path, pin: &str, map: &Mapping) -> Re
         ResolveFlags::NO_SYMLINKS,
     )?);
     let pin = pin.parse::<Digest>().map_err(Error::other)?;
-    let image_manifest: ImageManifest = serde_json::from_slice(&metadata(&root, &pin)?)?;
+    let manifest_bytes = metadata(&root, &pin)?;
+    let image_manifest: ImageManifest = serde_json::from_slice(&manifest_bytes)?;
     let config = image_manifest.config();
     local(config)?;
     check(
@@ -493,6 +503,18 @@ pub(super) fn stage(layout: &Path, image: &Path, pin: &str, map: &Mapping) -> Re
     )?;
     let objects = image.join("blobs/sha256");
     fs::create_dir_all(&objects)?;
+    // Keep the original verified bytes outside the synthetic unpack layout.
+    // The dir: transport can be published directly without recompressing
+    // layers, changing diff IDs, or trusting mutable builder cache files.
+    let transport = tempfile::tempdir_in(
+        image
+            .parent()
+            .ok_or_else(|| Error::other("missing staging directory"))?,
+    )?;
+    let dir = transport.path();
+    super::write(&dir.join("manifest.json"), &manifest_bytes)?;
+    super::write(&dir.join(config.digest().digest()), &bytes)?;
+    super::write(&dir.join("version"), b"Directory Transport Version: 1.1\n")?;
     let mut stored = STORED;
     let mut expanded = EXPANDED;
     let mut entries = ENTRIES;
@@ -507,10 +529,19 @@ pub(super) fn stage(layout: &Path, image: &Path, pin: &str, map: &Mapping) -> Re
             "invalid layer size or diff ID",
         )?;
         let input = verified_input(&root, desc.digest(), desc.size())?;
-        let mut blob = tempfile::tempfile_in(image)?;
-        let size = stream(input, &mut blob, desc.size(), desc.digest().as_ref())?;
+        let mut blob = tempfile::NamedTempFile::new_in(dir)?;
+        let size = stream(
+            input,
+            blob.as_file_mut(),
+            desc.size(),
+            desc.digest().as_ref(),
+        )?;
         check(size == desc.size(), "blob length mismatch")?;
         stored -= size;
+        let mut blob = blob
+            .persist(dir.join(desc.digest().digest()))
+            .map_err(|e| e.error)?;
+        blob.rewind()?;
         let decoded: Box<dyn Read> = match desc.media_type() {
             ty if format_is(ty, MediaType::ImageLayer) => Box::new(blob),
             ty if format_is(ty, MediaType::ImageLayerGzip) => {
@@ -525,6 +556,7 @@ pub(super) fn stage(layout: &Path, image: &Path, pin: &str, map: &Mapping) -> Re
         };
         let mut raw = tempfile::NamedTempFile::new_in(image)?;
         let size = stream(decoded, raw.as_file_mut(), expanded, diff)?;
+        raw.as_file_mut().rewind()?;
         expanded -= size;
         let digest = if inspect(raw.as_file_mut(), map, &mut entries, &mut links)? {
             rehash(raw.as_file_mut())?
@@ -569,7 +601,7 @@ pub(super) fn stage(layout: &Path, image: &Path, pin: &str, map: &Mapping) -> Re
         image.join("index.json"),
         serde_json::to_vec(&json!({"schemaVersion":2,"manifests":[manifest]}))?,
     )?;
-    Ok(bytes)
+    Ok((bytes, transport))
 }
 
 #[cfg(test)]

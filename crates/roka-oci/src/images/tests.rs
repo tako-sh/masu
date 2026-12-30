@@ -18,14 +18,18 @@ fn seed(root: &Path, command: &str) -> io::Result<String> {
         "rootfs":{"type":"layers","diff_ids":[]},
         "config":{"Cmd":[command],"ExposedPorts":{"8080/tcp":{}}}
     }))?;
-    let hex = sha(&config);
+    seed_config(root, &config, 1)
+}
+
+fn seed_config(root: &Path, config: &[u8], version: u8) -> io::Result<String> {
+    let hex = sha(config);
     let path = store(root).objects.join(&hex);
     fs::create_dir_all(path.join("rootfs"))?;
-    write(&path.join("config.json"), &config)?;
+    write(&path.join("config.json"), config)?;
     write(
         &path.join("record.json"),
         &serde_json::to_vec(&Record {
-            version: 0,
+            version,
             mapping: mapping(),
             allocated_bytes: 8192,
             source_digest: format!("sha256:{hex}"),
@@ -86,6 +90,53 @@ fn aliases_are_immutable_and_collection_honors_pins_and_open_leases() -> io::Res
     store(root).collect(&[], None)?;
     assert!(store(root).acquire(&id).is_err());
     assert!(!store(root).alias_path(alias).exists());
+    Ok(())
+}
+
+#[test]
+fn listing_and_untagging_preserve_images_leases_and_private_aliases() -> io::Result<()> {
+    let _fds = crate::TEST_FDS.blocking_write();
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let first = seed(root, "first")?;
+    let second = seed(root, "second")?;
+    let release = "localhost/release:v1";
+    let a = crate::client::local_tag("demo:a");
+    let b = crate::client::local_tag("registry.example:5000/demo:b");
+    store(root).alias(&first, &b)?;
+    store(root).alias(&first, &a)?;
+    store(root).alias(&second, release)?;
+    let rows = store(root).list()?;
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].id < rows[1].id);
+    let row = rows.iter().find(|r| r.id == first).unwrap();
+    assert_eq!(row.tags, ["demo:a", "registry.example:5000/demo:b"]);
+    assert_eq!(row.allocated_bytes, 8192);
+    assert!(
+        rows.iter()
+            .find(|r| r.id == second)
+            .unwrap()
+            .tags
+            .is_empty()
+    );
+    for id in [&first, &second] {
+        assert!(store(root).collect(&[], Some(id)).is_err());
+    }
+    store(root).collect(&[], Some(&a))?;
+    assert!(store(root).acquire(&a).is_err());
+    let lease = store(root).acquire(&b)?;
+    assert!(store(root).collect(&[], Some(&b)).is_err());
+    drop(lease);
+    store(root).collect(&[], Some(&b))?;
+    assert_eq!(store(root).acquire(&first)?.id, first);
+    assert!(
+        store(root)
+            .collect(std::slice::from_ref(&first), Some(&first))
+            .is_err()
+    );
+    store(root).collect(&[], Some(&first))?;
+    assert!(store(root).acquire(&first).is_err());
+    assert_eq!(store(root).acquire(release)?.id, second);
     Ok(())
 }
 
@@ -203,21 +254,64 @@ fn docker_save_zstd_verifies_config_and_uses_the_original_diff_id() -> io::Resul
         br#"[{"Config":"config.json","RepoTags":[],"Layers":["layers/0.tar"]}]"#,
     )?;
     append(&mut tar, "config.json", &config)?;
-    append(&mut tar, "layers/0.tar", &zstd::encode_all(&raw[..], 3)?)?;
+    let compressed = zstd::encode_all(&raw[..], 3)?;
+    append(&mut tar, "layers/0.tar", &compressed)?;
     let mut file = tar.into_inner()?;
     let dir = tempfile::tempdir()?;
     let layout = dir.path().join("input");
     file.rewind()?;
-    assert!(archive::convert(file.try_clone()?, &layout, &"0".repeat(64)).is_err());
+    assert!(archive::convert(file.try_clone()?, &layout, Some(&"0".repeat(64))).is_err());
     file.rewind()?;
-    let manifest = archive::convert(file, &layout, &sha(&config))?;
+    let manifest = archive::convert(file, &layout, Some(&sha(&config)))?;
     let synthetic = dir.path().join("prepared");
-    let admitted = admission::stage(&layout, &synthetic, &manifest, &mapping())?;
+    let (admitted, _transport) = admission::stage(&layout, &synthetic, &manifest, &mapping())?;
     assert_eq!(config, admitted);
     assert_eq!(
         fs::read(synthetic.join("blobs/sha256").join(sha(&raw)))?,
         raw
     );
+    // Upgrade a pre-export root in place, including recovery after interrupted
+    // metadata publication. Keep the root usable by an already-running task.
+    let root = dir.path();
+    let id = seed_config(root, &config, 0)?;
+    let old = store(root).acquire(&id)?;
+    let inode = old.rootfs.metadata()?.ino();
+    assert!(archive::save(&old, root).is_err());
+    assert!(!store(root).reuse(&id, None)?);
+    fs::create_dir(old.rootfs.with_file_name("transport"))?;
+    let stage = store(root).stage()?;
+    assert_eq!(
+        store(root).publish(stage.path(), &layout, &manifest, Some(&id))?,
+        id
+    );
+    drop(stage);
+    fs::remove_dir_all(layout)?;
+    assert!(store(root).reuse(&id, None)?);
+    let image = store(root).acquire(&id)?;
+    assert_eq!(image.rootfs.metadata()?.ino(), inode);
+    assert_eq!(image.source_digest, manifest);
+    assert!(image.allocated_bytes > old.allocated_bytes);
+    let mut saved = archive::save(&image, root)?;
+    let restored = root.join("restored");
+    let pin = archive::convert(saved.try_clone()?, &restored, None)?;
+    assert_eq!(manifest, pin);
+    let blobs = restored.join("blobs/sha256");
+    assert_eq!(fs::read(blobs.join(sha(&compressed)))?, compressed);
+    assert_eq!(fs::read(blobs.join(sha(&config)))?, config);
+    let (reloaded, _) = admission::stage(&restored, &root.join("again"), &pin, &mapping())?;
+    assert_eq!(reloaded, config);
+    // Never return a successful archive for damaged content or a partial file.
+    saved.set_len(saved.metadata()?.len() - 1024)?;
+    saved.rewind()?;
+    assert!(archive::convert(saved, &root.join("short"), None).is_err());
+    fs::write(
+        image
+            .rootfs
+            .with_file_name("transport")
+            .join(sha(&compressed)),
+        b"bad",
+    )?;
+    assert!(archive::save(&image, root).is_err());
     Ok(())
 }
 
@@ -291,6 +385,7 @@ async fn roka_run_lifecycle() {
         manifest: json!({}),
         source_digest: String::new(),
         allocated_bytes: 0,
+        has_transport: false,
         _lease: Arc::new(File::open(lower).unwrap()),
     };
     use crate::service::{Limits, Mount, Secret, Service};

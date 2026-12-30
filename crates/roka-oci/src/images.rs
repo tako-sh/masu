@@ -1,6 +1,6 @@
 //! Private prepared image store for the mapped runtime daemon.
 //!
-//! The release CAS owns the authenticated transport bytes. This cache is
+//! Each object pairs its authenticated transport with a prepared rootfs,
 //! keyed by the original configuration digest. Only the mapped daemon writes
 //! it. Readers hold a lease on a complete image, never its staging tree.
 mod admission;
@@ -44,6 +44,7 @@ pub struct Image {
     pub manifest: Value,
     source_digest: String,
     allocated_bytes: u64,
+    has_transport: bool,
     _lease: Arc<File>,
 }
 
@@ -277,7 +278,7 @@ impl Store {
     fn record(&self, path: &Path) -> io::Result<Record> {
         let record: Record = serde_json::from_slice(&read(&path.join("record.json"), 1 << 20)?)?;
         check(
-            record.version == 0 && record.mapping == self.map,
+            record.version <= 1 && record.mapping == self.map,
             "image UID/GID mapping changed, reimport required",
         )?;
         Ok(record)
@@ -321,6 +322,7 @@ impl Store {
             manifest,
             source_digest: record.source_digest,
             allocated_bytes: record.allocated_bytes,
+            has_transport: record.version == 1,
             _lease: Arc::new(lease),
         });
         if let Some(cache) = cache {
@@ -344,9 +346,9 @@ impl Store {
 
     fn reuse(&self, id: &str, tag: Option<&str>) -> io::Result<bool> {
         parse_id(id)?;
-        // Keep the prepared image leased across any tag change. Only a
-        // missing object is a cache miss. Corrupt records fail closed.
-        let _image = match self.acquire(id) {
+        // Keep the prepared image leased across any tag change.
+        // Missing or pre-export images need import. Corrupt records fail closed.
+        let image = match self.acquire(id) {
             Ok(image) => image,
             Err(err)
                 if err.kind() == ErrorKind::NotFound
@@ -356,6 +358,10 @@ impl Store {
             }
             Err(err) => return Err(err),
         };
+        if !image.has_transport {
+            // Upgrade pre-export images once from the original builder layout.
+            return Ok(false);
+        }
         if let Some(name) = tag {
             check(
                 name.starts_with(crate::client::TAG_PREFIX),
@@ -419,12 +425,15 @@ impl Store {
         expected: Option<&str>,
     ) -> io::Result<String> {
         let synthetic = stage.join("local");
-        let bytes = admission::stage(layout, &synthetic, pin, &self.map)?;
+        let (bytes, transport) = admission::stage(layout, &synthetic, pin, &self.map)?;
         let hex = sha(&bytes);
         if let Some(id) = expected {
             check(parse_id(id)? == hex, "imported config ID mismatch")?;
         }
         if let Ok(existing) = self.acquire(&hex) {
+            if !existing.has_transport {
+                self.upgrade_transport(&hex, pin, transport)?;
+            }
             return Ok(existing.id);
         }
         let output = stage.join("output");
@@ -433,13 +442,16 @@ impl Store {
         directory(&output.join("rootfs"))?;
         // Publish control metadata only after the unpacker's writable bind
         // mount has gone away. An archive entry never supplies a store key.
-        write(&output.join("config.json"), &bytes)?;
+        fs::hard_link(transport.path().join(&hex), output.join("config.json"))?;
+        let allocated_bytes = collect::allocated(&output.join("rootfs"))?
+            .saturating_add(collect::allocated(transport.path())?);
+        fs::rename(transport.path(), output.join("transport"))?;
         write(
             &output.join("record.json"),
             &serde_json::to_vec(&Record {
-                version: 0,
+                version: 1,
                 source_digest: pin.into(),
-                allocated_bytes: collect::allocated(&output.join("rootfs"))?,
+                allocated_bytes,
                 mapping: Mapping {
                     uid: self.map.uid.clone(),
                     gid: self.map.gid.clone(),
@@ -455,9 +467,54 @@ impl Store {
         }
         self.load(&hex).map(|image| image.id)
     }
+
+    // A lease on the old object keeps the rootfs live. Publish the new record
+    // last so a failed or interrupted upgrade can be retried without unpacking.
+    fn upgrade_transport(
+        &self,
+        hex: &str,
+        pin: &str,
+        transport: tempfile::TempDir,
+    ) -> io::Result<()> {
+        let path = self.objects.join(hex);
+        let bytes = collect::allocated(transport.path())?;
+        self.lock.lock()?;
+        let mut record = self.record(&path)?;
+        if record.version == 1 {
+            return Ok(());
+        }
+        record.version = 1;
+        record.allocated_bytes = record.allocated_bytes.saturating_add(bytes);
+        record.source_digest = pin.into();
+        let mut temp = tempfile::NamedTempFile::new_in(&path)?;
+        serde_json::to_writer(&mut temp, &record)?;
+        temp.as_file().sync_all()?;
+        let target = path.join("transport");
+        if target.try_exists()? {
+            fs::rename(&target, transport.path().with_extension("interrupted"))?;
+        }
+        fs::rename(transport.path(), target)?;
+        temp.persist(path.join("record.json"))
+            .map_err(|e| e.error)?;
+        directory(&path)?.sync_all()
+    }
 }
 
 impl Image {
+    fn transport(&self) -> io::Result<(PathBuf, Vec<u8>)> {
+        check(
+            self.has_transport,
+            "this image predates export support. Pull or import it again",
+        )?;
+        let dir = self.rootfs.with_file_name("transport");
+        let raw = read(&dir.join("manifest.json"), admission::METADATA)?;
+        check(
+            sha(&raw) == parse_id(&self.source_digest)?,
+            "stored manifest digest mismatch",
+        )?;
+        Ok((dir, raw))
+    }
+
     fn runtime_identity(&self) -> Value {
         let m = &self.manifest;
         json!({"Config":self.config,"Os":m["os"],"Architecture":m["architecture"],
@@ -503,6 +560,10 @@ pub async fn inspect(reference: &str) -> Api<Value> {
     Ok(resolve_async(reference).await?.inspect())
 }
 
+pub(crate) async fn list() -> Api<Vec<crate::protocol::ImageSummary>> {
+    blocking(|| Store::open()?.list()).await
+}
+
 pub async fn tag(source: &str, alias: &str) -> Api<()> {
     let source = source.to_owned();
     let alias = alias.to_owned();
@@ -527,6 +588,24 @@ pub(crate) async fn import_layout(path: PathBuf, manifest: String, id: String) -
 }
 
 pub async fn import_archive(path: &Path, id: &str) -> Api<String> {
+    import(path, Some(id.to_owned())).await
+}
+
+pub(crate) async fn load_archive(path: &Path) -> Api<String> {
+    import(path, None).await
+}
+
+pub(crate) async fn save(reference: &str) -> Api<File> {
+    let reference = reference.to_owned();
+    blocking(move || {
+        let store = Store::open()?;
+        let image = store.acquire(&reference)?;
+        archive::save(&image, &store.staging)
+    })
+    .await
+}
+
+async fn import(path: &Path, id: Option<String>) -> Api<String> {
     // Open immediately. The daemon may outlive the client's temporary name.
     let source = File::from(
         sys::open(
@@ -536,13 +615,12 @@ pub async fn import_archive(path: &Path, id: &str) -> Api<String> {
         )
         .map_err(|e| e.to_string())?,
     );
-    let id = id.to_owned();
     blocking(move || {
         let store = Store::open()?;
         let stage = store.stage()?;
         let layout = stage.path().join("input");
-        let pin = archive::convert(source, &layout, &id)?;
-        store.publish(stage.path(), &layout, &pin, Some(&id))
+        let pin = archive::convert(source, &layout, id.as_deref())?;
+        store.publish(stage.path(), &layout, &pin, id.as_deref())
     })
     .await
 }
@@ -580,6 +658,18 @@ pub async fn pull(reference: &str, platform: Option<&str>) -> Api<String> {
     })
     .await
     .clone()
+}
+
+pub(crate) async fn push(reference: &str, destination: &str) -> Api<String> {
+    let reference = reference.to_owned();
+    let (image, source, stage) = blocking(move || {
+        let store = Store::open()?;
+        let image = store.acquire(&reference)?;
+        let (source, _) = image.transport()?;
+        Ok((image, source, store.stage()?))
+    })
+    .await?;
+    registry::push(&image, &source, destination, stage.path()).await
 }
 
 pub async fn copy_assets(reference: &str, source: &str) -> Api<File> {

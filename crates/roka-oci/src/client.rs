@@ -1,5 +1,5 @@
 //! Control operations never invoke a shell or expose environment values on argv.
-pub use crate::protocol::{LaunchResult, PrunableImage, RuntimeInfo, TaskSummary};
+pub use crate::protocol::{ImageSummary, LaunchResult, PrunableImage, RuntimeInfo, TaskSummary};
 use crate::{
     protocol::{self, Reply, Request},
     run_dir,
@@ -73,6 +73,7 @@ impl Recovery {
             | Request::Ps { .. }
             | Request::List(_)
             | Request::Inspect(_)
+            | Request::Images
             | Request::Image(_) => {
                 if failure == ErrorKind::NotFound && self.first_failure.is_none() {
                     return None;
@@ -129,8 +130,9 @@ async fn exchange<T: serde::de::DeserializeOwned>(
 
 async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, String> {
     let timeout = match &request {
-        Request::Pull(..) => 1800,
-        Request::Import(..)
+        Request::Pull(..) | Request::Push(..) => 1800,
+        Request::Load(_)
+        | Request::Import(..)
         | Request::ImportLayout(..)
         | Request::Gc(..)
         | Request::PruneImages { .. }
@@ -254,6 +256,46 @@ pub async fn forward_port(port: u16) -> Result<UnixStream, String> {
         .await
         .map_err(error)??;
     Ok(socket)
+}
+
+/// List local images including their canonical user-visible tags.
+pub async fn images() -> Result<Vec<ImageSummary>, String> {
+    call(Request::Images).await
+}
+
+/// Push a stored image by config ID or local alias, returning the manifest digest.
+pub async fn push(reference: &str, destination: &str) -> Result<String, String> {
+    call(Request::Push(reference.into(), destination.into())).await
+}
+
+/// Admit an archive as an untagged image, returning its verified config ID.
+/// For an independently pinned deployment use `import_archive` instead.
+pub async fn load_archive(path: &Path) -> Result<String, String> {
+    call(Request::Load(path.canonicalize().map_err(error)?)).await
+}
+
+/// Stream a single-image OCI archive without buffering it in client memory.
+pub async fn save_image(
+    reference: &str,
+    mut output: impl tokio::io::AsyncWrite + Unpin,
+) -> Result<(), String> {
+    let mut socket = connect(&Request::Save(reference.into()))
+        .await
+        .map_err(error)?;
+    let size = protocol::receive::<Reply>(&mut socket)
+        .await
+        .map_err(error)??
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or("Invalid image archive size")?;
+    if tokio::io::copy(&mut socket.take(size), &mut output)
+        .await
+        .map_err(error)?
+        != size
+    {
+        return Err("Truncated image archive".into());
+    }
+    output.flush().await.map_err(error)
 }
 
 pub async fn inspect_image(reference: &str) -> Result<Value, String> {

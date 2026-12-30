@@ -1,4 +1,7 @@
+mod archive;
 mod cli;
+#[cfg(target_os = "linux")]
+mod image;
 use cli::{Cli, Command};
 #[cfg(target_os = "linux")]
 mod build;
@@ -105,32 +108,40 @@ async fn dispatch(
                 .write_all(format!("{}\n", container::pull(&image).await?).as_bytes())
                 .await?
         }
-        Command::Image(cli::ImageCommand::Prune { apply, keep }) => {
-            use std::fmt::Write;
-            let images = client::prune_images(&keep, apply).await?;
-            let mut report = String::new();
-            let mut total = 0u128;
-            for image in &images {
-                total += u128::from(image.allocated_bytes);
-                writeln!(report, "{}  {} bytes", image.id, image.allocated_bytes)?;
-            }
-            let action = if apply {
-                "Removed"
+        Command::Images { json } => {
+            stdout
+                .write_all(image::list(json).await?.as_bytes())
+                .await?;
+        }
+        Command::Image(cmd) => {
+            stdout
+                .write_all(image::manage(cmd).await?.as_bytes())
+                .await?
+        }
+        Command::Tag { source, target } => {
+            client::image_tag(&image::source(&source)?, &image::tag(&target)?).await?;
+        }
+        Command::Push { image, destination } => {
+            let digest = image::push(&image, destination.as_deref()).await?;
+            stdout.write_all(format!("{digest}\n").as_bytes()).await?;
+        }
+        Command::Save { image, output } => {
+            let reference = image::source(&image)?;
+            if let Some(output) = output {
+                let mut file = archive::Output::new(output)?;
+                client::save_image(&reference, &mut file.writer).await?;
+                file.commit().await?;
             } else {
-                "Dry run. Would remove"
-            };
-            let count = images.len();
-            let suffix = if count == 1 { "" } else { "s" };
-            writeln!(
-                report,
-                "{action} {count} runtime image{suffix} ({total} allocated bytes)."
-            )?;
-            if !apply && !images.is_empty() {
-                report.push_str(
-                    "Use --keep IMAGE for each external deployment and --apply to delete.\n",
-                );
+                client::save_image(&reference, &mut stdout).await?;
             }
-            stdout.write_all(report.as_bytes()).await?;
+        }
+        Command::Load { input, tag } => {
+            let tag = tag.as_deref().map(image::tag).transpose()?;
+            let id = client::load_archive(&input).await?;
+            if let Some(tag) = tag {
+                client::image_tag(&id, &tag).await?;
+            }
+            stdout.write_all(format!("{id}\n").as_bytes()).await?;
         }
         Command::Run(args) => return container::run(args, stdout, stderr, interrupt).await,
         Command::Ps { all, json } => {

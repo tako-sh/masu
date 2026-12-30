@@ -196,9 +196,25 @@ If the supervisor restarts, a foreground wait can reconnect for up to a minute p
 
 If a foreground client disconnects, a `--rm` command can still complete. The supervisor [collects the container after exit](systemd/README.md#start-the-services). If Roka reports an unknown outcome, check the command's effects before retrying.
 
+### Manage local images
+
+```sh
+roka images --json
+roka image inspect hello
+roka tag hello registry.example.org/team/hello:v1
+roka push registry.example.org/team/hello:v1
+roka save hello -o hello.tar
+roka load -i hello.tar -t restored
+roka image rm restored
+```
+
+`roka push IMAGE [DESTINATION]` publishes a stored image without a rebuild. Registry operations use the supervisor account's Skopeo credentials. On macOS this is the guest account. Roka retains compressed layers with the unpacked filesystem for export. Rebuild or pull older images once to add any missing layers.
+
+`save` writes a single-image OCI archive to stdout or a new file. `load` accepts this format and Roka's Docker archives. It imports by verified config ID and only applies the tag you request. Removing a tag leaves its image available by ID. Use `roka image rm sha256:…` to remove an unused image after removing its aliases.
+
 ### Reclaim local image space
 
-Run `roka image prune` to list unused image IDs and their allocated root filesystem bytes. Add `--apply` to recheck eligibility and delete those that qualify. The estimate can differ from the space returned to the filesystem.
+Run `roka image prune` to list unused image IDs and their allocated image bytes, including retained layers. Add `--apply` to recheck eligibility and delete those that qualify. The estimate can differ from the space returned to the filesystem.
 
 Roka keeps tagged images, other aliases, images held by running or stopped containers, active leases and images published in the last ten minutes. For a deployment or rollback that refers to an untagged image by ID, pass `--keep IMAGE` for each full config ID on **both** the preview and apply commands. Unknown pins abort the operation. Pruning leaves volumes, installations and the builder cache alone.
 

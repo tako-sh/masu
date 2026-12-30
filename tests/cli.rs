@@ -717,3 +717,44 @@ async fn run_resolves_files_and_maps_service_options_before_launch() {
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.contains("config:1") && !err.contains("bad-secret-line"));
 }
+
+#[tokio::test]
+async fn image_commands_use_local_aliases_and_do_not_publish_partial_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let runtime = home.join("roka-oci");
+    fs::create_dir(&runtime).unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    let alias = "tag:docker.io/library/demo:latest";
+    let mut cmd = cli(home);
+    cmd.args(["push", "demo", "registry.example/app:v1"]);
+    let (out, ()) = tokio::join!(
+        cmd.output(),
+        respond(&socket, |msg| {
+            assert_eq!(msg, json!({"Push":[alias,"registry.example/app:v1"]}));
+            json!("sha256:1234")
+        })
+    );
+    assert_eq!(out.unwrap().stdout, b"sha256:1234\n");
+    let mut cmd = cli(home);
+    cmd.current_dir(home)
+        .args(["save", "demo", "-o", "archive.tar"]);
+    for n in [2, 3, 3] {
+        let send = async {
+            let (mut stream, msg) = request(&socket).await;
+            assert_eq!(msg, json!({"Save":alias}));
+            reply(&mut stream, json!({"Ok":3})).await;
+            stream.write_all(&[0, 255, 1][..n]).await.unwrap();
+        };
+        let archive = home.join("archive.tar");
+        let exists = archive.exists();
+        let (out, ()) = tokio::join!(cmd.output(), send);
+        let output = out.unwrap();
+        assert_eq!(output.status.success(), !exists && n == 3, "{output:?}");
+        if n < 3 {
+            assert!(!archive.exists());
+        } else {
+            assert_eq!(fs::read(archive).unwrap(), [0, 255, 1]);
+        }
+    }
+}

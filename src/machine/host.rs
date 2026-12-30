@@ -175,6 +175,24 @@ pub(crate) async fn run(mut cmd: Command) -> crate::Result<ExitCode> {
             return Err("choose a build directory separate from ~/.roka".into());
         }
     }
+    // Share an isolated copy rather than the archive's parent directory.
+    let mut archive_dir = None;
+    let mut archive_out = None;
+    match &mut cmd {
+        Command::Load { input, .. } => {
+            if !input.is_file() {
+                return Err("expected a local image archive".into());
+            }
+            let stage = tempfile::tempdir()?;
+            std::fs::copy(&*input, stage.path().join("image.tar"))?;
+            *input = stage.path().canonicalize()?;
+            archive_dir = Some(stage);
+        }
+        Command::Save { output, .. } => {
+            archive_out = output.take().map(crate::archive::Output::new).transpose()?;
+        }
+        _ => {}
+    }
     let mut stream = connect(&dir).await?;
     stream.write_u8(SUBMIT).await?;
     send(&mut stream, &cmd).await?;
@@ -186,14 +204,20 @@ pub(crate) async fn run(mut cmd: Command) -> crate::Result<ExitCode> {
             }
         }
     });
-    let result = display(
-        &mut reader,
-        &mut tokio::io::stdout(),
-        &mut tokio::io::stderr(),
-    )
-    .await;
+    let mut stderr = tokio::io::stderr();
+    let result = match archive_out.as_mut() {
+        Some(file) => display(&mut reader, &mut file.writer, &mut stderr).await,
+        None => display(&mut reader, &mut tokio::io::stdout(), &mut stderr).await,
+    };
     forward.abort();
-    Ok(result?)
+    drop(archive_dir);
+    let status = result?;
+    if status == ExitCode::SUCCESS
+        && let Some(file) = archive_out
+    {
+        file.commit().await?;
+    }
+    Ok(status)
 }
 
 async fn display(
@@ -378,10 +402,14 @@ fn project_share(context: &mut PathBuf) -> (String, PathBuf) {
 
 async fn submit(client: &mut UnixStream, ports: &Mutex<Ports>) -> io::Result<()> {
     let mut cmd: Command = timeout(Duration::from_secs(5), receive(client)).await??;
-    let share = if let Command::Build(args) = &mut cmd {
-        Some(project_share(&mut args.context))
-    } else {
-        None
+    let share = match &mut cmd {
+        Command::Build(args) => Some(project_share(&mut args.context)),
+        Command::Load { input, .. } => {
+            let share = project_share(input);
+            input.push("image.tar");
+            Some(share)
+        }
+        _ => None,
     };
     let mut guest = channel(share).await?;
     let published: Vec<_> = match &cmd {

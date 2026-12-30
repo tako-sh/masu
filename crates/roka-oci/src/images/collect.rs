@@ -1,7 +1,7 @@
 //! Serialize visibility changes, then release the store lock before slow
 //! recursive deletion. A task pin covers a mounted lower even across restarts.
 use super::{Alias, Store, check, directory, parse_id, read};
-use crate::protocol::PrunableImage;
+use crate::protocol::{ImageSummary, PrunableImage};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, TryLockError},
@@ -46,6 +46,57 @@ fn exclusive(file: &File) -> Result<bool> {
 }
 
 impl Store {
+    // The caller holds the store lock for a consistent alias/object snapshot.
+    fn aliases(&self) -> Result<Vec<Alias>> {
+        let mut aliases = Vec::new();
+        for entry in fs::read_dir(&self.aliases)? {
+            let entry = entry?;
+            if entry.file_name().len() != 64 || !entry.file_type()?.is_file() {
+                continue;
+            }
+            let alias: Alias = serde_json::from_slice(&read(&entry.path(), 8192)?)?;
+            check(
+                alias.version == 0 && self.alias_path(&alias.name) == entry.path(),
+                "corrupt image alias",
+            )?;
+            aliases.push(alias);
+        }
+        Ok(aliases)
+    }
+
+    pub(super) fn list(&self) -> Result<Vec<ImageSummary>> {
+        self.lock.lock_shared()?;
+        let mut tags: HashMap<String, Vec<String>> = HashMap::new();
+        for alias in self.aliases()? {
+            if let Some(tag) = alias.name.strip_prefix(crate::client::TAG_PREFIX) {
+                tags.entry(parse_id(&alias.id)?.to_owned())
+                    .or_default()
+                    .push(tag.into());
+            }
+        }
+        let mut rows = Vec::new();
+        for entry in fs::read_dir(&self.objects)? {
+            let entry = entry?;
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !crate::valid_id(&id) || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let record = self.record(&entry.path())?;
+            let mut tags = tags.remove(&id).unwrap_or_default();
+            tags.sort_unstable();
+            rows.push(ImageSummary {
+                id: format!("sha256:{id}"),
+                digest: record.source_digest,
+                tags,
+                allocated_bytes: record.allocated_bytes,
+            });
+        }
+        rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(rows)
+    }
+
     pub(super) fn stage(&self) -> Result<Stage> {
         self.lock.lock_shared()?;
         let temp = tempfile::Builder::new()
@@ -107,28 +158,15 @@ impl Store {
             }
         };
         let victim = if let Some(reference) = evict {
-            let id = match self.id(reference) {
-                Ok(id) => id,
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(report),
-                Err(e) => return Err(e),
-            };
+            let id = self.id(reference)?;
+            check(self.objects.join(&id).try_exists()?, "image not found")?;
             check(!keep.contains(&id), "image is in use")?;
             Some(id)
         } else {
             None
         };
         let mut aliases: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        for entry in fs::read_dir(&self.aliases)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name.len() != 64 || !entry.file_type()?.is_file() {
-                continue;
-            }
-            let alias: Alias = serde_json::from_slice(&read(&entry.path(), 8192)?)?;
-            check(
-                alias.version == 0 && self.alias_path(&alias.name) == entry.path(),
-                "corrupt image alias",
-            )?;
+        for alias in self.aliases()? {
             let id = parse_id(&alias.id)?.to_owned();
             // The CLI has no deployment ledger. Leave every alias intact,
             // including immutable release references older than the grace period.
@@ -136,12 +174,13 @@ impl Store {
                 keep.insert(id);
                 continue;
             }
+            let path = self.alias_path(&alias.name);
             if evict.is_none()
-                && (alias.name.starts_with(crate::client::TAG_PREFIX) || recent(&entry.path())?)
+                && (alias.name.starts_with(crate::client::TAG_PREFIX) || recent(&path)?)
             {
                 keep.insert(id.clone());
             }
-            aliases.entry(id).or_default().push(entry.path());
+            aliases.entry(id).or_default().push(path);
         }
         let mut garbage = Vec::new();
         if matches!(action, Collection::Gc) {
@@ -190,11 +229,19 @@ impl Store {
                 continue;
             }
             let names = aliases.remove(&id).unwrap_or_default();
-            if let Some(alias) = evict.filter(|v| parse_id(v).is_err())
-                && names.len() > 1
-            {
-                fs::remove_file(self.alias_path(alias))?;
-                continue;
+            if let Some(reference) = evict {
+                if parse_id(reference).is_ok() {
+                    check(
+                        names.is_empty(),
+                        "image still has tags or deployment aliases",
+                    )?;
+                } else if reference.starts_with(crate::client::TAG_PREFIX) || names.len() > 1 {
+                    // A CLI tag is only a name. Leave even the last untagged
+                    // object available by ID until explicitly removed or pruned.
+                    fs::remove_file(self.alias_path(reference))?;
+                    directory(&self.aliases)?.sync_all()?;
+                    continue;
+                }
             }
             for alias in names {
                 fs::remove_file(alias)?;

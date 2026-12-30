@@ -29,6 +29,32 @@ pub(crate) enum Command {
     Build(BuildArgs),
     /// Download an image into the local runtime
     Pull { image: String },
+    /// List local images and tags
+    Images {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Give a local image another name
+    Tag { source: String, target: String },
+    /// Publish a local image to a registry without rebuilding
+    Push {
+        image: String,
+        destination: Option<String>,
+    },
+    /// Write a single-image OCI archive to stdout or a new file
+    Save {
+        image: String,
+        #[arg(short, long)]
+        #[serde(skip)]
+        output: Option<PathBuf>,
+    },
+    /// Load a single-image OCI or Docker archive and optionally tag it
+    Load {
+        #[arg(short, long)]
+        input: PathBuf,
+        #[arg(short, long)]
+        tag: Option<String>,
+    },
     /// Manage local runtime images
     #[command(subcommand)]
     Image(ImageCommand),
@@ -75,6 +101,15 @@ pub(crate) enum SystemCommand {
 
 #[derive(Subcommand, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ImageCommand {
+    /// List local images and tags
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show image metadata as JSON
+    Inspect { image: String },
+    /// Remove a tag or an unused, untagged image by full ID
+    Rm { image: String },
     /// Report unused, untagged runtime images older than ten minutes
     Prune {
         /// Delete eligible images. The default is a dry run
