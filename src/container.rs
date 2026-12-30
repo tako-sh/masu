@@ -21,29 +21,22 @@ pub async fn pull(image: &str) -> Result<String> {
 }
 
 async fn launch(mut service: Service, image: &str, auto_remove: bool) -> Result<String> {
-    let run = async |service| {
-        if auto_remove {
-            client::run_auto_remove(service).await
-        } else {
-            client::run(service).await
-        }
-    };
+    use client::LaunchResult;
     let raw = image.strip_prefix("sha256:").unwrap_or(image);
     if is_id(raw) {
         service.image = format!("sha256:{raw}");
-        return Ok(run(service).await?);
-    }
-    let reference = ImageRef::parse(image)?.canonical_name();
-    // Resolve the tag under the same image lease used for creation. Only
-    // retry a confirmed miss, never a lost response or a failed launch.
-    service.image = client::local_tag(&reference);
-    match run(service.clone()).await {
-        Ok(id) => Ok(id),
-        Err(err) if err == "image not found" => {
-            service.image = pull(&reference).await?;
-            Ok(run(service).await?)
+    } else {
+        let reference = ImageRef::parse(image)?.canonical_name();
+        // Only an absent alias before reservation permits a second request.
+        service.image = client::local_tag(&reference);
+        match client::launch(service.clone(), auto_remove).await? {
+            LaunchResult::Started(id) => return Ok(id),
+            LaunchResult::MissingTag => service.image = pull(&reference).await?,
         }
-        Err(err) => Err(err.into()),
+    }
+    match client::launch(service, auto_remove).await? {
+        LaunchResult::Started(id) => Ok(id),
+        LaunchResult::MissingTag => Err("unexpected tag miss for a pinned image".into()),
     }
 }
 

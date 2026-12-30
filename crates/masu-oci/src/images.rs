@@ -184,12 +184,18 @@ pub(crate) struct TaskImages(Mutex<HashMap<String, Weak<Image>>>);
 
 impl TaskImages {
     pub(crate) async fn resolve(self: &Arc<Self>, reference: &str) -> Api<Arc<Image>> {
+        self.lookup(reference)
+            .await?
+            .ok_or_else(|| "image not found".into())
+    }
+
+    pub(crate) async fn lookup(self: &Arc<Self>, reference: &str) -> Api<Option<Arc<Image>>> {
         let reference = reference.to_owned();
         let cache = self.clone();
         tokio::task::spawn_blocking(move || {
             let store = Store::open()?;
             store.lock.lock_shared()?;
-            store.load_shared(&reference, Some(&cache))
+            store.lookup_task(&reference, &cache)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -245,6 +251,25 @@ impl Store {
 
     fn load(&self, reference: &str) -> io::Result<Image> {
         self.load_shared(reference, None).map(Arc::unwrap_or_clone)
+    }
+
+    // Called under the store lock. A missing file in an existing image is
+    // a store error. Only an absent local tag permits an automatic pull.
+    fn lookup_task(&self, reference: &str, cache: &TaskImages) -> io::Result<Option<Arc<Image>>> {
+        match self.load_shared(reference, Some(cache)) {
+            Ok(image) => Ok(Some(image)),
+            Err(e)
+                if e.kind() == ErrorKind::NotFound
+                    && reference.starts_with(crate::client::TAG_PREFIX)
+                    && self
+                        .alias_path(reference)
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn load_shared(&self, reference: &str, cache: Option<&TaskImages>) -> io::Result<Arc<Image>> {

@@ -6,7 +6,7 @@ use crate::{
     data_dir,
     images::{self, Image},
     network::{NetworkManager, NetworkState, PublishedPort},
-    protocol::{self, Reply, Request},
+    protocol::{self, LaunchResult, Reply, Request},
     run_dir,
     spec::{self, Spec, install},
     task::Task,
@@ -481,7 +481,11 @@ impl Runtime {
         });
     }
 
-    async fn create(&self, service: crate::service::Service, auto_remove: bool) -> Result<String> {
+    async fn create(
+        &self,
+        service: crate::service::Service,
+        auto_remove: bool,
+    ) -> Result<Option<String>> {
         if auto_remove
             && (service.job || service.restart.is_some() || service.installation.is_some())
         {
@@ -494,7 +498,9 @@ impl Runtime {
         }
         let installer = spec.option("masu-install-cache").is_some();
         let mut _mount_guard = None;
-        let image = self.images.resolve(&spec.image).await?;
+        let Some(image) = self.images.lookup(&spec.image).await? else {
+            return Ok(None);
+        };
         // Only pin the selected object. Subsequent rebuilds can move a CLI
         // tag while this container is still running or being recovered.
         if spec.image.starts_with(crate::client::TAG_PREFIX) {
@@ -577,7 +583,26 @@ impl Runtime {
                 }
             }
         }
-        result
+        result.map(Some)
+    }
+
+    async fn launch(
+        self: &Arc<Self>,
+        service: crate::service::Service,
+        auto_remove: bool,
+    ) -> Result<LaunchResult> {
+        let Some(id) = self.create(service, auto_remove).await? else {
+            return Ok(LaunchResult::MissingTag);
+        };
+        let task = self.task(&id)?;
+        let started = task.start().await;
+        self.arm_auto_remove(&task);
+        if let Err(e) = started {
+            // Preserve evidence when launch may already have succeeded.
+            let _ = self.remove(&id, Removal::Unstarted).await;
+            return Err(format!("starting {} ({id}): {e}", task.record.spec.name));
+        }
+        Ok(LaunchResult::Started(id))
     }
 
     async fn recover_task(self: &Arc<Self>, id: &str, bundle: &Path) -> Result<()> {
@@ -665,26 +690,40 @@ impl Runtime {
                 _ => (),
             }
         }
-        let auto_remove = matches!(request, Request::RunAutoRemove(_));
         match request {
             Request::CheckRuntimeWithTcp => {
                 return Ok(Value::String("masu-run".into()));
             }
-            Request::Create(service) => {
-                return self.create(*service, false).await.map(Value::String);
+            Request::RuntimeInfo => {
+                return Ok(json!(protocol::RuntimeInfo {
+                    backend: "masu-run".into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    protocol: protocol::VERSION,
+                }));
             }
-            Request::Run(service) | Request::RunAutoRemove(service) => {
-                let id = self.create(*service, auto_remove).await?;
-                let task = self.task(&id)?;
-                let started = task.start().await;
-                self.arm_auto_remove(&task);
-                if let Err(e) = started {
-                    // Only a confirmed create miss is safe for the CLI to retry.
-                    // Preserve evidence when launch may already have succeeded.
-                    let _ = self.remove(&id, Removal::Unstarted).await;
-                    return Err(format!("starting {} ({id}): {e}", task.record.spec.name));
+            Request::Launch {
+                protocol,
+                service,
+                auto_remove,
+            } => {
+                if protocol != protocol::VERSION {
+                    return Err("Incompatible CLI launch protocol. Upgrade Masu and restart masu-runtime.service".into());
                 }
-                return Ok(Value::String(id));
+                return Ok(json!(self.launch(*service, auto_remove).await?));
+            }
+            // Preserve the original service API for existing clients.
+            Request::Create(service) => {
+                return self
+                    .create(*service, false)
+                    .await?
+                    .map(Value::String)
+                    .ok_or_else(|| "image not found".into());
+            }
+            Request::Run(service) => {
+                return match self.launch(*service, false).await? {
+                    LaunchResult::Started(id) => Ok(Value::String(id)),
+                    LaunchResult::MissingTag => Err("image not found".into()),
+                };
             }
             Request::Start(id) => {
                 let item = self.task(&id)?;

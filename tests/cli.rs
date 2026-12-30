@@ -131,14 +131,16 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     ]);
     let serve = async {
         respond(&socket, |msg| {
-            let request = &msg["RunAutoRemove"];
+            assert_eq!(msg["Launch"]["protocol"], 1);
+            assert_eq!(msg["Launch"]["auto_remove"], true);
+            let request = &msg["Launch"]["service"];
             assert_eq!(request["image"], tag);
             assert_eq!(
                 request["program"]["command"],
                 json!(["echo", "--rm", "a b"])
             );
             assert_eq!(request["ports"], json!([{"host":8080,"target":80}]));
-            json!(id)
+            json!({"Started": id})
         })
         .await;
         for (request, reply) in [("Wait", json!(17)), ("RemoveStopped", Value::Null)] {
@@ -185,8 +187,8 @@ async fn auto_remove_distinguishes_unknown_exit_from_a_program_failure() {
         cmd.args(["run", "--rm", "example"]);
         let serve = async {
             respond(&socket, |msg| {
-                assert!(msg.get("RunAutoRemove").is_some());
-                json!(id)
+                assert_eq!(msg["Launch"]["auto_remove"], true);
+                json!({"Started": id})
             })
             .await;
             respond_raw(&socket, |msg| {
@@ -261,9 +263,10 @@ async fn only_a_missing_tag_triggers_a_pull_and_create_by_digest() {
     let digest = format!("sha256:{}", "a".repeat(64));
     let id = "b".repeat(64);
     let serve = async {
-        respond_raw(&socket, |msg| {
-            assert_eq!(msg["Run"]["image"], tag);
-            json!({"Err":"image not found"})
+        respond(&socket, |msg| {
+            assert_eq!(msg["Launch"]["service"]["image"], tag);
+            assert_eq!(msg["Launch"]["auto_remove"], false);
+            json!("MissingTag")
         })
         .await;
         respond(&socket, |msg| {
@@ -277,27 +280,55 @@ async fn only_a_missing_tag_triggers_a_pull_and_create_by_digest() {
         })
         .await;
         respond(&socket, |msg| {
-            assert_eq!(msg["Run"]["image"], digest);
-            assert_eq!(msg["Run"]["name"], "web");
-            json!(id)
+            assert_eq!(msg["Launch"]["service"]["image"], digest);
+            assert_eq!(msg["Launch"]["service"]["name"], "web");
+            json!({"Started": id})
         })
         .await;
     };
     let (status, ()) = tokio::join!(cmd.output(), serve);
     assert_eq!(status.unwrap().stdout, format!("{id}\n").as_bytes());
 
-    let reject = respond_raw(&socket, |msg| {
-        assert_eq!(msg["Run"]["image"], tag);
-        json!({"Err":"Container name already in use"})
-    });
+    for reason in ["Container name already in use", "image not found"] {
+        let reject = respond_raw(&socket, |msg| {
+            assert_eq!(msg["Launch"]["service"]["image"], tag);
+            json!({"Err":reason})
+        });
+        let (status, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(cmd.output(), reject)
+        })
+        .await
+        .unwrap();
+        let output = status.unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
+    }
+}
+
+#[tokio::test]
+async fn lost_launch_reply_never_replays_a_mutation() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("masu-oci");
+    fs::create_dir(&runtime).unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    let mut cmd = cli(temp.path());
+    cmd.args(["run", "--rm", "demo"]);
+    let disconnect = async {
+        let (mut stream, _) = socket.accept().await.unwrap();
+        let len = stream.read_u32().await.unwrap() as usize;
+        let mut request = vec![0; len];
+        stream.read_exact(&mut request).await.unwrap();
+        let msg: Value = serde_json::from_slice(&request).unwrap();
+        assert_eq!(msg["Launch"]["auto_remove"], true);
+    };
     let (status, ()) = timeout(Duration::from_secs(10), async {
-        tokio::join!(cmd.output(), reject)
+        tokio::join!(cmd.output(), disconnect)
     })
     .await
     .unwrap();
     let output = status.unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("already in use"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Outcome unknown"));
 }
 
 #[tokio::test]

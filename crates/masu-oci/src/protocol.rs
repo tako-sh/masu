@@ -6,13 +6,35 @@ use tokio::{
     net::UnixStream,
 };
 
+// Increment when the CLI and supervisor would disagree on launch semantics.
+// The package version and on-disk task format evolve independently.
+pub(crate) const VERSION: u32 = 1;
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RuntimeInfo {
+    pub backend: String,
+    pub version: String,
+    pub protocol: u32,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub enum LaunchResult {
+    Started(String),
+    MissingTag,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Request {
     // Require a controller that can check readiness inside the task network.
     CheckRuntimeWithTcp,
+    RuntimeInfo,
     Create(Box<crate::service::Service>),
     Run(Box<crate::service::Service>),
-    RunAutoRemove(Box<crate::service::Service>),
+    Launch {
+        protocol: u32,
+        service: Box<crate::service::Service>,
+        auto_remove: bool,
+    },
     Start(String),
     Wait(String),
     Stop(String, u64),

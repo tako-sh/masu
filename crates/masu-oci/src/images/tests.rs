@@ -36,6 +36,25 @@ fn seed(root: &Path, command: &str) -> io::Result<String> {
 }
 
 #[test]
+fn only_an_absent_local_tag_is_a_launch_miss() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let id = seed(root, "demo")?;
+    let tag = crate::client::local_tag("docker.io/library/demo:latest");
+    let cache = TaskImages::default();
+    let store = store(root);
+    assert!(store.lookup_task(&tag, &cache)?.is_none());
+    assert!(store.lookup_task("unknown", &cache).is_err());
+    store.alias(&id, &tag)?;
+    let image = store.lookup_task(&tag, &cache)?.unwrap();
+    assert_eq!(image.id, id);
+    fs::remove_file(image.rootfs.parent().unwrap().join("record.json"))?;
+    assert!(store.lookup_task(&tag, &cache).is_err());
+    assert!(store.lookup_task(&id, &cache).is_err());
+    Ok(())
+}
+
+#[test]
 fn aliases_are_immutable_and_collection_honors_pins_and_open_leases() -> io::Result<()> {
     let _fds = crate::TEST_FDS.blocking_write();
     let dir = tempfile::tempdir()?;

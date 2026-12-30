@@ -1,4 +1,5 @@
 //! Control operations never invoke a shell or expose environment values on argv.
+pub use crate::protocol::{LaunchResult, RuntimeInfo};
 use crate::{
     protocol::{self, Reply, Request},
     run_dir,
@@ -32,20 +33,30 @@ async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Str
         | Request::Gc(..)
         | Request::GcInstalls(..) => Some(600),
         Request::Stop(_, grace) => Some(grace.saturating_add(30)),
-        Request::CheckRuntimeWithTcp | Request::ProbeTcp { .. } => Some(5),
+        Request::CheckRuntimeWithTcp | Request::RuntimeInfo | Request::ProbeTcp { .. } => Some(5),
         _ => Some(60),
     };
     let operation = async {
         let mut socket = connect(&request).await?;
-        let response = protocol::receive::<Reply>(&mut socket)
-            .await
-            .map_err(error)??;
+        let response = protocol::receive::<Reply>(&mut socket).await.map_err(|e| {
+            if matches!(request, Request::Launch { .. }) {
+                format!("Masu runtime: launch reply lost ({e}). Outcome unknown. Check masu ps -a and the runtime version before retrying")
+            } else {
+                error(e)
+            }
+        })??;
         serde_json::from_value(response).map_err(|_| "Unexpected runtime reply".into())
     };
     if let Some(secs) = timeout {
         tokio::time::timeout(Duration::from_secs(secs), operation)
             .await
-            .map_err(|_| "Masu runtime timed out")?
+            .map_err(|_| {
+                if matches!(request, Request::Launch { .. }) {
+                    "Masu runtime timed out. Outcome unknown. Check masu ps -a before retrying"
+                } else {
+                    "Masu runtime timed out"
+                }
+            })?
     } else {
         operation.await
     }
@@ -56,11 +67,23 @@ pub async fn check_runtime() -> Result<(), String> {
 }
 
 pub async fn runtime_backend() -> Result<String, String> {
-    let backend: String = call(Request::CheckRuntimeWithTcp).await?;
-    match backend.as_str() {
-        "masu-run" => Ok(backend),
-        _ => Err("Unknown runtime backend".into()),
+    runtime_info().await.map(|info| info.backend)
+}
+
+/// Require the CLI launch protocol, even when the package version is unchanged.
+pub async fn runtime_info() -> Result<RuntimeInfo, String> {
+    let info: RuntimeInfo = call(Request::RuntimeInfo).await.map_err(|e| {
+        format!("{e}. Check that masu-runtime.service is running and matches this installation")
+    })?;
+    if info.protocol != protocol::VERSION || info.backend != "masu-run" {
+        return Err(format!(
+            "Incompatible runtime {} (protocol {}, expected {} with masu-run). Upgrade the binaries together and restart masu-runtime.service",
+            info.version,
+            info.protocol,
+            protocol::VERSION
+        ));
     }
+    Ok(info)
 }
 pub async fn create(service: crate::service::Service) -> Result<String, String> {
     call(Request::Create(Box::new(service))).await
@@ -69,9 +92,17 @@ pub async fn create(service: crate::service::Service) -> Result<String, String> 
 pub async fn run(service: crate::service::Service) -> Result<String, String> {
     call(Request::Run(Box::new(service))).await
 }
-/// A one-shot container whose cleanup survives a lost launch or wait reply.
-pub async fn run_auto_remove(service: crate::service::Service) -> Result<String, String> {
-    call(Request::RunAutoRemove(Box::new(service))).await
+/// Only MissingTag permits pulling and trying again with a pinned digest.
+pub async fn launch(
+    service: crate::service::Service,
+    auto_remove: bool,
+) -> Result<LaunchResult, String> {
+    call(Request::Launch {
+        protocol: protocol::VERSION,
+        service: Box::new(service),
+        auto_remove,
+    })
+    .await
 }
 pub async fn start(id: &str) -> Result<(), String> {
     call(Request::Start(id.into())).await
