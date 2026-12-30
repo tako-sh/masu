@@ -1,83 +1,11 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::time::Instant;
 
-use clap::Args;
+use crate::cli::BuildArgs;
 use masu_builder::{
     BuildOptions, NetworkMode, Platform, Result, build, export_bundle, export_docker_archive,
     export_oci_layout,
 };
-
-#[derive(Args)]
-pub struct BuildArgs {
-    /// Build context directory
-    #[arg(default_value = ".")]
-    context: PathBuf,
-
-    /// Dockerfile path (default: <context>/Dockerfile)
-    #[arg(short = 'f', long = "file")]
-    file: Option<PathBuf>,
-
-    /// Target platform: linux/amd64 or linux/arm64
-    #[arg(long)]
-    platform: Option<String>,
-
-    /// Target build stage
-    #[arg(long)]
-    target: Option<String>,
-
-    /// Build argument KEY=VALUE (repeatable)
-    #[arg(long = "build-arg")]
-    build_arg: Vec<String>,
-
-    /// Skip reading and saving cached step results, keeping base images available
-    #[arg(long)]
-    no_cache: bool,
-
-    /// Re-resolve mutable base image tags
-    #[arg(long)]
-    pull: bool,
-
-    /// Network mode for RUN: default or none
-    #[arg(long, default_value = "default")]
-    network: String,
-
-    /// Tag the image locally or in exported metadata
-    #[arg(short = 't', long)]
-    tag: Option<String>,
-
-    /// Load the image into the local runtime even when exporting or pushing
-    #[arg(long)]
-    load: bool,
-
-    /// Export an OCI image layout into this directory
-    #[arg(long)]
-    oci: Option<PathBuf>,
-
-    /// Export a Docker-save compatible archive to this file
-    #[arg(long)]
-    docker_tar: Option<PathBuf>,
-
-    /// Export a release image bundle into this staging directory
-    #[arg(long)]
-    bundle: Option<PathBuf>,
-
-    /// Override builder cache/store root
-    #[arg(long)]
-    store: Option<PathBuf>,
-
-    /// Capture RUN output and report its tail on failure instead of streaming
-    #[arg(long)]
-    capture_output: bool,
-
-    /// Per-RUN timeout in seconds (default 1800; 0 disables)
-    #[arg(long = "run-timeout")]
-    run_timeout_secs: Option<u64>,
-
-    /// Push the built image to a tagged registry repository
-    #[arg(long, value_name = "REGISTRY/NAME:TAG")]
-    push: Option<String>,
-}
 
 pub async fn run(args: BuildArgs) -> Result<()> {
     let load = args.load

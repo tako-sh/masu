@@ -31,14 +31,22 @@ license.workspace = true
 repository.workspace = true
 include = ["src/**", "tests/**", "systemd/**", "assets/readme-banner.webp", "README.md", "LICENSE"]
 
+[features]
+# Only the Linux VM image needs the vsock entry point.
+guest = []
+
 [dependencies]
-masu-oci.workspace = true
-masu-builder.workspace = true
+libc = "0.2"
+serde.workspace = true
 clap = { version = "4.6", features = ["derive"] }
 hex.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+masu-oci.workspace = true
+masu-builder.workspace = true
 
 [dev-dependencies]
 zstd.workspace = true

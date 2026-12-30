@@ -1,0 +1,10 @@
+[Unit]
+Description=Masu guest connection
+Requires=masu-runtime.service
+After=masu-runtime.service
+
+[Service]
+ExecStart=/usr/local/bin/masu __masu-guest
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal

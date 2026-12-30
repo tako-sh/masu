@@ -1,5 +1,5 @@
 use crate::Result;
-use clap::Args;
+use crate::cli::RunArgs;
 use masu_builder::ImageRef;
 use masu_oci::{
     client,
@@ -8,56 +8,6 @@ use masu_oci::{
 use serde_json::Value;
 use std::{io::Read, process::ExitCode};
 use tokio::sync::watch;
-
-#[derive(Args)]
-pub struct RunArgs {
-    /// Leave the container running in the background
-    #[arg(short, long)]
-    detach: bool,
-    /// Remove the container after it exits
-    #[arg(long, conflicts_with = "detach")]
-    rm: bool,
-    /// Assign a container name
-    #[arg(long)]
-    name: Option<String>,
-    /// Forward a loopback TCP port (repeatable)
-    #[arg(short,long,value_name="HOST:CONTAINER",value_parser=port)]
-    publish: Vec<PublishedPort>,
-    /// Set an environment variable or inherit it by name
-    #[arg(short, long, value_name = "KEY[=VALUE]")]
-    env: Vec<String>,
-    /// Override the image user
-    #[arg(short, long)]
-    user: Option<String>,
-    /// Limit memory, e.g. 512m
-    #[arg(short, long)]
-    memory: Option<String>,
-    /// Limit the number of CPUs, e.g. 0.5
-    #[arg(long)]
-    cpus: Option<String>,
-    /// Make the container root filesystem read-only
-    #[arg(long)]
-    read_only: bool,
-    /// Local image ID or registry reference
-    image: String,
-    /// Override the image command and its arguments
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    command: Vec<String>,
-}
-
-fn port(value: &str) -> std::result::Result<PublishedPort, String> {
-    let parse = |s: &str| {
-        s.parse::<u16>()
-            .ok()
-            .filter(|n| *n != 0)
-            .ok_or("expected TCP port 1-65535")
-    };
-    let (host, target) = value.split_once(':').ok_or("expected HOST:CONTAINER")?;
-    Ok(PublishedPort {
-        host: Some(parse(host)?),
-        target: parse(target)?,
-    })
-}
 
 fn is_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
@@ -101,7 +51,14 @@ pub async fn run(args: RunArgs) -> Result<ExitCode> {
         None => default_name()?,
     };
     let mut service = Service::new(&args.image, Some(&name));
-    service.ports = args.publish;
+    service.ports = args
+        .publish
+        .into_iter()
+        .map(|(host, target)| PublishedPort {
+            host: Some(host),
+            target,
+        })
+        .collect();
     service.user = args.user;
     service.read_only = args.read_only;
     service.limits.cpus = args.cpus;
@@ -229,12 +186,5 @@ mod tests {
         assert_eq!(resolve(&tasks, "123c").unwrap(), "123cd");
         assert!(resolve(&tasks, "123").is_err());
         assert!(resolve(&tasks, "missing").is_err());
-    }
-    #[test]
-    fn publish_requires_two_nonzero_tcp_ports() {
-        assert_eq!(port("8080:80").unwrap().host, Some(8080));
-        for bad in ["0:80", "80:65536", "-1:40", "9000", "1:2:3"] {
-            assert!(port(bad).is_err())
-        }
     }
 }

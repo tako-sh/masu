@@ -1,0 +1,8 @@
+[Unit]
+Description=Masu host connection over virtio-vsock
+
+[Socket]
+ListenStream=vsock::4050
+Accept=yes
+MaxConnections=256
+TriggerLimitIntervalSec=0
