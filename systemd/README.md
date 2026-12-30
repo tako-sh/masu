@@ -4,57 +4,76 @@ Roka runs as a regular Linux user. The CLI connects to a private Unix socket. Ea
 
 ## Prerequisites
 
-- Native Linux amd64 or arm64 with user namespaces, rootless OverlayFS, TUN, nftables, cgroup v2 and a systemd user manager. The manager needs delegated CPU, memory and PID controllers. Use a recent systemd with `DelegateSubgroup` and `systemd-run --expand-environment`.
+- Native Linux amd64 or arm64 with user namespaces, rootless OverlayFS, TUN, nftables, cgroup v2 and a running systemd user manager. The manager needs delegated CPU, memory and PID controllers. Use a recent systemd with `DelegateSubgroup` and `systemd-run --expand-environment`.
 - Subordinate ranges in `/etc/subuid` and `/etc/subgid`, the `newuidmap` and `newgidmap` helpers, and util-linux with `unshare --map-auto`.
-- slirp4netns, iproute2, nftables with FIB support, coreutils, Bubblewrap and Skopeo. The kernel needs veth support.
+- slirp4netns, iproute2, nftables with FIB support, coreutils, libseccomp, Bubblewrap and Skopeo. The kernel needs veth support.
 - For named networks and service DNS, also install Netavark and Aardvark DNS.
 - [umoci 0.6.0](https://github.com/opencontainers/umoci/releases/tag/v0.6.0) at `/usr/bin/umoci` or `/usr/local/libexec/roka/umoci`. Roka checks this version before unpacking images.
 - For source builds only, a recent Rust toolchain, C/C++ build tools, pkg-config, CMake and libseccomp development files (Debian package `libseccomp-dev`).
 
+On Ubuntu 24.04, an administrator can install the packaged dependencies with the following command. Install umoci separately at the version above.
+
+```sh
+sudo apt-get install uidmap util-linux dbus-user-session slirp4netns iproute2 nftables \
+  bubblewrap skopeo libseccomp2 netavark aardvark-dns
+```
+
+Confirm that the user manager can run services with `systemctl --user list-units`. If controllers are missing, ask the administrator to set `Delegate=cpu memory pids cpuset` in a `[Service]` drop-in for `user@<uid>.service` and start a fresh login session. On hosts restricting unprivileged user namespaces, the local policy must permit `unshare` and `bwrap`. Roka recognizes administrator-provided helpers in `/usr/local/libexec/roka/userns/`. Put that directory on your PATH for builds if using those helpers.
+
 ## Install
 
-Build from source until the first Roka release is available. Only the system-wide binary installation needs elevated privileges.
+Use a normal login session for the account that will own the containers. Once a [Linux release](https://github.com/tako-sh/roka/releases) is available, download the matching archive and checksum for your architecture. Verify the checksum with `sha256sum -c roka-v*.tar.gz.sha256` before extracting. From the extracted directory run one command without sudo.
 
-**Source build** — run these commands from the repository root.
+```sh
+./roka system install
+```
+
+For a source build, run these commands from the repository root instead.
 
 ```sh
 cargo build --workspace --release --locked
-sudo install -m 755 target/release/roka target/release/roka-runtime target/release/roka-run /usr/local/bin/
+target/release/roka system install
 ```
 
-**[Packslip](https://packslip.dev/docs/install/)** verifies a signed release and installs all three binaries. Enter the directory containing the bundled service files.
+The CLI installs itself, its adjacent `roka-runtime` and `roka-run` executables, and three embedded user services. It enables the supervisor, starts it and runs `roka doctor`. The installer uses `~/.local/lib/roka` for its files and links the commands into `~/.local/bin`. It leaves unrelated files and service drop-ins in place. It does not install host packages or change system policy.
+
+Put `~/.local/bin` first on your PATH, then check a full launch.
 
 ```sh
-sudo packslip install github.com/tako-sh/roka
-cd "$(dirname "$(readlink -f /usr/local/bin/roka)")"
+export PATH="$HOME/.local/bin:$PATH"
+roka run --rm alpine:latest echo hello
 ```
 
-**Manual download** — get the Linux archive for your architecture and the matching `.sha256` file from [GitHub Releases](https://github.com/tako-sh/roka/releases). Run `sha256sum -c roka-v*.tar.gz.sha256` before extracting. From the extracted directory, install the binaries together.
+### Upgrade and rollback
+
+Keep your previous verified archive. Run `./roka system install` from the new extracted archive to upgrade, or from the previous archive to roll back. All commands and service files switch together. A failed supervisor start or doctor check restores the previous installation and restarts its supervisor. If restoration reports an error, check the user journal below and rerun the last known good package.
+
+Only the supervisor restarts during an upgrade. The network broker and namespace anchor pick up their new versions at the next clean start. Avoid starting new tasks while the supervisor restarts. The installer leaves image, volume and task storage alone. Rolling back binaries does not revert application data. Back up persistent data and check the release notes for compatibility before changing versions.
+
+## Start the services
+
+**System-wide binaries.** For an existing installation under `/usr/local/bin`, continue using the commands below instead of mixing the two installation methods. Install all three binaries together from the extracted release. For a source build, use the binaries in `target/release/` and the service files from the repository root. [Packslip](https://packslip.dev/docs/install/) users can use `sudo packslip install github.com/tako-sh/roka` for a signed release and run the service commands from the directory containing the bundled `systemd/` files.
 
 ```sh
 sudo install -m 755 roka roka-runtime roka-run /usr/local/bin/
 ```
 
-## Start the services
-
-From the same directory, set up the services in the intended user's login session.
+Run these commands as the service owner on first install and each system-wide upgrade.
 
 ```sh
 mkdir -p ~/.config/systemd/user
 install -m 644 systemd/*.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now roka-runtime.service
+systemctl --user enable roka-runtime.service
+systemctl --user restart roka-runtime.service
 roka doctor
-roka run --rm alpine:latest echo hello
 ```
 
-`roka doctor` reports all checks and exits with status 1 if any fail. It checks for host helpers and the TUN device, runs the same umoci version check as the unpacker, reads the live anchor's ID maps and delegated controllers, and checks the supervisor's CLI protocol. It never pulls an image or starts a container. The final command above exercises the full launch path. For a supervisor-only check, use `roka-runtime runtime-ctl check`.
+`roka doctor` reports all checks and exits with status 1 if any fail. It checks for host helpers and the TUN device, runs the same umoci version check as the unpacker, reads the live anchor's ID maps and delegated controllers, and checks the supervisor's CLI protocol. It never pulls an image or starts a container. For a supervisor-only check, use `roka-runtime runtime-ctl check`.
 
 If `roka doctor` reports quarantined tasks, use `journalctl --user -u roka-runtime.service -b` to find the recovery error for each listed task ID. Roka reserves their names and suspends image and installation collection until it can reconcile their state. Resolve the reported cause, restart only the supervisor with `systemctl --user restart roka-runtime.service`, then check `roka doctor` and `roka ps -a` again. Preserve task records while a worker may still be running.
 
 Use `loginctl enable-linger "$USER"` if workloads need to stay up after logout. The namespace anchor retains workload scopes and network namespaces across supervisor restarts. Restart only `roka-runtime.service` when testing supervisor recovery. Stopping the anchor disrupts running containers.
-
-When upgrading, install `roka`, `roka-runtime` and `roka-run` together. Refresh the unit files and run `systemctl --user daemon-reload`. The new, lighter anchor takes effect on the next clean start. Run `systemctl --user restart roka-runtime.service` so the supervisor and its launch workers use the same version as the CLI.
 
 Each standalone container gets its own network namespace and a routed virtual Ethernet pair. Roka installs isolation rules in the user's private network namespace when the runtime starts. Outbound traffic goes through slirp4netns. Containers cannot connect directly to each other's private addresses. Publish ports with `-p` to reach them on host loopback.
 

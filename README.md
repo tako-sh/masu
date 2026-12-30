@@ -47,17 +47,18 @@ Check the [Linux prerequisites](systemd/README.md#prerequisites), then build all
 git clone https://github.com/tako-sh/roka.git
 cd roka
 cargo build --workspace --release --locked
-sudo install -m 755 target/release/roka target/release/roka-runtime target/release/roka-run /usr/local/bin/
+target/release/roka system install
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-[Start the user services](systemd/README.md#start-the-services), then give it a spin.
+The [installer](systemd/README.md#install) sets up the three commands and their systemd user services. From an extracted Linux package, run `./roka system install` without sudo.
 
 ```sh
 roka doctor
 roka run --rm alpine:latest echo hello
 ```
 
-On Linux, `roka doctor` checks host tools, rootless ID mappings, cgroup delegation and the running supervisor. Upgrade all three binaries together and [restart the supervisor](systemd/README.md#start-the-services) before trying a new CLI.
+On Linux, `roka doctor` checks host tools, rootless ID mappings, cgroup delegation and the running supervisor. Repeat the install command to [upgrade all three binaries together](systemd/README.md#upgrade-and-rollback).
 
 ## Build images
 
