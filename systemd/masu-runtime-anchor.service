@@ -9,4 +9,4 @@ Delegate=cpu memory pids cpuset
 DelegateSubgroup=driver
 # newuidmap and newgidmap require their packaged set-ID privileges.
 NoNewPrivileges=no
-ExecStart=/usr/bin/unshare --map-auto --map-root-user --mount --propagation private --net /usr/bin/sleep infinity
+ExecStart=/usr/bin/unshare --map-auto --map-root-user --mount --propagation private --net /usr/local/bin/masu-runtime runtime-anchor

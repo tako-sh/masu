@@ -94,6 +94,7 @@ impl Inventory {
 
 struct Runtime {
     network: NetworkManager,
+    images: Arc<images::TaskImages>,
     inventory: Mutex<Inventory>,
     // A mount is protected first by this gate and then by its inventory record.
     installs: RwLock<()>,
@@ -110,7 +111,7 @@ struct Instance {
     id: String,
     bundle: PathBuf,
     record: Record,
-    image: Image,
+    image: Arc<Image>,
     ip: std::net::Ipv4Addr,
     ports: Vec<PublishedPort>,
     task: Task,
@@ -149,7 +150,7 @@ impl Instance {
         id: String,
         bundle: PathBuf,
         record: Record,
-        image: Image,
+        image: Arc<Image>,
         network: &NetworkState,
     ) -> Result<Arc<Self>> {
         let mut task = Task::new(
@@ -429,7 +430,7 @@ impl Runtime {
         }
         let installer = spec.option("masu-install-cache").is_some();
         let mut _mount_guard = None;
-        let image = images::resolve(&spec.image)?;
+        let image = self.images.resolve(&spec.image).await?;
         // Only pin the selected object. Subsequent rebuilds can move a CLI
         // tag while this container is still running or being recovered.
         if spec.image.starts_with(crate::client::TAG_PREFIX) {
@@ -459,10 +460,23 @@ impl Runtime {
             // Store the reservation independently of the record. Even a
             // damaged record cannot make a live worker name available again.
             fs::write(bundle.join("name"), &name).map_err(error)?;
-            let network = self.network.setup(&id, &spec.network).await?;
             if installer || spec.option("masu-prepared").is_some() {
                 _mount_guard = Some(self.installs.read().await);
             }
+            // Prepare mounts alongside the network. Always join both operations
+            // before rollback so a late mount cannot outlive its task directory.
+            let network_spec = spec.network.clone();
+            let path = bundle.clone();
+            let task_id = id.clone();
+            let (network, layer) = tokio::join!(
+                self.network.setup(&id, &network_spec),
+                tokio::task::spawn_blocking(move || {
+                    spec::prepare_root(&spec, &task_id, &path, &image)?;
+                    Ok::<_, String>((spec, image))
+                })
+            );
+            let network = network?;
+            let (spec, image) = layer.map_err(|_| "OCI mount preparation failed")??;
             let record = Record {
                 spec,
                 job,
@@ -471,7 +485,7 @@ impl Runtime {
             let item = Instance::new(id.clone(), bundle.clone(), record, image, &network)?;
             let service = item.clone();
             tokio::task::spawn_blocking(move || {
-                spec::prepare(
+                spec::write_plan(
                     &service.record.spec,
                     &service.id,
                     &service.bundle,
@@ -523,7 +537,7 @@ impl Runtime {
             }
             inv.names.insert(record.spec.name.clone(), id.to_owned());
         }
-        let image = images::resolve(&record.image_id)?;
+        let image = self.images.resolve(&record.image_id).await?;
         let network = self.network.restore(id).await?;
         let item = Instance::new(id.to_owned(), bundle.to_owned(), record, image, &network)?;
         let status = item.task.adopt().await?;
@@ -588,6 +602,19 @@ impl Runtime {
             }
             Request::Create(service) => {
                 return self.create(*service).await.map(Value::String);
+            }
+            Request::Run(service) => {
+                let id = self.create(*service).await?;
+                let task = self.task(&id)?;
+                if let Err(e) = task.start().await {
+                    // Only a confirmed create miss is safe for the CLI to retry.
+                    // Preserve evidence when launch may already have succeeded.
+                    if task.inspect()["state"] == "created" {
+                        let _ = self.remove(&id).await;
+                    }
+                    return Err(format!("starting {} ({id}): {e}", task.record.spec.name));
+                }
+                return Ok(Value::String(id));
             }
             Request::Start(id) => self.task(&id)?.start().await?,
             Request::Wait(id) => return self.task(&id)?.task.wait().await.map(Value::from),
@@ -671,6 +698,11 @@ impl Runtime {
                 ));
             }
             Request::ReuseImage(id, tag) => return images::reuse(id, tag).await.map(Value::Bool),
+            Request::ImportLayout(path, manifest, id) => {
+                return images::import_layout(path, manifest, id)
+                    .await
+                    .map(Value::String);
+            }
             Request::Import(path, id) => {
                 return images::import_archive(&path, &id).await.map(Value::String);
             }
@@ -688,7 +720,7 @@ impl Runtime {
             }
             Request::CommitInstall(id) => self.commit_install(&id).await?,
             Request::HasInstall { key, image, scope } => {
-                let image = images::resolve(&image)?;
+                let image = self.images.resolve(&image).await?;
                 let _guard = self.installs.read().await;
                 return install::present(&data_dir(), &key, &image.id, &scope).map(Value::Bool);
             }
@@ -826,6 +858,7 @@ pub async fn serve() -> Result<()> {
     crate::task::preflight().await?;
     let runtime = Arc::new(Runtime {
         network: NetworkManager::new(root.clone())?,
+        images: Arc::default(),
         inventory: Mutex::default(),
         installs: RwLock::new(()),
     });

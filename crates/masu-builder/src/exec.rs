@@ -666,6 +666,12 @@ mod imp {
         let mut wait_failed = false;
         let min_free_bytes = crate::store::min_free_bytes();
         let mut last_disk_check = Instant::now();
+        use rustix::{
+            event::{PollFd, PollFlags, poll},
+            process::{Pid, PidfdFlags, pidfd_open},
+        };
+        let pidfd = Pid::from_raw(pid).and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
+        let disk_period = Duration::from_millis(250);
         loop {
             let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
             if waited == pid {
@@ -697,7 +703,7 @@ mod imp {
                     limit.as_secs()
                 )));
             }
-            if min_free_bytes > 0 && last_disk_check.elapsed() >= Duration::from_millis(250) {
+            if min_free_bytes > 0 && last_disk_check.elapsed() >= disk_period {
                 last_disk_check = Instant::now();
                 if let Some(free) = crate::store::free_disk_bytes(&root)
                     && free < min_free_bytes
@@ -716,6 +722,18 @@ mod imp {
                     return Err(BuildError::new(format!(
                         "RUN stopped: disk free space is {free} bytes, below required {min_free_bytes} bytes"
                     )));
+                }
+            }
+            // Wake on child exit, at the next disk check or at the RUN deadline.
+            if let Some(fd) = &pidfd {
+                let mut wait = disk_period.saturating_sub(last_disk_check.elapsed());
+                if let Some(limit) = timeout {
+                    wait = wait.min(limit.saturating_sub(started.elapsed()));
+                }
+                let duration = wait.try_into().unwrap();
+                match poll(&mut [PollFd::new(fd, PollFlags::IN)], Some(&duration)) {
+                    Ok(_) | Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => (),
                 }
             }
             std::thread::sleep(Duration::from_millis(5));

@@ -21,11 +21,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{self, Error, ErrorKind, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
 };
 
 type Api<T> = Result<T, String>;
@@ -175,6 +176,27 @@ impl Mapping {
     }
 }
 
+// Share a parsed config only while tasks lease its immutable store object.
+// Weak references cannot pin images against GC. Always re-resolve aliases,
+// validate the mapping and verify the on-disk config before using a hit.
+#[derive(Default)]
+pub(crate) struct TaskImages(Mutex<HashMap<String, Weak<Image>>>);
+
+impl TaskImages {
+    pub(crate) async fn resolve(self: &Arc<Self>, reference: &str) -> Api<Arc<Image>> {
+        let reference = reference.to_owned();
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let store = Store::open()?;
+            store.lock.lock_shared()?;
+            store.load_shared(&reference, Some(&cache))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(resolve_error)
+    }
+}
+
 struct Store {
     aliases: PathBuf,
     objects: PathBuf,
@@ -222,6 +244,10 @@ impl Store {
     }
 
     fn load(&self, reference: &str) -> io::Result<Image> {
+        self.load_shared(reference, None).map(Arc::unwrap_or_clone)
+    }
+
+    fn load_shared(&self, reference: &str, cache: Option<&TaskImages>) -> io::Result<Arc<Image>> {
         let hex = self.id(reference)?;
         let path = self.objects.join(&hex);
         let lease = directory(&path)?;
@@ -233,6 +259,22 @@ impl Store {
         )?;
         let bytes = read(&path.join("config.json"), admission::METADATA)?;
         check(sha(&bytes) == hex, "stored image config digest mismatch")?;
+        let rootfs = path.join("rootfs");
+        directory(&rootfs)?;
+        if let Some(cache) = cache {
+            let found = cache.0.lock().unwrap().get(&hex).and_then(Weak::upgrade);
+            if let Some(image) = found {
+                let old = image._lease.metadata()?;
+                let new = lease.metadata()?;
+                if old.dev() == new.dev()
+                    && old.ino() == new.ino()
+                    && image.source_digest == record.source_digest
+                    && image.allocated_bytes == record.allocated_bytes
+                {
+                    return Ok(image);
+                }
+            }
+        }
         let manifest: Value = serde_json::from_slice(&bytes)?;
         let config = if manifest["config"].is_null() {
             json!({})
@@ -240,9 +282,7 @@ impl Store {
             manifest["config"].clone()
         };
         check(config.is_object(), "invalid OCI image defaults")?;
-        let rootfs = path.join("rootfs");
-        directory(&rootfs)?;
-        Ok(Image {
+        let image = Arc::new(Image {
             id: format!("sha256:{hex}"),
             rootfs,
             config,
@@ -250,7 +290,17 @@ impl Store {
             source_digest: record.source_digest,
             allocated_bytes: record.allocated_bytes,
             _lease: Arc::new(lease),
-        })
+        });
+        if let Some(cache) = cache {
+            let mut entries = cache.0.lock().unwrap();
+            if entries.len() >= 256 {
+                entries.retain(|_, image| image.strong_count() > 0);
+            }
+            if entries.len() < 256 {
+                entries.insert(hex, Arc::downgrade(&image));
+            }
+        }
+        Ok(image)
     }
 
     fn acquire(&self, reference: &str) -> io::Result<Image> {
@@ -395,21 +445,30 @@ impl Image {
 pub fn resolve(reference: &str) -> Api<Image> {
     Store::open()
         .and_then(|store| store.acquire(reference))
-        .map_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
-                "image not found".into()
-            } else {
-                e.to_string()
-            }
-        })
+        .map_err(resolve_error)
+}
+
+fn resolve_error(e: io::Error) -> String {
+    if e.kind() == ErrorKind::NotFound {
+        "image not found".into()
+    } else {
+        e.to_string()
+    }
+}
+
+async fn resolve_async(reference: &str) -> Api<Image> {
+    let reference = reference.to_owned();
+    tokio::task::spawn_blocking(move || resolve(&reference))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 pub async fn exists(reference: &str) -> bool {
-    resolve(reference).is_ok()
+    resolve_async(reference).await.is_ok()
 }
 
 pub async fn inspect(reference: &str) -> Api<Value> {
-    Ok(resolve(reference)?.inspect())
+    Ok(resolve_async(reference).await?.inspect())
 }
 
 pub async fn tag(source: &str, alias: &str) -> Api<()> {
@@ -420,6 +479,19 @@ pub async fn tag(source: &str, alias: &str) -> Api<()> {
 
 pub(crate) async fn reuse(id: String, tag: Option<String>) -> Api<bool> {
     blocking(move || Store::open()?.reuse(&id, tag.as_deref())).await
+}
+
+pub(crate) async fn import_layout(path: PathBuf, manifest: String, id: String) -> Api<String> {
+    blocking(move || {
+        parse_id(&id)?;
+        parse_id(&manifest)?;
+        let store = Store::open()?;
+        let stage = store.stage()?;
+        // The builder is an untrusted producer. Use the same size, digest,
+        // platform and filesystem checks as a registry image.
+        store.publish(stage.path(), &path, &manifest, Some(&id))
+    })
+    .await
 }
 
 pub async fn import_archive(path: &Path, id: &str) -> Api<String> {
@@ -443,16 +515,43 @@ pub async fn import_archive(path: &Path, id: &str) -> Api<String> {
     .await
 }
 
+type Pull = tokio::sync::OnceCell<Api<String>>;
+
+fn in_flight(key: String) -> Arc<Pull> {
+    static PULLS: std::sync::LazyLock<Mutex<HashMap<String, Weak<Pull>>>> =
+        std::sync::LazyLock::new(Mutex::default);
+    let mut pulls = PULLS.lock().unwrap();
+    pulls.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(cell) = pulls.get(&key).and_then(Weak::upgrade) {
+        return cell;
+    }
+    let cell = Arc::new(Pull::new());
+    pulls.insert(key, Arc::downgrade(&cell));
+    cell
+}
+
 pub async fn pull(reference: &str, platform: Option<&str>) -> Api<String> {
-    let store = Store::open().map_err(|e| e.to_string())?;
-    let stage = store.stage().map_err(|e| e.to_string())?;
-    let layout = stage.path().join("registry");
-    let pin = registry::copy(reference, platform, &layout).await?;
-    blocking(move || store.publish(stage.path(), &layout, &pin, None)).await
+    let (store, stage) = blocking(|| {
+        let store = Store::open()?;
+        let stage = store.stage()?;
+        Ok((store, stage))
+    })
+    .await?;
+    // Resolve each mutable tag independently. Only overlap transfers for the
+    // same registry, repository, immutable manifest and architecture.
+    let (source, arch) = registry::resolve(reference, platform, stage.path()).await?;
+    let pull = in_flight(format!("{arch}:{source}"));
+    pull.get_or_init(|| async move {
+        let layout = stage.path().join("registry");
+        let pin = registry::copy(&source, arch, &layout).await?;
+        blocking(move || store.publish(stage.path(), &layout, &pin, None)).await
+    })
+    .await
+    .clone()
 }
 
 pub async fn copy_assets(reference: &str, source: &str) -> Api<File> {
-    let image = resolve(reference)?;
+    let image = resolve_async(reference).await?;
     let source = source.to_owned();
     blocking(move || assets::tar(&image.rootfs, &source)).await
 }

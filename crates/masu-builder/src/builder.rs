@@ -286,20 +286,26 @@ async fn build_core(mut opts: BuildOptions, store: Store) -> Result<BuiltImage> 
     let references = plan.all_registry_bases(&opts.named_contexts);
     if !references.is_empty() {
         let registry = RegistryClient::new(store.clone())?;
-        for reference in references {
-            let started = std::time::Instant::now();
-            let kind = plan.base_kind(&reference);
-            let base = registry
-                .pull(&reference, plan.platform.clone(), opts.pull, kind)
-                .await
-                .map_err(|e| {
-                    BuildError::new(format!("pull {}: {e}", reference.canonical_name()))
-                })?;
-            trace(format!(
-                "pulled {} in {:?}",
-                base.reference.canonical_name(),
-                started.elapsed()
-            ));
+        use futures_util::stream::{self, StreamExt, TryStreamExt};
+        let mut pulls = stream::iter(references.iter())
+            .map(|reference| async {
+                let started = std::time::Instant::now();
+                let kind = plan.base_kind(reference);
+                let base = registry
+                    .pull(reference, plan.platform.clone(), opts.pull, kind)
+                    .await
+                    .map_err(|e| {
+                        BuildError::new(format!("pull {}: {e}", reference.canonical_name()))
+                    })?;
+                trace(format!(
+                    "pulled {} in {:?}",
+                    base.reference.canonical_name(),
+                    started.elapsed()
+                ));
+                Ok::<_, BuildError>(base)
+            })
+            .buffer_unordered(3);
+        while let Some(base) = pulls.try_next().await? {
             bases.insert(base.reference.canonical_name(), base);
         }
     }
@@ -396,15 +402,52 @@ impl ExtractedBase {
     }
 }
 
+// Emit up to 4000 characters of diagnostics without reading an entire
+// failed compiler or package-manager run into memory.
+fn output_tail(file: &File) -> std::io::Result<String> {
+    use std::os::unix::fs::FileExt;
+    const CHARS: usize = 4000;
+    let mut end = file.metadata()?.len();
+    let mut block = [0; CHARS * 4 + 4];
+    while end > 0 {
+        let start = end.saturating_sub(block.len() as u64);
+        let bytes = &mut block[..(end - start) as usize];
+        file.read_exact_at(bytes, start)?;
+        if let Some(pos) = bytes.iter().rposition(|b| !b.is_ascii_whitespace()) {
+            let tail_end = start + pos as u64 + 1;
+            let tail_start = tail_end.saturating_sub(block.len() as u64);
+            let tail = &mut block[..(tail_end - tail_start) as usize];
+            file.read_exact_at(tail, tail_start)?;
+            let text = String::from_utf8_lossy(tail);
+            let text = text.trim_end();
+            let first = text
+                .char_indices()
+                .rev()
+                .nth(CHARS - 1)
+                .map_or(0, |(i, _)| i);
+            return Ok(text[first..].to_owned());
+        }
+        end = start;
+    }
+    Ok(String::new())
+}
+
 struct StageTree {
     root: PathBuf,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     mount: Option<PathBuf>,
+    // The tree is private to this stage. A completed RUN is the baseline
+    // for the next one until an instruction writes or unpacks another layer.
+    snapshot: Option<layer::Snapshot>,
 }
 
 impl StageTree {
     fn plain(root: PathBuf) -> Self {
-        Self { root, mount: None }
+        Self {
+            root,
+            mount: None,
+            snapshot: None,
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -421,6 +464,7 @@ impl StageTree {
         Ok(Some(Self {
             mount: Some(merged.clone()),
             root: merged,
+            snapshot: None,
         }))
     }
 }
@@ -558,6 +602,9 @@ fn run_build(
                     ))
                 }
             })?;
+        }
+        if let Some(tree) = &mut stage.tree {
+            tree.snapshot = None;
         }
         stages.push(stage);
     }
@@ -964,6 +1011,11 @@ impl<'a> Engine<'a> {
         plan: &Plan,
     ) -> Result<()> {
         let keyword = instruction.keyword.as_str();
+        if keyword != "run"
+            && let Some(tree) = &mut stage.tree
+        {
+            tree.snapshot = None;
+        }
         match keyword {
             "arg" => {
                 let vars = self.vars(stage);
@@ -1992,7 +2044,8 @@ impl<'a> Engine<'a> {
     }
 
     fn append_cached(&self, stage: &mut StageState, layer: Layer) -> Result<()> {
-        if let Some(tree) = &stage.tree {
+        if let Some(tree) = &mut stage.tree {
+            tree.snapshot = None;
             unpack::unpack_blob(&self.store, &layer, &tree.root, self.ids, false)?;
         }
         stage.layers.push(layer);
@@ -2173,7 +2226,10 @@ impl<'a> Engine<'a> {
             None
         };
         let snap_started = std::time::Instant::now();
-        let before = layer::snapshot(&tree_root)?;
+        let before = match stage.tree.as_mut().expect("materialized").snapshot.take() {
+            Some(previous) => previous,
+            None => layer::snapshot(&tree_root)?,
+        };
         trace(format!("snapshot before {:?}", snap_started.elapsed()));
         let run_started = std::time::Instant::now();
         let timeout = (self.opts.run_timeout_secs != 0)
@@ -2194,20 +2250,11 @@ impl<'a> Engine<'a> {
         if let Err(error) = result {
             let mut message = error.to_string();
             if let Some(capture) = &capture
-                && let Ok(bytes) = fs::read(capture.path())
+                && let Ok(tail) = output_tail(capture.as_file())
+                && !tail.is_empty()
             {
-                let text = String::from_utf8_lossy(&bytes);
-                let trimmed = text.trim_end();
-                if !trimmed.is_empty() {
-                    let chars: Vec<char> = trimmed.chars().collect();
-                    let tail: String = if chars.len() > 4000 {
-                        chars[chars.len() - 4000..].iter().collect()
-                    } else {
-                        trimmed.to_string()
-                    };
-                    message.push_str("\n--- RUN output ---\n");
-                    message.push_str(&tail);
-                }
+                message.push_str("\n--- RUN output ---\n");
+                message.push_str(&tail);
             }
             return Err(BuildError::new(format!(
                 "{message} (command: {})",
@@ -2221,6 +2268,8 @@ impl<'a> Engine<'a> {
         let tar_path = temp.path().to_path_buf();
         let delta_started = std::time::Instant::now();
         let delta = layer::write_delta(&tree_root, &before, &after, &tar_path, self.ids)?;
+        drop(before);
+        stage.tree.as_mut().expect("materialized").snapshot = Some(after);
         trace(format!("write delta {:?}", delta_started.elapsed()));
         if let Some(diff_id) = delta {
             let store_started = std::time::Instant::now();
@@ -3507,6 +3556,17 @@ fn mount_overlay(lower: &Path, upper: &Path, work: &Path, merged: &Path) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_run_keeps_a_bounded_utf8_tail() {
+        use std::io::Write;
+        let mut file = tempfile::tempfile().unwrap();
+        assert_eq!(output_tail(&file).unwrap(), "");
+        file.write_all("hello".as_bytes()).unwrap();
+        file.write_all("箱".repeat(10000).as_bytes()).unwrap();
+        file.write_all(&vec![b'\n'; 20000]).unwrap();
+        assert_eq!(output_tail(&file).unwrap(), "箱".repeat(4000));
+    }
 
     #[test]
     fn parses_copy_and_run_flags() {

@@ -92,7 +92,13 @@ impl BuildLease {
 impl Drop for BuildLease {
     fn drop(&mut self) {
         let _ = self.pins.unlock();
-        self.store.maybe_maintenance();
+        // The rootless helper and its parent share this lease. The parent
+        // still pins all intermediate files until it receives the result.
+        // Sweep only when the last holder finishes, including on errors.
+        if !matches!(self.pins.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+            let _ = self.pins.unlock();
+            self.store.maybe_maintenance();
+        }
     }
 }
 

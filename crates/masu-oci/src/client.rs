@@ -27,7 +27,10 @@ async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Str
     let timeout = match &request {
         Request::Wait(_) => None,
         Request::Pull(..) => Some(1800),
-        Request::Import(..) | Request::Gc(..) | Request::GcInstalls(..) => Some(600),
+        Request::Import(..)
+        | Request::ImportLayout(..)
+        | Request::Gc(..)
+        | Request::GcInstalls(..) => Some(600),
         Request::Stop(_, grace) => Some(grace.saturating_add(30)),
         Request::CheckRuntimeWithTcp | Request::ProbeTcp { .. } => Some(5),
         _ => Some(60),
@@ -61,6 +64,10 @@ pub async fn runtime_backend() -> Result<String, String> {
 }
 pub async fn create(service: crate::service::Service) -> Result<String, String> {
     call(Request::Create(Box::new(service))).await
+}
+/// Reserve and launch in a single mutation. Never retry a lost reply.
+pub async fn run(service: crate::service::Service) -> Result<String, String> {
+    call(Request::Run(Box::new(service))).await
 }
 pub async fn start(id: &str) -> Result<(), String> {
     call(Request::Start(id.into())).await
@@ -151,6 +158,14 @@ pub async fn reuse_image(id: &str, tag: Option<&str>) -> Result<bool, String> {
     call(Request::ReuseImage(id.into(), tag.map(String::from))).await
 }
 
+pub async fn import_layout(path: &Path, manifest: &str, id: &str) -> Result<String, String> {
+    call(Request::ImportLayout(
+        path.canonicalize().map_err(error)?,
+        manifest.into(),
+        id.into(),
+    ))
+    .await
+}
 pub async fn import_archive(path: &Path, id: &str) -> Result<String, String> {
     call(Request::Import(
         path.canonicalize().map_err(error)?,

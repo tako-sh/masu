@@ -309,11 +309,11 @@ async fn abort_copy(unit: &mut SkopeoUnit, child: &mut tokio::process::Child) {
     }
 }
 
-pub(super) async fn copy(
+pub(super) async fn resolve(
     source: &str,
     platform: Option<&str>,
-    layout: &Path,
-) -> Result<String, String> {
+    stage: &Path,
+) -> Result<(String, &'static str), String> {
     let arch = match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
@@ -325,7 +325,6 @@ pub(super) async fn copy(
     {
         return Err(format!("image platform must be linux/{arch}"));
     }
-    let stage = layout.parent().ok_or("invalid image staging directory")?;
     let (name, requested) = reference(source)?;
     require_skopeo(Path::new(SKOPEO))?;
     let pin = match requested {
@@ -372,6 +371,11 @@ pub(super) async fn copy(
     if !pin.starts_with("sha256:") || parse_id(&pin).is_err() {
         return Err("unsupported registry digest".into());
     }
+    Ok((pinned(name, &pin), arch))
+}
+
+pub(super) async fn copy(source: &str, arch: &str, layout: &Path) -> Result<String, String> {
+    let stage = layout.parent().ok_or("invalid image staging directory")?;
     // Work with fixed local names, independent of colons in user paths.
     let file = layout
         .file_name()
@@ -387,7 +391,7 @@ pub(super) async fn copy(
             "--digestfile",
             "digest",
             "--",
-            &pinned(name, &pin),
+            source,
             &format!("dir:{file}"),
         ])
         .spawn()

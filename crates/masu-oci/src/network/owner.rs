@@ -77,7 +77,7 @@ async fn run(path: &Path) -> io::Result<()> {
             return Err(e);
         }
     }
-    // The sleep process is an independent user unit. Neither replacing the
+    // The namespace anchor is an independent user unit. Neither replacing the
     // daemon nor restarting this broker should destroy namespace bind mounts.
     let unit = std::env::var("MASU_NETWORK_ANCHOR").map_err(io::Error::other)?;
     if !unit.starts_with("masu-runtime-anchor")
@@ -177,7 +177,9 @@ fn anchor_ready(pid: &str) -> bool {
     let uid = rustix::process::geteuid().as_raw();
     let dir = PathBuf::from(format!("/proc/{pid}"));
     dir.metadata().is_ok_and(|m| m.uid() == uid)
-        && fs::read_to_string(dir.join("comm")).is_ok_and(|comm| comm.trim() == "sleep")
+        // Do not disrupt a live anchor from a pre-upgrade user session.
+        && fs::read_to_string(dir.join("comm"))
+            .is_ok_and(|comm| matches!(comm.trim(), "masu-runtime" | "sleep"))
         && fs::read_to_string(dir.join("uid_map")).is_ok_and(|map| {
             let mut fields = map.split_whitespace();
             fields.next() == Some("0")

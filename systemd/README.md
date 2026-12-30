@@ -50,7 +50,7 @@ masu run --rm alpine:latest echo hello
 
 Use `loginctl enable-linger "$USER"` if workloads need to stay up after logout. The namespace anchor retains workload scopes and network namespaces across supervisor restarts. Restart only `masu-runtime.service` when testing supervisor recovery. Stopping the anchor disrupts running containers.
 
-When upgrading, install `masu`, `masu-runtime` and `masu-run` together. Run `systemctl --user restart masu-runtime.service` so the supervisor and its launch workers use the same version as the CLI.
+When upgrading, install `masu`, `masu-runtime` and `masu-run` together. Refresh the unit files and run `systemctl --user daemon-reload`. The new, lighter anchor takes effect on the next clean start. Run `systemctl --user restart masu-runtime.service` so the supervisor and its launch workers use the same version as the CLI.
 
 Each standalone container gets its own network namespace and a routed virtual Ethernet pair. Masu installs isolation rules in the user's private network namespace when the runtime starts. Outbound traffic goes through slirp4netns. Containers cannot connect directly to each other's private addresses. Publish ports with `-p` to reach them on host loopback.
 

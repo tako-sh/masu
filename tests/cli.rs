@@ -66,9 +66,14 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
         })
         .await;
         respond(&socket, |msg| {
-            let archive = msg["Import"][0].as_str().unwrap();
-            assert!(Path::new(archive).is_file());
-            assert_eq!(msg["Import"][1], image);
+            let layout = Path::new(msg["ImportLayout"][0].as_str().unwrap());
+            let manifest = msg["ImportLayout"][1]
+                .as_str()
+                .unwrap()
+                .strip_prefix("sha256:")
+                .unwrap();
+            assert!(layout.join("blobs/sha256").join(manifest).is_file());
+            assert_eq!(msg["ImportLayout"][2], image);
             assert!(image.starts_with("sha256:"));
             json!(image)
         })
@@ -126,7 +131,7 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     ]);
     let serve = async {
         respond(&socket, |msg| {
-            let request = &msg["Create"];
+            let request = &msg["Run"];
             assert_eq!(request["image"], tag);
             assert_eq!(
                 request["program"]["command"],
@@ -136,11 +141,7 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
             json!(id)
         })
         .await;
-        for (request, reply) in [
-            ("Start", Value::Null),
-            ("Wait", json!(17)),
-            ("Remove", Value::Null),
-        ] {
+        for (request, reply) in [("Wait", json!(17)), ("Remove", Value::Null)] {
             respond(&socket, |msg| {
                 assert_eq!(msg, json!({request:id}));
                 reply
@@ -168,7 +169,7 @@ async fn only_a_missing_tag_triggers_a_pull_and_create_by_digest() {
     let id = "b".repeat(64);
     let serve = async {
         respond_raw(&socket, |msg| {
-            assert_eq!(msg["Create"]["image"], tag);
+            assert_eq!(msg["Run"]["image"], tag);
             json!({"Err":"image not found"})
         })
         .await;
@@ -183,14 +184,9 @@ async fn only_a_missing_tag_triggers_a_pull_and_create_by_digest() {
         })
         .await;
         respond(&socket, |msg| {
-            assert_eq!(msg["Create"]["image"], digest);
-            assert_eq!(msg["Create"]["name"], "web");
+            assert_eq!(msg["Run"]["image"], digest);
+            assert_eq!(msg["Run"]["name"], "web");
             json!(id)
-        })
-        .await;
-        respond(&socket, |msg| {
-            assert_eq!(msg, json!({"Start":id}));
-            Value::Null
         })
         .await;
     };
@@ -198,7 +194,7 @@ async fn only_a_missing_tag_triggers_a_pull_and_create_by_digest() {
     assert_eq!(status.unwrap().stdout, format!("{id}\n").as_bytes());
 
     let reject = respond_raw(&socket, |msg| {
-        assert_eq!(msg["Create"]["image"], tag);
+        assert_eq!(msg["Run"]["image"], tag);
         json!({"Err":"Container name already in use"})
     });
     let (status, ()) = timeout(Duration::from_secs(10), async {

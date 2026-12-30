@@ -100,6 +100,18 @@ fn config(
     }))
 }
 
+pub(crate) fn prepare_root(
+    spec: &Spec,
+    id: &str,
+    bundle: &Path,
+    image: &Image,
+) -> Result<(), String> {
+    files::check_bundle(bundle, id)?;
+    let root = crate::data_dir();
+    let prepared = install::lower(&root, spec, &image.id)?;
+    files::overlay(&root, bundle, id, &image.rootfs, prepared.as_deref())
+}
+
 pub fn prepare(
     spec: &Spec,
     id: &str,
@@ -107,25 +119,30 @@ pub fn prepare(
     image: &Image,
     network: &NetworkState,
 ) -> Result<(), String> {
-    files::check_bundle(bundle, id)?;
-    let root = crate::data_dir();
-    let prepared = install::lower(&root, spec, &image.id)?;
-    files::overlay(&root, bundle, id, &image.rootfs, prepared.as_deref())?;
-    let result = config(spec, id, bundle, image, network).and_then(|config| {
-        files::write(
-            bundle,
-            "run.json",
-            &serde_json::to_vec(&config).map_err(|e| e.to_string())?,
-            0,
-            0,
-            0o600,
-        )?;
-        Ok(())
-    });
-    if let Err(error) = result {
+    prepare_root(spec, id, bundle, image)?;
+    if let Err(error) = write_plan(spec, id, bundle, image, network) {
         cleanup(bundle).map_err(|e| format!("{error} (cleanup: {e})"))?;
         return Err(error);
     }
+    Ok(())
+}
+
+pub(crate) fn write_plan(
+    spec: &Spec,
+    id: &str,
+    bundle: &Path,
+    image: &Image,
+    network: &NetworkState,
+) -> Result<(), String> {
+    let config = config(spec, id, bundle, image, network)?;
+    files::write(
+        bundle,
+        "run.json",
+        &serde_json::to_vec(&config).map_err(|e| e.to_string())?,
+        0,
+        0,
+        0o600,
+    )?;
     Ok(())
 }
 

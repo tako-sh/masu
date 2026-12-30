@@ -25,6 +25,21 @@ pub(crate) fn oci_layer_media_type(layer: &crate::store::Layer) -> &'static str 
 }
 
 pub fn export_oci_layout(image: &BuiltImage, destination: &Path, tag: &str) -> Result<()> {
+    write_layout(image, destination, tag, false).map(|_| ())
+}
+
+impl BuiltImage {
+    /// Private, short-lived layout for the local runtime. The returned
+    /// directory must remain alive and read-only through import. Public
+    /// exports always copy their layers, so edits cannot affect the cache.
+    pub fn runtime_layout(&self) -> Result<(tempfile::TempDir, String)> {
+        let dir = tempfile::tempdir_in(self.store.root().join("tmp"))?;
+        let digest = write_layout(self, dir.path(), "masu:local", true)?;
+        Ok((dir, digest))
+    }
+}
+
+fn write_layout(image: &BuiltImage, destination: &Path, tag: &str, link: bool) -> Result<String> {
     let blobs = destination.join("blobs/sha256");
     fs::create_dir_all(&blobs)?;
     let config_hex = image.config_hex()?.to_string();
@@ -40,14 +55,13 @@ pub fn export_oci_layout(image: &BuiltImage, destination: &Path, tag: &str) -> R
                 layer.digest
             )));
         }
-        let hex = layer
-            .digest
-            .strip_prefix("sha256:")
-            .ok_or_else(|| BuildError::new("invalid layer digest"))?;
+        let hex = layer.digest_hex()?;
         let target = blobs.join(hex);
         if !target.is_file() || fs::metadata(&target)?.len() != layer.size {
             let _ = fs::remove_file(&target);
-            fs::copy(&path, &target)?;
+            if !link || fs::hard_link(&path, &target).is_err() {
+                fs::copy(&path, &target)?;
+            }
         }
         layer_descriptors.push(json!({
             "mediaType": oci_layer_media_type(layer),
@@ -89,7 +103,7 @@ pub fn export_oci_layout(image: &BuiltImage, destination: &Path, tag: &str) -> R
         destination.join("index.json"),
         serde_json::to_vec(&index).map_err(|e| BuildError::new(e.to_string()))?,
     )?;
-    Ok(())
+    Ok(format!("sha256:{manifest_hex}"))
 }
 
 pub fn export_docker_archive(
@@ -209,6 +223,30 @@ mod tests {
             layers: vec![layer],
             platform: crate::Platform::parse("linux/arm64").unwrap(),
         }
+    }
+
+    #[test]
+    fn only_private_runtime_layouts_share_layer_storage() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let image = fake_image(&dir);
+        let (layout, manifest) = image.runtime_layout().unwrap();
+        let layer = &image.layers[0];
+        let source = image.blob_path(&layer.digest);
+        let path = Path::new("blobs/sha256").join(layer.digest_hex().unwrap());
+        let inode = fs::metadata(&source).unwrap().ino();
+        assert_eq!(
+            inode,
+            fs::metadata(layout.path().join(&path)).unwrap().ino()
+        );
+        let manifest_bytes =
+            fs::read(layout.path().join("blobs/sha256").join(&manifest[7..])).unwrap();
+        assert_eq!(sha256_hex(&manifest_bytes), manifest[7..]);
+        drop(layout);
+        let export = dir.path().join("public");
+        export_oci_layout(&image, &export, "test").unwrap();
+        assert_ne!(inode, fs::metadata(export.join(path)).unwrap().ino());
+        assert_eq!(1, fs::metadata(source).unwrap().nlink());
     }
 
     #[test]

@@ -94,11 +94,18 @@ pub(super) fn unpack(image: &Path, output: &Path) -> Result<()> {
         ]);
     let mut child = cmd.spawn()?;
     let start = Instant::now();
+    use rustix::{
+        event::{PollFd, PollFlags, poll},
+        process::{Pid, PidfdFlags, pidfd_open},
+    };
+    let pidfd =
+        Pid::from_raw(child.id() as i32).and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
+    let deadline = Duration::from_secs(300);
     loop {
         if let Some(status) = child.try_wait()? {
             return check(status.success(), "sandboxed umoci unpack failed");
         }
-        if start.elapsed() > Duration::from_secs(300) {
+        if start.elapsed() >= deadline {
             let _ = child.kill();
             child.wait()?;
             return Err(Error::new(
@@ -106,6 +113,14 @@ pub(super) fn unpack(image: &Path, output: &Path) -> Result<()> {
                 "sandboxed umoci unpack timed out",
             ));
         }
+        if let Some(fd) = &pidfd {
+            let remaining = deadline.saturating_sub(start.elapsed()).try_into().unwrap();
+            match poll(&mut [PollFd::new(fd, PollFlags::IN)], Some(&remaining)) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => (),
+            }
+        }
+        // Retain timeout and reaping on hosts without pidfd support.
         std::thread::sleep(Duration::from_millis(20));
     }
 }

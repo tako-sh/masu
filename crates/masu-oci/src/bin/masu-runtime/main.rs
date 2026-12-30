@@ -14,6 +14,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(2).collect::<Vec<_>>();
     // Enter the owner namespaces before starting any runtime threads.
     match mode.as_str() {
+        // Keep the owner namespaces alive across supervisor upgrades without
+        // loading another utility, starting an executor or installing handlers.
+        "runtime-anchor" => loop {
+            rustix::event::pause();
+        },
         "runtime-record" => {
             return masu_oci::task::record(&args).map_err(|e| std::io::Error::other(e).into());
         }

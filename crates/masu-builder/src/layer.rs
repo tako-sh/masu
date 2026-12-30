@@ -81,31 +81,28 @@ fn scan_dir(root: &Path, rel: &str, out: &mut Snapshot, depth: u32) -> Result<()
     } else {
         root.join(rel)
     };
-    let mut names = Vec::new();
+    // The snapshot already orders paths. Avoid a second sort and a
+    // second allocation for each file in a directory.
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            return Err(BuildError::new(format!(
+        let name = entry.file_name().into_string().map_err(|_| {
+            BuildError::new(format!(
                 "file name in build tree is not UTF-8: {}",
                 entry.path().display()
-            )));
-        };
-        names.push(name.to_string());
-    }
-    names.sort();
-    for name in names {
+            ))
+        })?;
         let path = if rel.is_empty() {
-            name.clone()
+            name
         } else {
             format!("{rel}/{name}")
         };
-        let meta = fs::symlink_metadata(dir.join(&name))
+        let meta = entry
+            .metadata()
             .map_err(|e| BuildError::new(format!("inspect build tree path /{path}: {e}")))?;
-        out.insert(path.clone(), Stamp::from_meta(&meta));
-        if meta.file_type().is_dir() {
+        if meta.is_dir() {
             scan_dir(root, &path, out, depth + 1)?;
         }
+        out.insert(path, Stamp::from_meta(&meta));
     }
     Ok(())
 }
@@ -324,41 +321,30 @@ pub fn write_delta(
     tar_path: &Path,
     ids: IdMap2,
 ) -> Result<Option<String>> {
-    // Whiteouts for removed or type-replaced paths, deepest directory first
-    // is unnecessary because whiteouts live in existing parents.
-    let mut whiteouts: Vec<(String, String)> = Vec::new();
-    for path in before.keys() {
-        let gone = match after.get(path) {
-            None => true,
-            Some(after_stamp) => !after_stamp.same_type(before.get(path).unwrap()),
-        };
-        if !gone {
-            continue;
+    // Merge the two ordered snapshots once. Only deletions need a parent
+    // lookup, and only surviving parents can carry a whiteout.
+    let mut whiteouts = Vec::new();
+    let mut changed = Vec::new();
+    let mut next = after.iter().peekable();
+    for (path, previous) in before {
+        while next.peek().is_some_and(|(key, _)| *key < path) {
+            changed.push(next.next().unwrap().0);
         }
-        let (parent, leaf) = match path.rsplit_once('/') {
-            Some((parent, leaf)) => (parent.to_string(), leaf.to_string()),
-            None => (String::new(), path.clone()),
-        };
-        if !parent.is_empty() {
-            match after.get(&parent) {
-                Some(stamp) if stamp.is_dir() => {}
-                _ => continue,
+        if let Some((key, stamp)) = next.next_if(|(key, _)| *key == path) {
+            if !stamp.unchanged_from(previous) {
+                changed.push(key);
+            }
+            if stamp.same_type(previous) {
+                continue;
             }
         }
-        whiteouts.push((parent, leaf));
-    }
-    whiteouts.sort();
-
-    let mut changed: Vec<String> = Vec::new();
-    for (path, stamp) in after {
-        let is_changed = match before.get(path) {
-            Some(previous) => !stamp.unchanged_from(previous),
-            None => true,
-        };
-        if is_changed {
-            changed.push(path.clone());
+        let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+        if parent.is_empty() || after.get(parent).is_some_and(Stamp::is_dir) {
+            whiteouts.push((parent, leaf));
         }
     }
+    changed.extend(next.map(|(key, _)| key));
+    whiteouts.sort_unstable();
     if whiteouts.is_empty() && changed.is_empty() {
         return Ok(None);
     }
@@ -368,7 +354,7 @@ pub fn write_delta(
     }
     let mut links = LinkTracker::new();
     for path in changed {
-        let source = root.join(&path);
+        let source = root.join(path);
         let meta = fs::symlink_metadata(&source)
             .map_err(|e| BuildError::new(format!("inspect changed path /{path}: {e}")))?;
         let owner = if ids.uids > 1 && ids.gids > 1 {
@@ -379,7 +365,7 @@ pub fn write_delta(
         append_fs_entry(
             builder.writer(),
             &source,
-            &path,
+            path,
             owner,
             None,
             &mut links,

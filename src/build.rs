@@ -87,9 +87,8 @@ pub async fn run(args: BuildArgs) -> Result<()> {
             .await
             .map_err(loading)?
         {
-            let tmp = tempfile::tempdir()?;
-            let path = export_bundle(&image, tmp.path())?;
-            let id = client::import_archive(&path, &image.config_id)
+            let (layout, manifest) = image.runtime_layout()?;
+            let id = client::import_layout(layout.path(), &manifest, &image.config_id)
                 .await
                 .map_err(loading)?;
             if let Some(name) = name {

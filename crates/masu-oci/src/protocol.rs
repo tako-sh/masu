@@ -11,6 +11,7 @@ pub(crate) enum Request {
     // Require a controller that can check readiness inside the task network.
     CheckRuntimeWithTcp,
     Create(Box<crate::service::Service>),
+    Run(Box<crate::service::Service>),
     Start(String),
     Wait(String),
     Stop(String, u64),
@@ -26,6 +27,7 @@ pub(crate) enum Request {
     MachineState,
     ForwardPort(u16),
     Import(PathBuf, String),
+    ImportLayout(PathBuf, String, String),
     ReuseImage(String, Option<String>),
     Pull(String, Option<String>),
     Tag(String, String),

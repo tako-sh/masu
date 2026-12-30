@@ -422,3 +422,41 @@ fn reuse_requires_the_exact_admitted_config_and_a_complete_rootfs() -> io::Resul
     assert!(store(root).reuse(&new, None).is_err());
     Ok(())
 }
+
+#[test]
+fn task_metadata_follows_tags_verifies_disk_and_does_not_pin_images() -> io::Result<()> {
+    let _fds = crate::TEST_FDS.blocking_write();
+    let dir = tempfile::tempdir()?;
+    let id = seed(dir.path(), "one")?;
+    let other = seed(dir.path(), "two")?;
+    let alias = crate::client::local_tag("test:latest");
+    let cache = TaskImages::default();
+    let load = |key: &str| store(dir.path()).load_shared(key, Some(&cache));
+    store(dir.path()).alias(&id, &alias)?;
+    let first = load(&alias)?;
+    assert!(Arc::ptr_eq(&first, &load(&id)?));
+    store(dir.path()).alias(&other, &alias)?;
+    assert_eq!(load(&alias)?.id, other);
+    assert_eq!(first.id, id);
+    fs::write(first.rootfs.parent().unwrap().join("config.json"), b"{}")?;
+    assert!(load(&id).is_err());
+    drop(first);
+    assert!(cache.0.lock().unwrap()[&id[7..]].upgrade().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn pulls_share_only_a_live_pinned_transfer() {
+    let key = "amd64:registry/example@sha256:first";
+    let first = in_flight(key.into());
+    let second = in_flight(key.into());
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(!Arc::ptr_eq(
+        &first,
+        &in_flight("amd64:registry/example@sha256:second".into())
+    ));
+    first.set(Err("transfer failed".into())).unwrap();
+    assert!(second.get().unwrap().is_err());
+    drop((first, second));
+    assert!(in_flight(key.into()).get().is_none());
+}

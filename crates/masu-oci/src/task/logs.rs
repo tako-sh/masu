@@ -122,11 +122,13 @@ impl Output {
     }
 }
 
-fn chunk(mut reader: &File) -> Result<Vec<u8>> {
-    let mut bytes = vec![0; 64 * 1024];
-    let n = reader.read(&mut bytes)?;
-    bytes.truncate(n);
-    Ok(bytes)
+// A short-lived task often writes one line. Grow on sustained output and
+// release the buffer as soon as the pipe goes idle.
+fn chunk(mut reader: &File, bytes: &mut Vec<u8>) -> Result<usize> {
+    if bytes.is_empty() {
+        bytes.resize(4096, 0);
+    }
+    reader.read(bytes)
 }
 
 async fn drain(
@@ -136,9 +138,10 @@ async fn drain(
 ) -> Result<()> {
     let mut flush: Option<Flush> = None;
     let mut failed = false;
+    let mut buffer = Vec::new();
     loop {
         let result = if flush.is_some() {
-            chunk(reader.get_ref())
+            chunk(reader.get_ref(), &mut buffer)
         } else {
             tokio::select! {
                 biased;
@@ -148,15 +151,16 @@ async fn drain(
                     continue
                 }
                 ready=reader.readable()=>{
-                    match ready?.try_io(|fd|chunk(fd.get_ref())){
+                    match ready?.try_io(|fd|chunk(fd.get_ref(), &mut buffer)){
                         Ok(result)=>result,
-                        Err(_)=>continue
+                        Err(_)=>{buffer=Vec::new();continue}
                     }
                 }
             }
         };
-        let data = match result {
+        let count = match result {
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                buffer = Vec::new();
                 if let Some(complete) = flush.take() {
                     let _ = complete.send(());
                 }
@@ -168,7 +172,16 @@ async fn drain(
         let sink = file.clone();
         // Continue draining a full disk to keep the application responsive.
         // Rate-limit diagnostics until the next successful write.
-        match tokio::task::spawn_blocking(move || logs::append(&sink, &data)).await? {
+        let (bytes, written) = tokio::task::spawn_blocking(move || {
+            let written = logs::append(&sink, &buffer[..count]);
+            (buffer, written)
+        })
+        .await?;
+        buffer = bytes;
+        if count == buffer.len() && count < 64 * 1024 {
+            buffer.resize(count * 2, 0);
+        }
+        match written {
             Ok(()) => failed = false,
             Err(e) if !failed => {
                 tracing::warn!(%e,"Discarding task output after log write error");

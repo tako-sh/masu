@@ -202,6 +202,8 @@ pub struct RegistryClient {
     store: Store,
     credentials: Credentials,
     tokens: Mutex<HashMap<String, String>>,
+    downloads: tokio::sync::Semaphore,
+    blobs: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl RegistryClient {
@@ -217,6 +219,8 @@ impl RegistryClient {
             store,
             credentials: Credentials::load(),
             tokens: Mutex::new(HashMap::new()),
+            downloads: tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS),
+            blobs: Mutex::default(),
         })
     }
 
@@ -515,6 +519,26 @@ impl RegistryClient {
     }
 
     async fn fetch_blob(&self, reference: &ImageRef, descriptor: &Descriptor) -> Result<()> {
+        // Multiple base images can share a layer. Let the first fetch finish
+        // before checking again, without occupying another download slot.
+        let gate = self
+            .blobs
+            .lock()
+            .unwrap()
+            .entry(descriptor.digest.clone())
+            .or_default()
+            .clone();
+        let _blob = gate.lock().await;
+        if fs::metadata(self.store.blob_path(&descriptor.digest))
+            .is_ok_and(|m| m.is_file() && m.len() == descriptor.size)
+        {
+            return Ok(());
+        }
+        let _slot = self
+            .downloads
+            .acquire()
+            .await
+            .expect("private download semaphore");
         let scope = format!("repository:{}:pull", reference.repository);
         let url = format!(
             "{}/v2/{}/blobs/{}",
