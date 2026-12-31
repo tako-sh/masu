@@ -1,23 +1,63 @@
 # Benchmarks
 
-## Linux comparison
+Compare medians within each row. Lower is better. A dash means we didn’t measure that combination. N/A means the engine is unavailable on that host.
 
-[benchmarks.yml](../.github/workflows/benchmarks.yml) builds one revision and runs `timing`, `memory` or `all`:
+| Platform | Measurement | Roka | Docker | Podman | OrbStack |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Linux | Startup (ms) | 5.9 | 110.8 | 75.6 | N/A |
+| Linux | `run --rm` (ms) | 9.8 | 184.1 | 99.3 | N/A |
+| Linux | `exec` (ms) | 3.8 | 38.9 | 92.1 | N/A |
+| Linux | Engine PSS, 1 container (MiB) | 8.3 | 148.1 | 17.4 | N/A |
+| Linux | Engine PSS, 10 containers (MiB) | 8.5 | 184.3 | 164.5 | N/A |
+| Linux | Engine PSS, 50 containers (MiB) | 9.1 | 340.4 | 815.8 | N/A |
+| macOS | First output (ms) | 7.7 | — | — | 87.6 |
+| macOS | `run --rm` (ms) | 27.7 | — | — | 116.1 |
+| macOS | `exec` (ms) | 6.8 | — | — | 20.9 |
+| macOS | Four parallel runs (ms) | 37.9 | — | — | 230.1 |
+| macOS | Guest memory, 1 container (MiB) | 150.5 | — | — | 514.9 |
+| macOS | Guest memory, 10 containers (MiB) | 157.0 | — | — | 560.3 |
+| macOS | Guest memory, 50 containers (MiB) | 186.1 | — | — | 615.1 |
+
+## Linux
+
+The [Linux run at `5390832`](https://github.com/tako-sh/roka/actions/runs/52949960194) used GitHub-hosted Ubuntu 26.04 x86-64 VMs. Roka and Podman 5.7.0 ran rootless. Docker 29.4.2 ran as root. The runners included both Intel and AMD CPUs. [OrbStack requires a Mac host](https://orbstack.dev/download), so its Linux VM appears under macOS.
+
+- **Startup** measures time from CLI launch to the first clock reading in the container. Each engine ran the same local probe image for 24 measured trials on each of three VMs. `run --rm` includes container removal. `exec` runs the probe in an existing container.
+- **Memory** sums the proportional set size (PSS) of engine processes, excluding applications. Each engine had three dedicated VMs. The result is the median of the three VM medians, each based on five readings.
+
+### Refresh the Linux results
+
+Start [Linux benchmarks](../.github/workflows/benchmarks.yml) manually on the revision to measure. Choose `all` for the README. The `timing` and `memory` suites can run separately for investigation.
 
 ```sh
 gh workflow run benchmarks.yml --ref master -f suite=all
 gh run list -w benchmarks.yml
-gh run download RUN_ID -n benchmarks -D target/bench
-python3 benchmarks/readme.py target/bench/benchmarks.json
 ```
 
-The last command refreshes the README charts from an `all` run; update the run link when committing charts. The job summary has medians. `benchmarks.json` contains commit, versions, per-VM samples, `timing_ms` and `engine_pss_mib`; setup is in `benchmarks/setup.sh`, workloads in `benchmarks/compare.py` and `benchmarks/memory.py`.
+After the run succeeds, replace `RUN_ID` with its ID. Check the revision before updating the charts.
 
-[bencher.yml](../.github/workflows/bencher.yml) submits offline COPY trials to [Bencher](https://bencher.dev/perf/roka) after CI and needs `BENCHER_API_KEY` in the `benchmarks` environment. COPY comparison code is `benchmarks/builder.py`.
+```sh
+gh run download RUN_ID -n benchmarks -D target/bench/RUN_ID
+report=target/bench/RUN_ID/benchmarks.json
+jq '{commit, run_id, suite}' "$report"
+python3 benchmarks/readme.py "$report"
+```
+
+Review the medians in the job summary. Update the Linux rows above, the run links and the [saved summary](results/linux-amd64-5390832.json). Keep the full artifact for the per-VM versions and raw samples. The following command saves the chart inputs without those samples.
+
+```sh
+jq 'del(.machines)' "$report" > "benchmarks/results/linux-amd64-$(jq -r '.commit[:7]' "$report").json"
+```
+
+### Run COPY on Bencher hardware
+
+Start [Bencher COPY](../.github/workflows/bencher.yml) manually after CI succeeds for the same `master` commit. GitHub packages the tested binary and the [offline COPY benchmark](builder.py) into an OCI image. [Bencher’s runner](https://bencher.dev/docs/concepts/images/) executes the image on the `bencher-linux-amd64` testbed. The job summary links to the queued report.
+
+The workflow uses `BENCHER_API_KEY` from the `benchmarks` environment. It runs independently of the Linux comparison and leaves the README unchanged.
 
 ## Local COPY benchmarks
 
-Quick warm cache hit after `mise run build`:
+Measure a warm cache hit after `mise run build`.
 
 ```sh
 mkdir -p target/bench/context
@@ -27,7 +67,7 @@ mise exec hyperfine@2.0.0 -- hyperfine -N --warmup 2 --runs 25 \
   'target/release/roka build target/bench/context --store target/bench/store --oci target/bench/oci'
 ```
 
-Paired comparison (Python 3.9+, C compiler, release binaries; set `TMPDIR` to real disk, not tmpfs, and run outside other builds):
+For a paired comparison, use Python 3.9+, a C compiler and release binaries. Set `TMPDIR` to a disk-backed directory and pause other builds.
 
 ```sh
 mkdir -p target/bench
@@ -36,33 +76,37 @@ TMPDIR="$PWD/target/bench" python3 benchmarks/builder.py /path/to/before/roka ta
 jq '.tree.medians, .file.medians' target/bench/copy.json
 ```
 
-`builder.py` verifies exported manifests/configs/layers and rejects divergent or missed-edit output. See its CLI flags for `--revisit`, `--multi`, `--held`, `--seed-steps`; metrics are `ms`, `rss_mib` and `disk_mib`.
+`builder.py` verifies exported manifests/configs/layers and rejects divergent or missed-edit output. It reports `ms`, `rss_mib` and `disk_mib`. See `--help` for `--revisit`, `--multi`, `--held` and `--seed-steps`.
 
 ## macOS
 
+### M1 results
+
+The [macOS charts](../README.md#macos) use the [full benchmark report](results/macos-m1-5390832.json) from an Apple M1 Pro with 16 GiB of RAM on macOS 27.2.1. The run used a local build of Roka `5390832` and the same Alpine 3.22 ARM64 image on both engines. The report includes the image digest and individual samples. The default Docker context pointed to OrbStack, so Docker Desktop has no separate measurement.
+
+| Engine | vCPUs | Memory visible to Linux |
+| --- | ---: | ---: |
+| Roka | 4 | 1,972 MiB |
+| OrbStack (Docker Engine 29.10.2) | 10 | 8,034 MiB |
+
+- **Startup** measures CLI launch to the first byte of output from a new container. The VM was already running and the image was local. The separate Roka VM startup test took a median of 2.49 s across three starts.
+- **Memory** is `MemTotal - MemAvailable` from `/proc/meminfo` inside one sleeping container. The median of five readings at each container count includes applications and other VM activity. Host RAM use requires a separate measurement.
+- **Build validation** checks the edited file in a 4,096-file image. The run excluded the preserved-timestamp comparison because the image loaded by OrbStack still contained the previous contents. The report records the failure under `validation_errors`.
+
 ### Measure on your Mac
 
-In the unpacked bundle, `python3 benchmark.py > benchmarks-macos.json` (use `--suite timing` or `--suite memory`; creates/removes a disposable VM). Workloads and metrics are defined in `macos/benchmark.py`. For CI, run the manual macOS workflow on `master` with a dedicated Apple Silicon runner labelled `roka-bench`; download the `benchmarks-macos` artifact.
-
-#### Compare with OrbStack
-
-Start OrbStack with Docker CLI, Buildx and the `orbstack` context, and close other workloads. Run in the bundle or select `orbstack` in the manual workflow:
+Run [the benchmark](../macos/benchmark.py) in the unpacked Apple Silicon bundle with other workloads closed. To measure both engines, start OrbStack and make sure the Docker CLI, Buildx and the local `orbstack` context are available.
 
 ```sh
 python3 benchmark.py --compare orbstack > benchmarks-macos.json
 ```
 
-It resolves one Alpine ARM64 digest for both engines, measures Roka then OrbStack, cleans up its containers/tags and leaves the active context/VM alone. JSON keeps Roka at top level plus `orbstack` and `comparison`; `--suite timing` also tests preserve-mtime vs changed-mtime builds, and `--suite memory` compares container-visible memory.
+Omit `--compare orbstack` to measure Roka alone. Use `--suite timing` or `--suite memory` to run a single suite. The script pins one image digest for the comparison, measures Roka in a disposable VM, then shuts it down before measuring the next engine. It removes its own containers and tags and leaves the active Docker context unchanged.
 
-#### M1 results
+The [manual macOS workflow](../.github/workflows/macos.yml) runs on a dedicated Apple Silicon runner labelled `roka-bench`. Select `orbstack` to include both engines and download the `benchmarks-macos` artifact.
 
-[README timings](../README.md#macos) are from one Apple M1 on macOS 27.2.1 with host/guest built from [`b84d6fb`](https://github.com/tako-sh/roka/commit/b84d6fb4faae5bef44a77e3a58862ab4fd376ad3). OrbStack reported Docker Engine 29.10.2; both used the same Alpine 3.22 ARM64 image (`sha256:e233f2058b0628266762f745a2c17e623b418e0090f47d223909d1f9a7d4367e`). With preserved timestamps OrbStack loaded stale bytes on 4,096-file builds, so that pair was excluded.
+Regenerate the macOS charts from the repository root. For a new run, update the macOS rows, hardware details, image descriptions and report links together.
 
-Container-visible memory in MiB with 1, 10 and 50 sleeping containers on Apple M1 (median of five readings). Lower is better; ratios are vs Roka.
-
-<picture>
-  <source media="(max-width: 700px)" srcset="../assets/benchmark-macos-memory-mobile.svg">
-  <img src="../assets/benchmark-macos-memory.svg" alt="Visible container memory for Roka and OrbStack with 1, 10 and 50 sleeping containers on Apple M1" width="100%">
-</picture>
-
-Includes apps and other VM activity, not macOS physical memory or engine overhead alone. Refresh with `python3 macos/readme.py benchmarks-macos.json`.
+```sh
+python3 macos/readme.py benchmarks/results/macos-m1-5390832.json
+```

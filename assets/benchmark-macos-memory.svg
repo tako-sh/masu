@@ -7,26 +7,26 @@
 <text x="56" y="318" font-size="44" font-weight="600" text-anchor="start" fill="#fff4ea">OrbStack</text>
 <text x="264" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">1 container</text>
 <rect x="262" y="154" width="2.00" height="202" fill="#67576b" rx="3"/>
-<rect x="264" y="172" width="167.07" height="48" fill="#a4dfce" rx="3"/>
-<text x="449" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">173.2</text>
+<rect x="264" y="172" width="89.47" height="48" fill="#a4dfce" rx="3"/>
+<text x="371" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">150.5</text>
 <text x="826" y="210" font-size="35" font-weight="600" text-anchor="end" fill="#a4dfce">1×</text>
 <rect x="264" y="280" width="306.00" height="48" fill="#f39885" rx="3"/>
-<text x="588" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#f39885">317.1</text>
-<text x="826" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#f39885">1.8×</text>
+<text x="588" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#f39885">514.9</text>
+<text x="826" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#f39885">3.4×</text>
 <text x="896" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">10 containers</text>
 <rect x="894" y="154" width="2.00" height="202" fill="#67576b" rx="3"/>
-<rect x="896" y="172" width="171.19" height="48" fill="#a4dfce" rx="3"/>
-<text x="1085" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">176.2</text>
+<rect x="896" y="172" width="85.76" height="48" fill="#a4dfce" rx="3"/>
+<text x="1000" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">157.0</text>
 <text x="1458" y="210" font-size="35" font-weight="600" text-anchor="end" fill="#a4dfce">1×</text>
 <rect x="896" y="280" width="306.00" height="48" fill="#f39885" rx="3"/>
-<text x="1220" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#f39885">314.9</text>
-<text x="1458" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#f39885">1.8×</text>
+<text x="1220" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#f39885">560.3</text>
+<text x="1458" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#f39885">3.6×</text>
 <text x="1528" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">50 containers</text>
 <rect x="1526" y="154" width="2.00" height="202" fill="#67576b" rx="3"/>
-<rect x="1528" y="172" width="177.56" height="48" fill="#a4dfce" rx="3"/>
-<text x="1724" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">204.4</text>
+<rect x="1528" y="172" width="92.61" height="48" fill="#a4dfce" rx="3"/>
+<text x="1639" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">186.1</text>
 <text x="2090" y="210" font-size="35" font-weight="600" text-anchor="end" fill="#a4dfce">1×</text>
 <rect x="1528" y="280" width="306.00" height="48" fill="#f39885" rx="3"/>
-<text x="1852" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#f39885">352.2</text>
-<text x="2090" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#f39885">1.7×</text>
+<text x="1852" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#f39885">615.1</text>
+<text x="2090" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#f39885">3.3×</text>
 </svg>

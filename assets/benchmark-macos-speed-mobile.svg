@@ -7,38 +7,38 @@
 <text x="39" y="363" font-size="47" font-weight="600" text-anchor="start" fill="#fff4ea">OrbStack</text>
 <text x="306" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">First output</text>
 <rect x="306" y="232" width="300.00" height="18" fill="#453749" rx="3"/>
-<rect x="306" y="232" width="27.87" height="18" fill="#a4dfce" rx="3"/>
-<text x="306" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">7.5</text>
+<rect x="306" y="232" width="26.52" height="18" fill="#a4dfce" rx="3"/>
+<text x="306" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">7.7</text>
 <text x="606" y="210" font-size="40" font-weight="600" text-anchor="end" fill="#a4dfce">1×</text>
 <rect x="306" y="385" width="300.00" height="18" fill="#453749" rx="3"/>
 <rect x="306" y="385" width="300.00" height="18" fill="#f39885" rx="3"/>
-<text x="306" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#f39885">80.6</text>
-<text x="606" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#f39885">10.8×</text>
+<text x="306" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#f39885">87.6</text>
+<text x="606" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#f39885">11.3×</text>
 <text x="660" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">run --rm</text>
 <rect x="660" y="232" width="300.00" height="18" fill="#453749" rx="3"/>
-<rect x="660" y="232" width="73.11" height="18" fill="#a4dfce" rx="3"/>
-<text x="660" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">26.9</text>
+<rect x="660" y="232" width="71.66" height="18" fill="#a4dfce" rx="3"/>
+<text x="660" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">27.7</text>
 <text x="960" y="210" font-size="40" font-weight="600" text-anchor="end" fill="#a4dfce">1×</text>
 <rect x="660" y="385" width="300.00" height="18" fill="#453749" rx="3"/>
 <rect x="660" y="385" width="300.00" height="18" fill="#f39885" rx="3"/>
-<text x="660" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#f39885">110.3</text>
-<text x="960" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#f39885">4.1×</text>
+<text x="660" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#f39885">116.1</text>
+<text x="960" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#f39885">4.2×</text>
 <text x="1014" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">exec</text>
 <rect x="1014" y="232" width="300.00" height="18" fill="#453749" rx="3"/>
-<rect x="1014" y="232" width="58.25" height="18" fill="#a4dfce" rx="3"/>
-<text x="1014" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">6.7</text>
+<rect x="1014" y="232" width="98.39" height="18" fill="#a4dfce" rx="3"/>
+<text x="1014" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">6.8</text>
 <text x="1314" y="210" font-size="40" font-weight="600" text-anchor="end" fill="#a4dfce">1×</text>
 <rect x="1014" y="385" width="300.00" height="18" fill="#453749" rx="3"/>
 <rect x="1014" y="385" width="300.00" height="18" fill="#f39885" rx="3"/>
-<text x="1014" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#f39885">34.4</text>
-<text x="1314" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#f39885">5.2×</text>
+<text x="1014" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#f39885">20.9</text>
+<text x="1314" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#f39885">3×</text>
 <text x="1368" y="87" font-size="35" font-weight="600" text-anchor="start" fill="#fff4ea">Four parallel runs</text>
 <rect x="1368" y="232" width="300.00" height="18" fill="#453749" rx="3"/>
-<rect x="1368" y="232" width="48.14" height="18" fill="#a4dfce" rx="3"/>
-<text x="1368" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">31.5</text>
+<rect x="1368" y="232" width="49.37" height="18" fill="#a4dfce" rx="3"/>
+<text x="1368" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">37.9</text>
 <text x="1668" y="210" font-size="40" font-weight="600" text-anchor="end" fill="#a4dfce">1×</text>
 <rect x="1368" y="385" width="300.00" height="18" fill="#453749" rx="3"/>
 <rect x="1368" y="385" width="300.00" height="18" fill="#f39885" rx="3"/>
-<text x="1368" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#f39885">196.4</text>
-<text x="1668" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#f39885">6.2×</text>
+<text x="1368" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#f39885">230.1</text>
+<text x="1668" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#f39885">6.1×</text>
 </svg>

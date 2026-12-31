@@ -44,34 +44,45 @@ roka run --rm -p 8080:80 app
 
 ## Performance
 
+The charts show medians with Roka as the 1× baseline. Lower is better. [Compare all engines](benchmarks/README.md)
+
 ### Linux
 
-Median latency in milliseconds for warm startup, `run --rm` and `exec` across 72 samples and 3 Linux VMs. Lower is better; ratios are vs Roka.
+Warm startup, `run --rm` and `exec` in milliseconds across 72 samples per engine on three GitHub-hosted Ubuntu VMs.
 
 <picture>
   <source media="(max-width: 700px)" srcset="assets/benchmark-speed-mobile.svg">
   <img src="assets/benchmark-speed.svg" alt="Warm startup, run --rm and exec latency for Roka, Podman and Docker" width="100%">
 </picture>
 
-Engine memory (PSS) in MiB with 1, 10 and 50 sleeping containers across 3 Linux VMs, excluding applications. Lower is better; ratios are vs Roka.
+Engine memory (PSS) in MiB with 1, 10 and 50 sleeping containers on three VMs per engine. These readings exclude application memory.
 
 <picture>
   <source media="(max-width: 700px)" srcset="assets/benchmark-memory-mobile.svg">
   <img src="assets/benchmark-memory.svg" alt="Engine memory with 1, 10 and 50 sleeping containers, excluding applications" width="100%">
 </picture>
 
-Rootless Roka and Podman compared with rootful Docker. [Methodology](benchmarks) · [Run at `63a7cd9`](https://github.com/tako-sh/roka/actions/runs/52786483945)
+Roka and Podman ran rootless. Docker ran as root.
+
+[Methodology](benchmarks/README.md#linux) · [GitHub Actions run](https://github.com/tako-sh/roka/actions/runs/52949960194) · [Results at `5390832`](benchmarks/results/linux-amd64-5390832.json)
 
 ### macOS
 
-Median latency in milliseconds over 20 samples on Apple M1 for warm startup, `run --rm`, `exec` and four parallel runs. Lower is better; ratios are vs Roka.
+Time to first output, `run --rm`, `exec` and four parallel runs in milliseconds on an Apple M1 Pro. Each test used 20 samples with the VM running and the image already pulled. The Roka VM itself took a median of 2.49 s to start.
 
 <picture>
   <source media="(max-width: 700px)" srcset="assets/benchmark-macos-speed-mobile.svg">
-  <img src="assets/benchmark-macos-speed.svg" alt="Warm startup, run --rm, exec and four parallel runs latency for Roka and OrbStack on Apple M1" width="100%">
+  <img src="assets/benchmark-macos-speed.svg" alt="Warm container latency on Apple M1 Pro. Median time to first output was 7.7 ms for Roka and 87.6 ms for OrbStack." width="100%">
 </picture>
 
-[Setup and results](benchmarks/README.md#m1-results) · [Run it yourself](benchmarks/README.md#compare-with-orbstack)
+Linux guest memory in MiB with 1, 10 and 50 sleeping containers. These readings include all guest activity. The VMs had different memory limits, and the test excludes macOS host memory.
+
+<picture>
+  <source media="(max-width: 700px)" srcset="assets/benchmark-macos-memory-mobile.svg">
+  <img src="assets/benchmark-macos-memory.svg" alt="Linux guest memory on Apple M1 Pro. With 50 containers, Roka reported 186.1 MiB and OrbStack reported 615.1 MiB." width="100%">
+</picture>
+
+[Methodology](benchmarks/README.md#m1-results) · [Run it yourself](benchmarks/README.md#measure-on-your-mac) · [Raw results at `5390832`](benchmarks/results/macos-m1-5390832.json)
 
 ## License
 
