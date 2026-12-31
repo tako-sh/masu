@@ -31,7 +31,7 @@ fn inspect_layer(bytes: &[u8], map: &Mapping, links: &mut BTreeSet<PathBuf>) -> 
     file.write_all(bytes)?;
     file.rewind()?;
     let mut left = 100;
-    inspect(&mut file, map, &mut left, links).map(|_| ())
+    inspect(&mut Import::default(), &mut file, map, &mut left, links).map(|_| ())
 }
 
 #[test]

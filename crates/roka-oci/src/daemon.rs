@@ -883,6 +883,11 @@ impl Runtime {
                         .collect(),
                 ));
             }
+            Request::Prestage(path, pin, cwd, clean) => {
+                return images::prestage(path, pin, cwd, clean)
+                    .await
+                    .map(|_| Value::Null);
+            }
             Request::ReuseImage(id, tag) => return images::reuse(id, tag).await.map(Value::Bool),
             Request::ImportLayout(path, manifest, id) => {
                 return images::import_layout(path, manifest, id)

@@ -50,6 +50,7 @@ pub use builder::{
     BuildOptions, BuiltImage, ImageBuilder, NamedBaseImage, NetworkMode, PushedImage, build,
     build_and_push, build_and_push_platforms, enable_namespace_helper, helper_main, load_ignore,
 };
+pub use builder::{enable_guest_helper, prepare_local_image};
 pub use error::{BuildError, Result};
 pub use layer_builder::LayerBuilder;
 pub use output::{export_bundle, export_docker_archive, export_oci_layout};

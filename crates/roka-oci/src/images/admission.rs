@@ -24,7 +24,7 @@ use std::{
 
 pub(super) const METADATA: u64 = 16 * 1024 * 1024;
 pub(super) const STORED: u64 = 512 * 1024 * 1024;
-const EXPANDED: u64 = 2 * 1024 * 1024 * 1024;
+pub(super) const EXPANDED: u64 = 2 * 1024 * 1024 * 1024;
 const ENTRIES: usize = 200_000;
 
 fn verified_input(root: &File, digest: &Digest, limit: u64) -> Result<File> {
@@ -270,6 +270,7 @@ fn remove_link_tree(links: &mut BTreeSet<PathBuf>, root: &Path) {
 }
 
 fn inspect(
+    import: &mut Import,
     file: &mut File,
     map: &Mapping,
     remaining: &mut usize,
@@ -342,6 +343,7 @@ fn inspect(
             (!clean.as_os_str().is_empty() || ty.is_dir()) && names.insert(clean.clone()),
             "duplicate or empty archive path",
         )?;
+        import.verify_child(&clean);
         check(
             !clean
                 .ancestors()
@@ -582,7 +584,13 @@ pub(super) fn prepare(
         let size = stream(decoded, raw.as_file_mut(), state.expanded, diff)?;
         raw.as_file_mut().rewind()?;
         state.expanded -= size;
-        let digest = if inspect(raw.as_file_mut(), map, &mut state.entries, &mut state.links)? {
+        let digest = if inspect(
+            import,
+            raw.as_file_mut(),
+            map,
+            &mut state.entries,
+            &mut state.links,
+        )? {
             rehash(raw.as_file_mut())?
         } else {
             digest

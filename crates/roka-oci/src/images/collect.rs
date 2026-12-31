@@ -126,6 +126,7 @@ impl Store {
     }
 
     pub(super) fn collect(&self, pins: &[String], evict: Option<&str>) -> Result<()> {
+        super::incremental::discard();
         self.sweep(pins, evict.map_or(Collection::Gc, Collection::Evict))?;
         Ok(())
     }

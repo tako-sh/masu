@@ -612,8 +612,21 @@ pub async fn tag(source: &str, alias: &str) -> Api<()> {
     blocking(move || Store::open()?.alias(&source, &alias)).await
 }
 
+pub(crate) async fn prestage(layout: PathBuf, pin: String, cwd: String, clean: bool) -> Api<()> {
+    if roka_dns::enabled() {
+        blocking(move || incremental::prestage(&layout, &pin, &cwd, clean)).await?;
+    }
+    Ok(())
+}
 pub(crate) async fn reuse(id: String, tag: Option<String>) -> Api<bool> {
-    blocking(move || Store::open()?.reuse(&id, tag.as_deref())).await
+    blocking(move || {
+        let hit = Store::open()?.reuse(&id, tag.as_deref())?;
+        if hit && roka_dns::enabled() {
+            incremental::discard();
+        }
+        Ok(hit)
+    })
+    .await
 }
 
 pub(crate) async fn import_layout(path: PathBuf, manifest: String, id: String) -> Api<String> {

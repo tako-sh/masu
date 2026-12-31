@@ -8,6 +8,19 @@ use roka_builder::{
     build_and_push_platforms, export_bundle, export_docker_archive, export_oci_layout,
 };
 
+// Invoked on the independent target worker. The layout stays pinned until
+// the runtime finishes reading it. All failures use normal final import.
+#[cfg(feature = "guest")]
+pub(crate) fn prepare_runtime(image: &roka_builder::BuiltImage, cwd: &str, clean: bool) {
+    if let Ok((layout, pin)) = image.runtime_layout()
+        && let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    {
+        let _ = runtime.block_on(roka_oci::client::prestage(layout.path(), pin, cwd, clean));
+    }
+}
+
 pub async fn run(args: BuildArgs) -> Result<()> {
     let destination = args.push.as_deref().map(ImageRef::parse).transpose()?;
     if destination
@@ -101,6 +114,10 @@ pub async fn run(args: BuildArgs) -> Result<()> {
             started,
         );
         return Ok(());
+    }
+    #[cfg(feature = "guest")]
+    if load {
+        roka_builder::prepare_local_image(prepare_runtime);
     }
     let image = build(opts).await?;
     // Check only successful local exports. New paths now exist, so canonicalize

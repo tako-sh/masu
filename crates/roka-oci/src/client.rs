@@ -366,6 +366,15 @@ pub fn local_tag(reference: &str) -> String {
 pub async fn image_tag(source: &str, alias: &str) -> Result<(), String> {
     call(Request::Tag(source.into(), alias.into())).await
 }
+pub async fn prestage(path: &Path, pin: String, cwd: &str, clean: bool) -> Result<(), String> {
+    call(Request::Prestage(
+        path.canonicalize().map_err(error)?,
+        pin,
+        cwd.to_owned(),
+        clean,
+    ))
+    .await
+}
 pub async fn reuse_image(id: &str, tag: Option<&str>) -> Result<bool, String> {
     call(Request::ReuseImage(id.into(), tag.map(String::from))).await
 }

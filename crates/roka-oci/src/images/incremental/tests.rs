@@ -208,3 +208,70 @@ fn retained_prefix_still_authenticates_transport_and_enforces_prior_links() -> R
     assert!(candidate().plan(&layers, &diffs).is_none());
     Ok(())
 }
+
+#[test]
+fn independent_output_keeps_directory_metadata_and_links() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir()?;
+    let store = Store::at(
+        tmp.path().join("store"),
+        Mapping {
+            uid: "0 1000 1".into(),
+            gid: "0 1000 1".into(),
+        },
+    )?;
+    let stage = store.stage()?;
+    let prefix = stage.path().join("prepared/rootfs");
+    let parent = prefix.join("app");
+    fs::create_dir_all(&parent)?;
+    fs::write(prefix.join("base"), b"old")?;
+    let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(42);
+    File::open(&parent)?.set_modified(stamp)?;
+    symlink("app", prefix.join("alias"))?;
+    assert!(child_directory(&prefix, Path::new("alias")).is_err());
+    assert!(child_directory(&prefix, Path::new("../")).is_err());
+    let suffix = tmp.path().join("suffix");
+    fs::create_dir_all(suffix.join("app/lib"))?;
+    fs::write(suffix.join("app/lib/data"), b"new")?;
+    fs::hard_link(suffix.join("app/lib/data"), suffix.join("app/other"))?;
+    let ready = Ready {
+        stage,
+        count: 1,
+        prefix: [0; 32],
+        remaining: Bounds {
+            expanded: 0,
+            entries: 0,
+            links: BTreeSet::new(),
+        },
+        cwd: "app".into(),
+        invalid: false,
+    };
+    let mut import = Import {
+        early: Some(ready),
+        ..Import::default()
+    };
+    import.verify_child(Path::new("app/lib/file"));
+    assert!(!import.early.as_ref().unwrap().invalid);
+    for unsafe_path in [
+        "app",
+        "app2/second",
+        "app/.wh.hidden",
+        "app/dir/.wh..wh..opq",
+        "other",
+    ] {
+        import.verify_child(Path::new(unsafe_path));
+        let ready = import.early.as_mut().unwrap();
+        assert!(ready.invalid);
+        assert!(ready.install(&suffix).is_err());
+        ready.invalid = false;
+    }
+    import.early.unwrap().install(&suffix)?;
+    assert_eq!(fs::read(suffix.join("base"))?, b"old");
+    assert_eq!(suffix.join("app").metadata()?.modified()?, stamp);
+    assert_eq!(fs::read(suffix.join("app/other"))?, b"new");
+    assert_eq!(
+        suffix.join("app/other").metadata()?.ino(),
+        suffix.join("app/lib/data").metadata()?.ino()
+    );
+    Ok(())
+}

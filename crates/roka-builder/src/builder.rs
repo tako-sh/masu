@@ -341,6 +341,8 @@ async fn build_via_unshare_helper(
         .arg(&response_path);
     if push_only {
         command.arg("--push-only");
+    } else if PREPARE.get().is_some() {
+        command.arg("--prepare-local");
     }
     #[cfg(target_os = "linux")]
     {
@@ -371,6 +373,9 @@ async fn build_via_unshare_helper(
 /// Run an internal helper request and exit. Applications should call
 /// [`enable_namespace_helper`] in `main` to opt in and dispatch requests.
 pub fn helper_main() -> ! {
+    helper_with_import(None)
+}
+fn helper_with_import(callback: Option<Prepare>) -> ! {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new(HELPER_COMMAND)) {
         std::process::exit(2);
@@ -383,7 +388,13 @@ pub fn helper_main() -> ! {
         Some(path) => PathBuf::from(path),
         None => std::process::exit(2),
     };
-    let push_only = args.next().as_deref() == Some(std::ffi::OsStr::new("--push-only"));
+    let mode = args.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--prepare-local"))
+        && let Some(callback) = callback
+    {
+        prepare_local_image(callback);
+    }
+    let push_only = mode.as_deref() == Some(std::ffi::OsStr::new("--push-only"));
     let response = (|| -> Result<PreparedImage> {
         let bytes =
             std::fs::read(&request_path).map_err(|e| format!("read helper request: {e}"))?;
@@ -643,14 +654,14 @@ impl StageTree {
     }
 
     #[cfg(target_os = "linux")]
-    fn overlay(base: &Path, lower: &Path) -> Result<Option<Self>> {
+    fn overlay(base: &Path, lower: &Path, delta: Option<&Path>) -> Result<Option<Self>> {
         let merged = base.join("merged");
         let upper = base.join("upper");
         let work = base.join("work");
         fs::create_dir_all(&merged)?;
         fs::create_dir_all(&upper)?;
         fs::create_dir_all(&work)?;
-        if !mount_overlay(lower, &upper, &work, &merged) {
+        if !mount_overlay(lower, delta, &upper, &work, &merged) {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -659,6 +670,32 @@ impl StageTree {
             snapshot: None,
         }))
     }
+}
+
+// OverlayFS can break a lower hard link on copy-up, even when indexing
+// was requested. Copy up one member and relink the others before the
+// first build instruction. Paths come from a walk of the private upper.
+#[cfg(target_os = "linux")]
+fn restore_links(root: &Path, groups: &[Vec<PathBuf>]) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    for group in groups {
+        let first = root.join(&group[0]);
+        for name in &group[1..] {
+            let dest = root.join(name);
+            let parent = dest.parent().unwrap();
+            let meta = parent.metadata()?;
+            let times = fs::FileTimes::new()
+                .set_accessed(meta.accessed()?)
+                .set_modified(meta.modified()?);
+            fs::remove_file(&dest)?;
+            fs::hard_link(&first, &dest)?;
+            File::open(parent)?.set_times(times)?;
+        }
+        if first.symlink_metadata()?.nlink() != group.len() as u64 {
+            return Err(std::io::Error::other("overlay failed to preserve links"));
+        }
+    }
+    Ok(())
 }
 
 impl Drop for StageTree {
@@ -685,11 +722,47 @@ enum OutputCopies {
     },
 }
 
+// Optional host callback. The builder itself has no runtime dependency.
+// Re-execution passes only the opt-in flag, never a function pointer.
+type Prepare = fn(&BuiltImage, &str, bool);
+struct RuntimePrefix {
+    image: BuiltImage,
+    cwd: String,
+    prepare: Prepare,
+}
+
+static PREPARE: std::sync::OnceLock<Prepare> = std::sync::OnceLock::new();
+#[doc(hidden)]
+pub fn prepare_local_image(callback: Prepare) {
+    let _ = PREPARE.set(callback);
+}
+
+#[doc(hidden)]
+pub fn enable_guest_helper(callback: Prepare) {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(HELPER_COMMAND)) {
+        helper_with_import(Some(callback));
+    }
+    enable_namespace_helper();
+}
+
+// A snapshot of the next local directory COPY, never persisted. The RUN
+// blob has to verify before its bytes can be consumed by the build.
+struct LocalCopy {
+    instruction: Instruction,
+    source: String,
+    destination: String,
+    bytes: Vec<u8>,
+}
+
 struct StageState {
+    local_copy: Option<LocalCopy>,
     output_parent: Option<String>,
+    runtime_prefix: Option<RuntimePrefix>,
     outputs: Option<OutputCopies>,
     index: usize,
     base_count: usize,
+    #[cfg(target_os = "linux")]
+    reusable_prefix: usize,
     base_reference: Option<ImageRef>,
     base_kind: CacheKind,
     layers: Vec<Layer>,
@@ -699,9 +772,39 @@ struct StageState {
     cmd_set: bool,
     onbuild: Vec<Instruction>,
     tree: Option<StageTree>,
+    // Independent final outputs missing from the private stage tree. Their
+    // real compressed layers are already in the ordered image manifest.
+    pending: Vec<(usize, String)>,
 }
 
 impl StageState {
+    fn fresh_child(&self, cwd: &str, joined: &str) -> bool {
+        if Path::new(joined).parent() != Some(Path::new(cwd))
+            || self
+                .pending
+                .iter()
+                .any(|(_, p)| Path::new(p) == Path::new(joined))
+        {
+            return false;
+        }
+        if !Path::new(cwd).is_absolute() || !Path::new(joined).is_absolute() {
+            return false;
+        }
+        let Some(tree) = &self.tree else { return false };
+        let mut parent = tree.root.clone();
+        for part in cwd.split('/').filter(|s| !s.is_empty()) {
+            if matches!(part, "." | "..") {
+                return false;
+            }
+            parent.push(part);
+            if !fs::symlink_metadata(&parent).is_ok_and(|m| m.is_dir()) {
+                return false;
+            }
+        }
+        fs::symlink_metadata(tree.root.join(joined.trim_start_matches('/')))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
+
     fn ancestry(&self) -> Vec<&str> {
         self.layers.iter().map(|l| l.diff_id.as_str()).collect()
     }
@@ -1027,6 +1130,33 @@ fn set_env(config: &mut Map<String, Value>, pairs: impl IntoIterator<Item = (Str
 }
 
 impl<'a> Engine<'a> {
+    // Only the immutable prefix of an independent runtime stage may be
+    // prepared early. Its final extension is still checked by the runtime.
+    fn runtime_prefix(&self, stage: &StageState) -> Option<RuntimePrefix> {
+        let prepare = *PREPARE.get()?;
+        if !roka_dns::enabled() || !stage.layers.iter().any(|l| l.size >= 8 * 1024 * 1024) {
+            return None;
+        }
+        let cwd = self.workdir(stage);
+        if cwd == "/" || !cwd.starts_with('/') {
+            return None;
+        }
+        let image = finish_image(
+            self.store.clone(),
+            self.opts.platform.clone(),
+            stage.config.clone(),
+            stage.history.clone(),
+            stage.layers.clone(),
+            BTreeMap::new(),
+        )
+        .ok()?;
+        Some(RuntimePrefix {
+            image,
+            cwd,
+            prepare,
+        })
+    }
+
     fn run_stages(&self, plan: &Plan) -> Result<(Vec<Option<StageState>>, StageState)> {
         let target = &plan.stages[plan.target];
         let prefix = plan.independent_prefix();
@@ -1046,6 +1176,13 @@ impl<'a> Engine<'a> {
                             &mut [],
                             plan,
                         )?;
+                        if self.opts.no_cache
+                            && let Some(run) = plan.stages[plan.target - 1].instructions.last()
+                            && plan.output_copies(plan.target - 1, run).is_some()
+                            && let Some(prefix) = self.runtime_prefix(&stage)
+                        {
+                            (prefix.prepare)(&prefix.image, &prefix.cwd, true);
+                        }
                         Ok::<_, BuildError>(stage)
                     })
                     .ok()
@@ -1097,6 +1234,7 @@ impl<'a> Engine<'a> {
             if let Some(last) = deferred {
                 let (producer, earlier) = stages.split_last_mut().expect("output stage");
                 let producer = producer.as_mut().expect("required output stage");
+                producer.runtime_prefix = self.runtime_prefix(&stage);
                 producer.output_parent =
                     Some(self.filesystem_key(
                         &stage,
@@ -1147,6 +1285,11 @@ impl<'a> Engine<'a> {
         let triggers = std::mem::take(&mut stage.onbuild);
         for instruction in triggers.iter().chain(instructions) {
             let started = std::time::Instant::now();
+            if !stage.pending.is_empty()
+                && matches!(instruction.keyword.as_str(), "run" | "workdir" | "add")
+            {
+                self.materialize_stage(stage)?;
+            }
             let result = self.execute_instruction(stage, instruction, stages, plan);
             if trace_enabled() {
                 trace(format!(
@@ -1184,10 +1327,14 @@ impl<'a> Engine<'a> {
         stages: &[Option<StageState>],
     ) -> Result<StageState> {
         let mut state = StageState {
+            local_copy: None,
             output_parent: None,
+            runtime_prefix: None,
             outputs: None,
             index: plan_stage.index,
             base_count: 0,
+            #[cfg(target_os = "linux")]
+            reusable_prefix: 0,
             base_reference: None,
             base_kind: CacheKind::Application,
             layers: Vec::new(),
@@ -1197,6 +1344,7 @@ impl<'a> Engine<'a> {
             cmd_set: false,
             onbuild: Vec::new(),
             tree: None,
+            pending: Vec::new(),
         };
         match &plan_stage.base {
             BaseSpec::Scratch => {
@@ -1694,18 +1842,116 @@ impl<'a> Engine<'a> {
     }
 
     fn filesystem_key(&self, stage: &StageState, input: Value) -> String {
+        self.ancestry_key(stage.ancestry(), input)
+    }
+
+    fn ancestry_key(&self, layers: Vec<&str>, input: Value) -> String {
         self.opts.compression.cache_key(&json!([
             self.opts.platform.to_string(),
             self.ids.uids,
             self.ids.gids,
-            stage.ancestry(),
+            layers,
             input,
         ]))
     }
 
+    // A previous destination receipt only predicts whether a tree will
+    // fit. Use the normal ordered walker, ignore rules, metadata and links.
+    // Any failed or oversized read is discarded and retried in order.
+    fn read_next_copy(
+        &self,
+        stage: &StageState,
+        layer: &Layer,
+        next: &Instruction,
+    ) -> Option<LocalCopy> {
+        if next.keyword != "copy"
+            || !next.heredocs.is_empty()
+            || next.args.trim_start().starts_with("--")
+            || next.args.trim_start().starts_with('[')
+        {
+            return None;
+        }
+        let args = dockerfile::expand_words(&next.args, &self.vars(stage)).ok()?;
+        let [source, dest] = args.as_slice() else {
+            return None;
+        };
+        if source.contains(['*', '?', '[']) {
+            return None;
+        }
+        let cwd = self.workdir(stage);
+        let joined = exec::join_image_path(&cwd, dest).ok()?;
+        let as_dir = dest.ends_with('/') || dest == "." || joined == cwd || joined == "/";
+        let mut ancestry = stage.ancestry();
+        ancestry.push(&layer.diff_id);
+        let key = self.ancestry_key(ancestry, json!(["copy-dest-v0", joined, as_dir]));
+        let (_, hints) = self.store.read_copy_destination(&key)?;
+        let size = hints
+            .first()?
+            .checkpoints
+            .len()
+            .checked_add(1)?
+            .checked_mul(128 * 1024)?;
+        if size > 8 * 1024 * 1024 {
+            return None;
+        }
+        let source = copy::expand_source(&self.context, source, false).ok()?;
+        let [file] = source.as_slice() else {
+            return None;
+        };
+        if !fs::symlink_metadata(self.context.join(&file.path))
+            .ok()?
+            .is_dir()
+        {
+            return None;
+        }
+        let path = joined.trim_start_matches('/');
+        copy::validate_image_dest(path).ok()?;
+        let mode = copy::CopyMode {
+            linked: false,
+            owner: None,
+            mode: None,
+            preserve_owner: false,
+            ignore: Some(&self.ignore),
+            exclude: None,
+        };
+        let mut bytes = vec![0; size];
+        let mut writer = TarWriter::new(std::io::Cursor::new(bytes.as_mut_slice()));
+        let mut emitted = 0;
+        copy::emit_source(
+            &mut writer,
+            &mut LinkTracker::for_copy(false),
+            &self.context,
+            &file.path,
+            &file.logical,
+            path,
+            &mode,
+            self.ids,
+            &mut emitted,
+            &mut None,
+        )
+        .ok()?;
+        if emitted == 0 {
+            return None;
+        }
+        let length = writer.finish().ok()?.position() as usize;
+        bytes.truncate(length);
+        Some(LocalCopy {
+            instruction: next.clone(),
+            source: file.path.clone(),
+            destination: path.to_owned(),
+            bytes,
+        })
+    }
+
     // A cached instruction can append its layer without unpacking any of
     // its ancestors. A later miss will materialize the full chain once.
-    fn reuse_step(&self, stage: &mut StageState, key: &str, keyword: &str) -> Result<bool> {
+    fn reuse_step(
+        &self,
+        stage: &mut StageState,
+        key: &str,
+        keyword: &str,
+        next: Option<&Instruction>,
+    ) -> Result<bool> {
         let Some(receipt) = self.store.read_step(key) else {
             return Ok(false);
         };
@@ -1714,11 +1960,40 @@ impl<'a> Engine<'a> {
             if layer.media_type != self.opts.compression.media_type() {
                 return Ok(false);
             }
-            if !self.store.verify_blob(&layer) {
+            let (valid, preview) = if let Some(next) = next
+                && layer.size >= 8 * 1024 * 1024
+                && stage.tree.is_none()
+                && roka_dns::enabled()
+            {
+                std::thread::scope(|scope| {
+                    let Ok(verify) = std::thread::Builder::new()
+                        .spawn_scoped(scope, || self.store.verify_blob(&layer))
+                    else {
+                        return (self.store.verify_blob(&layer), None);
+                    };
+                    let local = self.read_next_copy(stage, &layer, next);
+                    (
+                        verify
+                            .join()
+                            .unwrap_or_else(|_| self.store.verify_blob(&layer)),
+                        local,
+                    )
+                })
+            } else {
+                (self.store.verify_blob(&layer), None)
+            };
+            if !valid {
                 if layer.digest_hex().is_ok() {
                     let _ = fs::remove_file(self.store.blob_path(&layer.digest));
                 }
                 return Ok(false);
+            }
+            stage.local_copy = preview;
+            // Keep only a large, already verified RUN result. A COPY in a
+            // later stage frequently contains the same dependencies again.
+            #[cfg(target_os = "linux")]
+            if keyword == "run" && stage.tree.is_none() && layer.size >= 8 * 1024 * 1024 {
+                stage.reusable_prefix = stage.layers.len() + 1;
             }
             self.append_cached(stage, layer)?;
         }
@@ -1749,7 +2024,7 @@ impl<'a> Engine<'a> {
         let key = (!self.opts.no_cache && !stage.layers.is_empty())
             .then(|| self.filesystem_key(stage, json!(["workdir-v0", path, user_setting])));
         if let Some(key) = &key
-            && self.reuse_step(stage, key, "workdir")?
+            && self.reuse_step(stage, key, "workdir", None)?
         {
             stage.config.insert("WorkingDir".into(), json!(path));
             return Ok(());
@@ -1875,6 +2150,39 @@ impl<'a> Engine<'a> {
             || dest_raw == "./"
             || (!flags.link && joined == cwd)
             || joined == "/";
+        // Inspect the real parent once, before the first projected output.
+        // A sibling absent from this tree cannot resolve through a pending
+        // directory. Everything else gets the complete tree first.
+        let output = cfg!(target_os = "linux")
+            && stage.index == plan.target
+            && stage.base_count > 0
+            && !flags.link
+            && !is_add
+            && flags.chown.is_none()
+            && flags
+                .from
+                .as_deref()
+                .and_then(|name| plan.find_stage(name))
+                .and_then(|i| stages.get(i))
+                .and_then(Option::as_ref)
+                .is_some_and(|source| {
+                    self.opts.no_cache
+                        || matches!(source.outputs, Some(OutputCopies::Building { .. }))
+                })
+            && roka_dns::enabled();
+        if output && stage.tree.is_none() {
+            self.materialize_stage(stage)?;
+        }
+        let fresh = output && stage.fresh_child(&cwd, &joined);
+        let into_workdir = !stage.pending.is_empty()
+            && joined == cwd
+            && !flags.link
+            && flags.chown.is_none()
+            && flags.from.is_none()
+            && !is_add;
+        if !stage.pending.is_empty() && !fresh && !into_workdir {
+            self.materialize_stage(stage)?;
+        }
         // Only an earlier stage has immutable source layers. Always walk
         // local and named contexts using their current ignore rules.
         let copy_key = if !self.opts.no_cache
@@ -1911,7 +2219,7 @@ impl<'a> Engine<'a> {
             None
         };
         if let Some(key) = &copy_key
-            && self.reuse_step(stage, key, "copy")?
+            && self.reuse_step(stage, key, "copy", None)?
         {
             return Ok(());
         }
@@ -2031,7 +2339,25 @@ impl<'a> Engine<'a> {
         // A single local tree has unique paths and cannot collide with a
         // parent in an empty image. Keep only its compressed bytes until
         // RUN, a later merge or COPY --from needs to materialize the chain.
-        let direct = flags.link
+        // Only a single immutable source directory can be streamed into a
+        // missing child. An adjacent local file needs its own live stat and
+        // must still be read and hashed in full.
+        let defer = fresh
+            && matches!(copy_sources.as_slice(),[CopySource::File(file)] if fs::symlink_metadata(source_root.join(&file.path)).is_ok_and(|m|m.is_dir()));
+        let sibling = into_workdir
+            && single_local.is_some_and(|file| {
+                let Ok(name) = copy::filename_of(&file.path) else {
+                    return false;
+                };
+                !name.starts_with(".wh.")
+                    && stage.fresh_child(&cwd, &format!("{}/{}", cwd.trim_end_matches('/'), name))
+                    && fs::symlink_metadata(source_root.join(&file.path)).is_ok_and(|m| !m.is_dir())
+            });
+        if into_workdir && !sibling {
+            self.materialize_stage(stage)?;
+        }
+        let direct = defer
+            || flags.link
             || (single_local.is_some()
                 && flags.from.is_none()
                 && stage.layers.is_empty()
@@ -2049,13 +2375,20 @@ impl<'a> Engine<'a> {
         let track_prefixes = destination.key.is_some()
             && ((local_copy && (overlapping || source.as_ref().is_some_and(fs::Metadata::is_dir)))
                 || flags.from.is_some());
+        let local = stage.local_copy.take().filter(|copy| {
+            &copy.instruction == instruction
+                && copy.destination == *base_rel
+                && single_local.is_some_and(|f| copy.source == f.path)
+                && source.as_ref().is_some_and(fs::Metadata::is_dir)
+        });
         let emit = |probe: bool| -> Result<_> {
-            let mut builder = TarWriter::new(CopyWriter::new(
-                target,
-                probe,
-                track_prefixes,
-                &destination.previous,
-            )?);
+            let mut stream = CopyWriter::new(target, probe, track_prefixes, &destination.previous)?;
+            if let Some(copy) = &local {
+                use std::io::Write;
+                stream.write_all(&copy.bytes)?;
+                return Ok(stream);
+            }
+            let mut builder = TarWriter::new(stream);
             let mut links = LinkTracker::for_copy(overlapping);
             let mut emitted = 0usize;
             let sparse = flags.link
@@ -2106,6 +2439,11 @@ impl<'a> Engine<'a> {
                 let meta = fs::symlink_metadata(&source_path)
                     .map_err(|e| BuildError::new(format!("inspect COPY source /{rel}: {e}")))?;
                 let is_dir = meta.is_dir();
+                if sibling && is_dir {
+                    return Err(BuildError::new(
+                        "COPY source changed to a directory while reading it",
+                    ));
+                }
                 let dest_rel = if is_dir || rel.is_empty() {
                     base_rel.clone()
                 } else if as_dir {
@@ -2191,7 +2529,7 @@ impl<'a> Engine<'a> {
         if let Some(key) = &compressed
             && let Some(layer) = self.store.cached_copy(key, &diff_id, self.opts.compression)
         {
-            self.append_cached(stage, layer)?;
+            self.append_copy(stage, layer, defer.then_some(&joined))?;
             if let Some(key) = &copy_key {
                 self.store
                     .write_step(key, stage.layers.last(), CacheKind::Application)?;
@@ -2209,14 +2547,18 @@ impl<'a> Engine<'a> {
         let validated = validation
             .as_ref()
             .is_some_and(|key| self.store.read_step(key) == Some(None));
-        if !validated && !direct {
+        if !validated && !direct && !sibling {
             self.materialize_stage(stage)?;
         }
         let data = scratch.materialize(&diff_id, || emit(false))?;
         drop(heredoc_temp);
         match data {
             CopyData::Compressed(encoder) => {
-                self.append_cached(stage, self.store.finish_layer(*encoder, &diff_id)?)?;
+                self.append_copy(
+                    stage,
+                    self.store.finish_layer(*encoder, &diff_id)?,
+                    defer.then_some(&joined),
+                )?;
             }
             CopyData::Tar(SpooledData::InMemory(bytes)) => {
                 self.append_tar(stage, &diff_id, bytes)?
@@ -2280,7 +2622,9 @@ impl<'a> Engine<'a> {
                 previous: Vec::new(),
             });
         }
-        self.materialize_stage(stage)?;
+        if stage.tree.is_none() {
+            self.materialize_stage(stage)?;
+        }
         let root = &stage.tree.as_ref().expect("materialized").root;
         let resolved = copy::resolve_path_below(root, rel, true, true)?.unwrap_or_default();
         let was_dir = *as_dir;
@@ -2429,7 +2773,11 @@ impl<'a> Engine<'a> {
     }
 
     fn materialize_stage(&self, stage: &mut StageState) -> Result<()> {
-        if stage.tree.is_some() {
+        if let Some(tree) = &mut stage.tree {
+            for (i, _) in stage.pending.drain(..) {
+                tree.snapshot = None;
+                unpack::unpack_blob(&self.store, &stage.layers[i], &tree.root, self.ids, false)?;
+            }
             return Ok(());
         }
         let dir = self
@@ -2447,6 +2795,21 @@ impl<'a> Engine<'a> {
             match base {
                 ExtractedBase::Private(path) => (StageTree::plain(path), stage.base_count),
                 ExtractedBase::Shared(lower) => {
+                    #[cfg(target_os = "linux")]
+                    if self.overlay
+                        && !self.opts.no_cache
+                        && self.deferred.is_none()
+                        && stage.reusable_prefix == stage.layers.len()
+                        && roka_dns::enabled()
+                        && !self
+                            .workspace_path
+                            .to_string_lossy()
+                            .contains([',', ':', '\\'])
+                        && let Some(tree) = self.dependency_tree(stage, &lower)?
+                    {
+                        stage.tree = Some(tree);
+                        return Ok(());
+                    }
                     let tree = self.writable_base(stage.index, &lower, &dir)?;
                     match tree {
                         Some(tree) => (tree, stage.base_count),
@@ -2466,6 +2829,69 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    // Only replay authenticated local layers here. No RUN has a writable
+    // mount of the cached tree. Keep the changes separate from the base,
+    // then stack both as read-only lowers beneath a fresh writable upper.
+    #[cfg(target_os = "linux")]
+    fn dependency_tree(&self, stage: &StageState, lower: &Path) -> Result<Option<StageTree>> {
+        let key = Store::json_cache_key(&json!([
+            "overlay-delta-v2",
+            self.ids.uids,
+            self.ids.gids,
+            stage.base_count,
+            stage.layers.iter().map(|l| &l.digest).collect::<Vec<_>>(),
+        ]));
+        let delta = self.store.lower_path(&key);
+        let _lock = self.store.lock_entry("lower", &key)?;
+        self.store.pin(&delta)?;
+        let groups = if delta.is_dir() {
+            let Some((_, groups)) = self.store.inspect_delta(&delta) else {
+                return Ok(None);
+            };
+            self.store
+                .touch_lower_usage(&key, CacheKind::Application, None);
+            groups
+        } else {
+            let base = self
+                .workspace_path
+                .join(format!("stage-{}-replay", stage.index));
+            let Some(mut tree) = StageTree::overlay(&base, lower, None)? else {
+                return Ok(None);
+            };
+            for layer in &stage.layers[stage.base_count..] {
+                unpack::unpack_blob(&self.store, layer, &tree.root, self.ids, false)?;
+            }
+            let upper = base.join("upper");
+            let Some((bytes, groups)) = self.store.inspect_delta(&upper) else {
+                return Ok(Some(tree));
+            };
+            let Ok(path) = CString::new(tree.root.as_os_str().as_bytes()) else {
+                return Ok(Some(tree));
+            };
+            // A lazy detach is insufficient when publishing a new lower.
+            if unsafe { libc::umount2(path.as_ptr(), 0) } != 0 {
+                return Ok(Some(tree));
+            }
+            tree.mount = None;
+            if self.store.publish_delta(&key, &upper, bytes).is_err() {
+                return Ok(None);
+            }
+            trace("sealed dependency changes");
+            groups
+        };
+        let base = self
+            .workspace_path
+            .join(format!("stage-{}-stack", stage.index));
+        let Some(tree) = StageTree::overlay(&base, lower, Some(&delta))? else {
+            return Ok(None);
+        };
+        if restore_links(&tree.root, &groups).is_err() {
+            return Ok(None);
+        }
+        trace("mounted cached dependencies");
+        Ok(Some(tree))
+    }
+
     fn writable_base(&self, index: usize, lower: &Path, dir: &Path) -> Result<Option<StageTree>> {
         #[cfg(target_os = "linux")]
         {
@@ -2476,7 +2902,7 @@ impl<'a> Engine<'a> {
                     .contains([',', ':', '\\'])
             {
                 let base = self.workspace_path.join(format!("stage-{index}-overlay"));
-                if let Some(tree) = StageTree::overlay(&base, lower)? {
+                if let Some(tree) = StageTree::overlay(&base, lower, None)? {
                     trace("mounted cached base");
                     return Ok(Some(tree));
                 }
@@ -2559,6 +2985,21 @@ impl<'a> Engine<'a> {
         }
         stage.layers.push(layer);
         Ok(())
+    }
+
+    fn append_copy(
+        &self,
+        stage: &mut StageState,
+        layer: Layer,
+        missing: Option<&str>,
+    ) -> Result<()> {
+        if let Some(path) = missing {
+            stage.pending.push((stage.layers.len(), path.to_owned()));
+            stage.layers.push(layer);
+            trace("kept independent output compressed");
+            return Ok(());
+        }
+        self.append_cached(stage, layer)
     }
 
     fn append_cached(&self, stage: &mut StageState, layer: Layer) -> Result<()> {
@@ -2728,7 +3169,16 @@ impl<'a> Engine<'a> {
             .map(|key| self.store.lock_entry("run", key))
             .transpose()?;
         if let Some(key) = &cache_key
-            && self.reuse_step(stage, key, "run")?
+            && self.reuse_step(
+                stage,
+                key,
+                "run",
+                plan.stages[stage.index]
+                    .instructions
+                    .windows(2)
+                    .find(|w| &w[0] == instruction && w[1].keyword == "copy")
+                    .map(|w| &w[1]),
+            )?
         {
             return Ok(());
         }
@@ -2791,7 +3241,7 @@ impl<'a> Engine<'a> {
         let run_started = std::time::Instant::now();
         let timeout = (self.opts.run_timeout_secs != 0)
             .then(|| std::time::Duration::from_secs(self.opts.run_timeout_secs));
-        let result = exec::run_isolated_as(exec::RunStep {
+        let step = exec::RunStep {
             cancelled: &self.cancelled,
             root: &tree_root,
             cwd: &cwd,
@@ -2802,7 +3252,21 @@ impl<'a> Engine<'a> {
             user: run_user,
             capture_path: capture.as_ref().map(|file| file.path()),
             timeout,
-        });
+        };
+        // Wait for the output receipt miss before starting any admission.
+        // The worker cannot outlive the command or its pinned inputs.
+        let result = if stage.outputs.is_some()
+            && let Some(prefix) = stage.runtime_prefix.take()
+        {
+            std::thread::scope(|scope| {
+                let _worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    (prefix.prepare)(&prefix.image, &prefix.cwd, false)
+                });
+                exec::run_isolated_as(step)
+            })
+        } else {
+            exec::run_isolated_as(step)
+        };
         trace(format!("run command {:?}", run_started.elapsed()));
         drop(keeps);
         if let Err(error) = result {
@@ -3998,10 +4462,20 @@ fn command_preview(argv: &[String]) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn mount_overlay(lower: &Path, upper: &Path, work: &Path, merged: &Path) -> bool {
+fn mount_overlay(
+    lower: &Path,
+    delta: Option<&Path>,
+    upper: &Path,
+    work: &Path,
+    merged: &Path,
+) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let mut base = Vec::new();
     base.extend_from_slice(b"lowerdir=");
+    if let Some(delta) = delta {
+        base.extend_from_slice(delta.as_os_str().as_bytes());
+        base.push(b':');
+    }
     base.extend_from_slice(lower.as_os_str().as_bytes());
     base.extend_from_slice(b",upperdir=");
     base.extend_from_slice(upper.as_os_str().as_bytes());
@@ -4011,7 +4485,12 @@ fn mount_overlay(lower: &Path, upper: &Path, work: &Path, merged: &Path) -> bool
     let Some(target) = target else {
         return false;
     };
-    for suffix in [&b",userxattr"[..], &b""[..]] {
+    let modes: &[&[u8]] = if delta.is_some() {
+        &[b",userxattr,index=off,metacopy=off,redirect_dir=nofollow"]
+    } else {
+        &[b",userxattr", b""]
+    };
+    for suffix in modes {
         let mut opts = base.clone();
         opts.extend_from_slice(suffix);
         let Ok(opts_c) = CString::new(opts) else {
@@ -4051,6 +4530,48 @@ mod tests {
             &[Platform::host()],
             &destination,
         ));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn dependency_links_stay_private_and_survive_cache_collection() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path().join("store"))?;
+        let active = store.clone().begin_build()?;
+        let upper = tmp.path().join("upper");
+        fs::create_dir_all(upper.join("dir"))?;
+        fs::write(upper.join("a"), b"initial")?;
+        fs::hard_link(upper.join("a"), upper.join("dir/b"))?;
+        fs::hard_link(upper.join("a"), tmp.path().join("outside"))?;
+        assert!(active.inspect_delta(&upper).is_none());
+        fs::remove_file(tmp.path().join("outside"))?;
+        let (bytes, groups) = active.inspect_delta(&upper).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 2);
+        let lower = active.lower_path("deps");
+        active.pin(&lower)?;
+        active.publish_delta("deps", &upper, bytes)?;
+        store.maintenance(0)?;
+        assert_eq!(active.inspect_delta(&lower).unwrap().0, bytes);
+
+        let private = tmp.path().join("private");
+        fs::create_dir_all(private.join("dir"))?;
+        for name in ["a", "dir/b"] {
+            fs::copy(lower.join(name), private.join(name))?;
+        }
+        let times = |name: &str| private.join(name).metadata().unwrap().modified().unwrap();
+        let before = (times(""), times("dir"));
+        restore_links(&private, &groups)?;
+        assert_eq!(before, (times(""), times("dir")));
+        assert_eq!(private.join("a").metadata()?.nlink(), 2);
+        fs::write(private.join("dir/b"), b"edited")?;
+        assert_eq!(fs::read(private.join("a"))?, b"edited");
+        assert_eq!(fs::read(lower.join("a"))?, b"initial");
+        drop(active);
+        store.maintenance(0)?;
+        assert!(!lower.exists());
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -4120,6 +4641,177 @@ mod tests {
             let tree = stage.tree.as_ref().unwrap();
             assert_eq!(fs::read(tree.root.join("app/file"))?, fs::read(&input)?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn directory_preview_uses_live_bytes_and_rejects_bad_size_hints() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let context = dir.path().join("context");
+        fs::create_dir_all(context.join("src"))?;
+        let input = context.join("src/file");
+        fs::write(&input, vec![1; 256 * 1024])?;
+        fs::hard_link(&input, context.join("src/linked"))?;
+        std::os::unix::fs::symlink("file", context.join("src/symlink"))?;
+        let opts = BuildOptions::new(&context);
+        let plan = Plan::parse(dockerfile::parse("FROM scratch\nCOPY src /out\n")?, &opts)?;
+        let store = Store::new(dir.path().join("store"))?.begin_build()?;
+        let workspace = store.workdir()?;
+        let engine = Engine {
+            cancelled: AtomicBool::new(false),
+            opts: &opts,
+            store,
+            workspace_path: workspace.path().to_path_buf(),
+            context,
+            ignore: IgnoreRules::default(),
+            ids: IdMap2::detect(),
+            overlay: false,
+            bases: HashMap::new(),
+            deferred: None,
+            named_contexts: HashMap::new(),
+        };
+        let instruction = &plan.stages[0].instructions[0];
+        let stage = engine.initial_stage(&plan.stages[0], &[])?;
+        let mut ordinary = engine.initial_stage(&plan.stages[0], &[])?;
+        engine.execute_instruction(&mut ordinary, instruction, &mut [], &plan)?;
+        let layer = &ordinary.layers[0];
+        assert!(engine.read_next_copy(&stage, layer, instruction).is_none());
+        let key = engine.ancestry_key(vec![&layer.diff_id], json!(["copy-dest-v0", "/out", false]));
+        let set_hint = |n| {
+            engine.store.write_copy_destination(
+                &key,
+                vec![CopyHint {
+                    digest: layer.digest.clone(),
+                    checkpoints: vec![0; n],
+                }],
+            )
+        };
+        set_hint(1)?;
+        assert!(engine.read_next_copy(&stage, layer, instruction).is_none());
+        set_hint(3)?;
+        let read = || {
+            engine
+                .read_next_copy(&stage, layer, instruction)
+                .unwrap()
+                .bytes
+        };
+        let initial = read();
+        assert_eq!(
+            format!("sha256:{}", crate::store::sha256_hex(&initial)),
+            layer.diff_id
+        );
+        let stamp = input.metadata()?.modified()?;
+        fs::write(&input, vec![2; 256 * 1024])?;
+        File::open(&input)?.set_modified(stamp)?;
+        let changed = read();
+        assert_ne!(changed, initial);
+        let mut clean = engine.initial_stage(&plan.stages[0], &[])?;
+        engine.execute_instruction(&mut clean, instruction, &mut [], &plan)?;
+        assert_eq!(
+            format!("sha256:{}", crate::store::sha256_hex(&changed)),
+            clean.layers[0].diff_id
+        );
+        set_hint(64)?;
+        assert!(engine.read_next_copy(&stage, layer, instruction).is_none());
+        set_hint(3)?;
+        for args in [
+            "--chown=1 src /out",
+            "src/* /out",
+            "src src /out",
+            "--link src /out",
+        ] {
+            let instruction = dockerfile::parse(&format!("COPY {args}\n"))?.pop().unwrap();
+            assert!(engine.read_next_copy(&stage, layer, &instruction).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_siblings_flush_before_a_merge() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let context = dir.path().join("context");
+        fs::create_dir_all(context.join("src"))?;
+        fs::write(context.join("src/value"), "from-stage")?;
+        fs::write(context.join("local"), "from-context")?;
+        let opts = BuildOptions::new(&context);
+        let plan = Plan::parse(
+            dockerfile::parse(
+                "FROM scratch\nWORKDIR /out\nCOPY src /out/tree\nCOPY local /out/tree/\n",
+            )?,
+            &opts,
+        )?;
+        let store = Store::new(dir.path().join("store"))?.begin_build()?;
+        let workspace = store.workdir()?;
+        let engine = Engine {
+            cancelled: AtomicBool::new(false),
+            opts: &opts,
+            store,
+            workspace_path: workspace.path().to_path_buf(),
+            context,
+            ignore: IgnoreRules::default(),
+            ids: IdMap2::detect(),
+            overlay: false,
+            bases: HashMap::new(),
+            deferred: None,
+            named_contexts: HashMap::new(),
+        };
+        let mut stage = engine.initial_stage(&plan.stages[0], &[])?;
+        let instructions = &plan.stages[0].instructions;
+        engine.execute_instruction(&mut stage, &instructions[0], &mut [], &plan)?;
+        let root = stage.tree.as_ref().unwrap().root.clone();
+        std::os::unix::fs::symlink("/out", root.join("alias"))?;
+        std::os::unix::fs::symlink("absent", root.join("out/link"))?;
+        assert!(stage.fresh_child("/out", "/out/tree"));
+        for (cwd, target) in [
+            ("/out", "/out/link"),
+            ("/alias", "/alias/child"),
+            ("/out", "/out/dir/child"),
+            ("/out", "/other"),
+        ] {
+            assert!(!stage.fresh_child(cwd, target));
+        }
+        let mut source = engine.initial_stage(&plan.stages[0], &[])?;
+        engine.execute_instruction(&mut source, &instructions[1], &mut [], &plan)?;
+        engine.append_copy(&mut stage, source.layers.pop().unwrap(), Some("/out/tree"))?;
+        assert!(!stage.fresh_child("/out", "/out/tree"));
+        assert!(stage.fresh_child("/out", "/out/other"));
+        assert!(!root.join("out/tree").exists());
+        engine.execute_instruction(&mut stage, &instructions[2], &mut [], &plan)?;
+        assert!(stage.pending.is_empty());
+        assert_eq!(fs::read(root.join("out/tree/value"))?, b"from-stage");
+        assert_eq!(fs::read(root.join("out/tree/local"))?, b"from-context");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restore_dependency_links_preserves_parent_time_and_rejects_partial_sets() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("store"))?;
+        let root = dir.path().join("upper");
+        fs::create_dir_all(root.join("sub"))?;
+        let first = root.join("first");
+        let second = root.join("sub/second");
+        fs::write(&first, "v1")?;
+        fs::hard_link(&first, &second)?;
+        let (_, groups) = store.inspect_delta(&root).unwrap();
+        assert_eq!(groups.len(), 1);
+        fs::hard_link(&first, dir.path().join("outside"))?;
+        assert!(store.inspect_delta(&root).is_none());
+        fs::remove_file(dir.path().join("outside"))?;
+        fs::remove_file(&second)?;
+        fs::write(&second, "v1")?;
+        let stamp = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(42);
+        for parent in [&root, &root.join("sub")] {
+            File::open(parent)?.set_modified(stamp)?;
+        }
+        restore_links(&root, &groups)?;
+        assert_eq!(first.metadata()?.ino(), second.metadata()?.ino());
+        assert_eq!(root.metadata()?.modified()?, stamp);
+        assert_eq!(root.join("sub").metadata()?.modified()?, stamp);
+        fs::write(&first, "v2")?;
+        assert_eq!(fs::read(&second)?, b"v2");
         Ok(())
     }
 

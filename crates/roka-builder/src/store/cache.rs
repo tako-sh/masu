@@ -461,6 +461,34 @@ impl Store {
         Ok(true)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn inspect_delta(&self, path: &Path) -> Option<(u64, Vec<Vec<PathBuf>>)> {
+        use std::os::unix::fs::MetadataExt;
+        let mut groups = HashMap::new();
+        let bytes = super::measure_tree(path, |file, meta| {
+            groups
+                .entry((meta.dev(), meta.ino(), meta.nlink()))
+                .or_insert_with(Vec::new)
+                .push(file.strip_prefix(path).unwrap().to_owned());
+        })
+        .ok()?;
+        if bytes > budget() / 5
+            || free_disk_bytes(path)
+                .is_none_or(|free| free < bytes.saturating_add(min_free_bytes()))
+            || groups.iter().any(|((_, _, n), v)| *n != v.len() as u64)
+        {
+            return None;
+        }
+        Some((bytes, groups.into_values().collect()))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn publish_delta(&self, key: &str, path: &Path, bytes: u64) -> Result<()> {
+        fs::rename(path, self.lower_path(key))?;
+        self.touch_lower_usage(key, CacheKind::Application, Some(bytes));
+        Ok(())
+    }
+
     pub(crate) fn touch_lower_usage(&self, key: &str, kind: CacheKind, bytes: Option<u64>) {
         // A tree is disposable even when its compressed layers are valuable.
         let kind = match kind {

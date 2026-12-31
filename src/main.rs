@@ -25,7 +25,9 @@ use std::process::ExitCode;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn main() -> ExitCode {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "guest"))]
+    roka_builder::enable_guest_helper(build::prepare_runtime);
+    #[cfg(all(target_os = "linux", not(feature = "guest")))]
     roka_builder::enable_namespace_helper();
     #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "guest")))]
     if let Some(result) = machine::internal() {

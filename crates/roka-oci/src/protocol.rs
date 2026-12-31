@@ -84,6 +84,7 @@ pub(crate) enum Request {
     ForwardPort(u16),
     Import(PathBuf, String),
     ImportLayout(PathBuf, String, String),
+    Prestage(PathBuf, String, String, bool),
     ReuseImage(String, Option<String>),
     Pull(String, Option<String>),
     Tag(String, String),

@@ -510,6 +510,10 @@ fn allocated(meta: &fs::Metadata) -> u64 {
 }
 
 fn tree_size(path: &Path) -> io::Result<u64> {
+    measure_tree(path, |_, _| {})
+}
+
+fn measure_tree(path: &Path, mut linked: impl FnMut(&Path, &fs::Metadata)) -> io::Result<u64> {
     use std::collections::HashSet;
     use std::os::unix::fs::MetadataExt;
     let mut seen = HashSet::new();
@@ -521,8 +525,13 @@ fn tree_size(path: &Path) -> io::Result<u64> {
             for entry in fs::read_dir(path)? {
                 pending.push(entry?.path());
             }
-        } else if meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino())) {
-            continue;
+        } else if meta.nlink() > 1 {
+            if meta.is_file() {
+                linked(&path, &meta);
+            }
+            if !seen.insert((meta.dev(), meta.ino())) {
+                continue;
+            }
         }
         total = total.saturating_add(allocated(&meta));
     }
