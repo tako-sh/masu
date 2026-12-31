@@ -10,26 +10,29 @@
 <rect x="306" y="232" width="300.00" height="18" fill="#453749" rx="3"/>
 <rect x="306" y="232" width="163.79" height="18" fill="#a4dfce" rx="3"/>
 <text x="306" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">173.2</text>
+<text x="606" y="210" font-size="40" font-weight="600" text-anchor="end" fill="#a4dfce">1×</text>
 <rect x="306" y="385" width="300.00" height="18" fill="#453749" rx="3"/>
 <rect x="306" y="385" width="300.00" height="18" fill="#f39885" rx="3"/>
-<text x="306" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">317.1</text>
-<text x="606" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">1.8×</text>
+<text x="306" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#f39885">317.1</text>
+<text x="606" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#f39885">1.8×</text>
 <text x="660" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">10 containers</text>
 <rect x="660" y="232" width="300.00" height="18" fill="#453749" rx="3"/>
 <rect x="660" y="232" width="167.83" height="18" fill="#a4dfce" rx="3"/>
 <text x="660" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">176.2</text>
+<text x="960" y="210" font-size="40" font-weight="600" text-anchor="end" fill="#a4dfce">1×</text>
 <rect x="660" y="385" width="300.00" height="18" fill="#453749" rx="3"/>
 <rect x="660" y="385" width="300.00" height="18" fill="#f39885" rx="3"/>
-<text x="660" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">314.9</text>
-<text x="960" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">1.8×</text>
+<text x="660" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#f39885">314.9</text>
+<text x="960" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#f39885">1.8×</text>
 <text x="1014" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">50 containers</text>
 <rect x="1014" y="232" width="300.00" height="18" fill="#453749" rx="3"/>
 <rect x="1014" y="232" width="174.08" height="18" fill="#a4dfce" rx="3"/>
 <text x="1014" y="210" font-size="46" font-weight="600" text-anchor="start" fill="#a4dfce">204.4</text>
+<text x="1314" y="210" font-size="40" font-weight="600" text-anchor="end" fill="#a4dfce">1×</text>
 <rect x="1014" y="385" width="300.00" height="18" fill="#453749" rx="3"/>
 <rect x="1014" y="385" width="300.00" height="18" fill="#f39885" rx="3"/>
-<text x="1014" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#fff4ea">352.2</text>
-<text x="1314" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#c9bdd4">1.7×</text>
+<text x="1014" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#f39885">352.2</text>
+<text x="1314" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#f39885">1.7×</text>
 <text x="39" y="512" font-size="39" font-weight="400" text-anchor="start" fill="#c9bdd4">Container visible memory in MiB</text>
 <text x="1329" y="512" font-size="39" font-weight="400" text-anchor="end" fill="#c9bdd4">Lower is better · Ratios vs Roka</text>
 </svg>
