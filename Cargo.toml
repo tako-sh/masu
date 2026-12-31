@@ -3,15 +3,15 @@ resolver = "3"
 members = ["crates/roka-builder", "crates/roka-dns", "crates/roka-oci", "crates/roka-run"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/tako-sh/roka"
 
 [workspace.dependencies]
-roka-dns = { path = "crates/roka-dns", version = "=0.1.0" }
-roka-oci = { path = "crates/roka-oci", version = "=0.1.0" }
-roka-builder = { path = "crates/roka-builder", version = "=0.1.0" }
+roka-dns = { path = "crates/roka-dns", version = "=0.1.1" }
+roka-oci = { path = "crates/roka-oci", version = "=0.1.1" }
+roka-builder = { path = "crates/roka-builder", version = "=0.1.1" }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
