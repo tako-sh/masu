@@ -53,11 +53,10 @@ def chart(columns, footer, detail, mobile):
             else:
                 bar(x, y - 38, length, 48, color)
                 label_x = round(x + length + 18)
-            text(label_x, y, f"{value:.1f}", WHITE if i else MINT, 46 if mobile else 37)
-            if i:
-                ratio = f"{value/values[0]:.1f}".removesuffix(".0")
-                text(x + (300 if mobile else 562), y, ratio + "×", MUTED,
-                     40 if mobile else 35, anchor="end")
+            text(label_x, y, f"{value:.1f}", color, 46 if mobile else 37)
+            ratio = "1" if i == 0 else f"{value/values[0]:.1f}".removesuffix(".0")
+            text(x + (300 if mobile else 562), y, ratio + "×", color,
+                 40 if mobile else 35, anchor="end")
 
     text(pad, height - 46, footer, MUTED, 39 if mobile else 32, 400)
     text(width - pad, height - 46, "Lower is better · Ratios vs Roka" if mobile else detail,
