@@ -77,17 +77,11 @@ def refresh(data):
         raise ValueError("Expected a complete macOS benchmark comparison")
     times = data["comparison"]["timing_ms"]
     memory = data["comparison"]["container_visible_used_mib"]
-    suffix = "_fresh_mtime" if "cached_copy_4096_files_fresh_mtime" in times else ""
     speed = [
         ("First output", pair(times, "first_byte")),
         ("run --rm", pair(times, "run_rm")),
         ("exec", pair(times, "exec")),
         ("Four parallel runs", pair(times, "burst_4")),
-    ]
-    copy = [
-        ("Cached COPY · 4 MiB file", pair(times, "cached_copy_4mib")),
-        ("Cached COPY · 4,096 files", pair(times, "cached_copy_4096_files" + suffix)),
-        ("Edit one of 4,096 files", pair(times, "edited_copy_4096_files" + suffix)),
     ]
     ram = [
         (f"{count} container" + ("" if count == "1" else "s"), pair(memory, count))
@@ -95,7 +89,6 @@ def refresh(data):
     ]
     for name, columns, footer, detail in [
         ("speed", speed, "Warm median in ms", "20 samples per engine · Apple M1"),
-        ("copy", copy, "Warm median in ms", "20 samples per engine · Apple M1"),
         ("memory", ram, "Container visible memory in MiB", "Median of 5 readings · Apple M1"),
     ]:
         for suffix, mobile in (("", False), ("-mobile", True)):

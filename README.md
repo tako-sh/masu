@@ -42,11 +42,6 @@ Apple M1 · 20 warm trials · median latency in milliseconds
   <img src="assets/benchmark-macos-speed.svg" alt="Warm startup, run --rm, exec and four parallel runs latency for Roka and OrbStack on Apple M1" width="100%">
 </picture>
 
-<picture>
-  <source media="(max-width: 700px)" srcset="assets/benchmark-macos-copy-mobile.svg">
-  <img src="assets/benchmark-macos-copy.svg" alt="Cached COPY and edited 4,096-file build latency for Roka and OrbStack on Apple M1" width="100%">
-</picture>
-
 Both engines used the same Alpine image. VM boot and image pulls are excluded. [Setup, memory and validation](macos/README.md#m1-results) · [Run it yourself](macos/README.md#compare-with-orbstack)
 
 ## Build from Rust
