@@ -606,6 +606,24 @@ fn output_tail(file: &File) -> std::io::Result<String> {
     Ok(String::new())
 }
 
+// Read the completed spool without sharing its seek position with the
+// compressor. File::try_clone would share the offset on Unix.
+#[cfg(target_os = "linux")]
+struct TarReader<'a> {
+    file: &'a File,
+    offset: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl std::io::Read for TarReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        let n = self.file.read_at(buf, self.offset)?;
+        self.offset += n as u64;
+        Ok(n)
+    }
+}
+
 struct StageTree {
     root: PathBuf,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -2205,7 +2223,7 @@ impl<'a> Engine<'a> {
             }
             CopyData::Tar(SpooledData::OnDisk(file)) => {
                 file.sync_data()?;
-                self.append_tar(stage, &diff_id, file)?;
+                self.append_spool(stage, &diff_id, file)?;
             }
         }
         for key in copy_key.iter().chain(&compressed) {
@@ -2482,6 +2500,47 @@ impl<'a> Engine<'a> {
             }
         }
         Ok(None)
+    }
+
+    // A spilled COPY already has an immutable, seekable tar. Overlap the
+    // private merge with compression, and commit only after both succeed.
+    fn append_spool(&self, stage: &mut StageState, diff_id: &str, file: File) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(tree) = &stage.tree
+            && roka_dns::enabled()
+        {
+            use std::io::Seek;
+            let mut source = &file;
+            source.rewind()?;
+            let reader = TarReader {
+                file: &file,
+                offset: 0,
+            };
+            let root = &tree.root;
+            let ids = self.ids;
+            let layer = std::thread::scope(|scope| -> Result<Option<Layer>> {
+                let Ok(worker) = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || unpack::unpack_raw_tar(reader, root, ids))
+                else {
+                    return Ok(None);
+                };
+                let result = self.store.store_layer_from_reader(
+                    std::io::BufReader::with_capacity(128 * 1024, source),
+                    diff_id,
+                    self.opts.compression,
+                );
+                let merged = worker.join();
+                // Keep compression errors first, as in the serial path.
+                let layer = result?;
+                merged.map_err(|_| BuildError::new("COPY merge panicked"))??;
+                Ok(Some(layer))
+            })?;
+            if let Some(layer) = layer {
+                stage.layers.push(layer);
+                return Ok(());
+            }
+        }
+        self.append_tar(stage, diff_id, file)
     }
 
     fn append_tar(
@@ -3992,6 +4051,33 @@ mod tests {
             &[Platform::host()],
             &destination,
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn large_copy_readers_do_not_share_offsets() -> Result<()> {
+        use std::io::{Read, Seek, Write};
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"abcdefgh")?;
+        file.rewind()?;
+        let mut merge = TarReader {
+            file: &file,
+            offset: 0,
+        };
+        let mut compressed = &file;
+        let mut buf = [0; 3];
+        compressed.read_exact(&mut buf)?;
+        assert_eq!(buf, *b"abc");
+        merge.read_exact(&mut buf)?;
+        assert_eq!(buf, *b"abc");
+        merge.read_exact(&mut buf)?;
+        assert_eq!(buf, *b"def");
+        compressed.read_exact(&mut buf)?;
+        assert_eq!(buf, *b"def");
+        let mut rest = Vec::new();
+        merge.read_to_end(&mut rest)?;
+        assert_eq!(rest, b"gh");
+        Ok(())
     }
 
     #[test]
