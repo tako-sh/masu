@@ -42,8 +42,9 @@ else
     grep -q '^nameserver ' /etc/resolv.conf
     as_user timeout 90 roka build /mnt/roka/alpine -t registry-probe
     as_user roka run --rm registry-probe cat /hello | grep -Fx 'hello from the Mac'
+    # Drain every answer so the runtime can finish writing under pipefail.
     as_user roka run --rm registry-probe /bin/busybox nslookup registry-1.docker.io |
-        grep -q 'Non-authoritative answer'
+        grep -F 'Non-authoritative answer' >/dev/null
     as_user roka build /mnt/roka/project -t probe > /home/roka/image-id
     as_user roka run --rm probe | grep -E '^[0-9]+$'
     echo ROKA_SMOKE_OK
