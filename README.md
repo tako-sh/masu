@@ -44,7 +44,7 @@ roka run --rm -p 8080:80 app
 
 ## Performance
 
-The charts show medians with Roka as the 1× baseline. Lower is better. [Compare all engines](benchmarks/README.md)
+The charts show medians with Roka as the 1× baseline. Lower is better. [Compare all engines](benchmarks/README.md) · [Roka on Bencher](https://bencher.dev/perf/roka)
 
 ### Linux
 

@@ -59,6 +59,7 @@ jq 'del(.machines)' "$report" > "benchmarks/results/linux-amd64-$(jq -r '.commit
 | --- | --- |
 | `check` | Boot one VM, start all three engines and run the same probe in each. |
 | `all` | Run three timing VMs and three memory VMs per engine. Each of the 12 jobs starts from a fresh image. |
+| `resume` | Check a previously submitted job by UUID and show its output without starting another job. |
 | `copy` (default) | Run the separate [offline COPY benchmark](builder.py) on the existing COPY testbed. |
 
 Use **Actions → Bencher → Run workflow** with the same spec for `check` and `all`. The workflow needs the `BENCHER_API_KEY` secret in the `benchmarks` environment and a claimed project with artifact storage.

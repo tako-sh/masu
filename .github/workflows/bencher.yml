@@ -6,12 +6,15 @@ on:
       suite:
         description: Workload to queue on Bencher hardware
         type: choice
-        options: [copy, check, all]
+        options: [copy, check, all, resume]
         default: copy
       spec:
         description: Bencher x86-64 microVM spec for check or all (test with check first)
         type: string
         default: intel-v1
+      job_uuid:
+        description: Existing Bencher job UUID (resume only)
+        type: string
 
 permissions:
   contents: read
@@ -35,6 +38,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Retrieve the tested Linux package for this commit
+        if: inputs.suite != 'resume'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -46,7 +50,7 @@ jobs:
           mkdir -p bench/engine
           tar -xzf dist/*.tar.gz --strip-components=1 -C bench/engine
       - name: Package the offline comparison
-        if: inputs.suite != 'copy'
+        if: inputs.suite == 'all' || inputs.suite == 'check'
         run: |
           [[ $BENCH_SPEC =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]
           cc -Os -static -s benchmarks/probe.c -o bench/probe
@@ -72,7 +76,16 @@ jobs:
           curl -fsSL --retry 3 https://github.com/bencherdev/bencher/releases/download/v0.6.24/bencher-v0.6.24-linux-x86-64 -o "$RUNNER_TEMP/bencher"
           echo "115cedcb1f1591c9e39fa7b723ffd5036a97a58ecf69993be19fb99888a26c7d  $RUNNER_TEMP/bencher" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/bencher"
+      - name: Wait for an existing Bencher job
+        if: inputs.suite == 'resume'
+        env:
+          BENCHER_API_KEY: ${{ secrets.BENCHER_API_KEY }}
+          JOB_UUID: ${{ inputs.job_uuid }}
+        run: |
+          [[ $JOB_UUID =~ ^[a-f0-9]{8}-([a-f0-9]{4}-){3}[a-f0-9]{12}$ ]]
+          "$RUNNER_TEMP/bencher" run --project roka --job "$JOB_UUID" --job-timeout 1800
       - name: Submit the benchmark to Bencher
+        if: inputs.suite != 'resume'
         env:
           BENCHER_API_KEY: ${{ secrets.BENCHER_API_KEY }}
           DOCKER_CONFIG: ${{ runner.temp }}/bencher-docker
@@ -84,9 +97,9 @@ jobs:
             bash benchmarks/bencher/submit.sh
             exit
           fi
-          "$RUNNER_TEMP/bencher" run --detach --format json --project roka --branch master --hash "$GITHUB_SHA" \
+          "$RUNNER_TEMP/bencher" run --detach --quiet --format json --project roka --branch master --hash "$GITHUB_SHA" \
             --testbed bencher-linux-amd64 --image "$IMAGE" --job-timeout 300 --adapter json \
             --threshold-measure latency --threshold-metric median --threshold-test percentage \
             --threshold-max-sample-size 1 --threshold-upper-boundary 0.20 > report.json
           id=$(jq -er '.uuid' report.json)
-          echo "[View the queued job and results on Bencher](https://bencher.dev/console/projects/roka/reports/$id)" >> "$GITHUB_STEP_SUMMARY"
+          echo "[View the queued job and results on Bencher](https://bencher.dev/perf/roka/reports/$id)" >> "$GITHUB_STEP_SUMMARY"
