@@ -11,7 +11,7 @@ Build OCI images and run rootless Linux containers from the CLI or a Rust applic
 curl -fsSL https://github.com/tako-sh/roka/releases/latest/download/install.sh | sh
 
 # Or using mise
-mise use -g github:tako-sh/roka
+mise use -g packslip:tako-sh/roka
 ```
 
 On Linux, the install script runs `roka system install` to set up the per-user systemd services. With mise, run it once yourself.
