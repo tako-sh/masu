@@ -18,7 +18,6 @@ Code map: [CLI](src) · [builder](crates/roka-builder) · [OCI service/client](c
 
 ## Release checklist
 
-1. Bump `workspace.package.version` and both pinned Roka dependencies in `Cargo.toml`; run `cargo check --workspace`; commit to `master`.
-2. Wait for CI. Run [Release](https://github.com/tako-sh/roka/actions/workflows/release.yml) manually on the same revision to verify packages without publishing; rerun CI if artifacts expired.
-3. Restrict the `release` environment to `v*` tags with secrets `CARGO_REGISTRY_TOKEN`, `APPLE_DEVELOPER_ID_P12_BASE64`, `APPLE_DEVELOPER_ID_P12_PASSWORD`, `APPLE_NOTARY_KEY_P8_BASE64`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` (see `release.yml`).
-4. Rehearse with tag `vVERSION-check.COMMIT` (12 lowercase hex chars). Push `vVERSION` to publish from one successful `master` CI run; rerun failed jobs if interrupted.
+1. Update `workspace.package.version` and all pinned Roka dependencies in `Cargo.toml`. Refresh `Cargo.lock` with `cargo check --workspace` on Linux or `cargo check -p roka` on macOS. Commit both files and push to `master`.
+2. Wait for [CI](https://github.com/tako-sh/roka/actions/workflows/ci.yml) to pass on the version commit. If the packages have expired, rerun CI for that commit.
+3. Tag the tested commit with `git tag vVERSION COMMIT` and push it with `git push origin vVERSION`. The [Release workflow](https://github.com/tako-sh/roka/actions/workflows/release.yml) signs and notarizes the macOS binaries, verifies the packages and publishes to crates.io and GitHub. If interrupted, rerun the failed jobs.
