@@ -101,13 +101,14 @@ def main():
                 footprint.append(total / 1024)
                 payload.append(app["pss_kib"] / 1024)
             summary.append(f"| {count} | {statistics.median(footprint):.3f} | {statistics.median(payload):.3f} |")
-    Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(summary) + "\n")
+    if "GITHUB_STEP_SUMMARY" in os.environ:
+        Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(summary) + "\n")
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["snapshot"]:
         snapshot()
-    elif os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+    elif os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" or Path("/etc/bencher/config.json").is_file():
         main()
     else:
-        sys.exit("Use a fresh GitHub-hosted VM")
+        sys.exit("Use a fresh GitHub or Bencher VM")

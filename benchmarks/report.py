@@ -64,7 +64,7 @@ def memory_samples(rows, collected, engine, replica):
 
 
 def collect(suite, root):
-    timing, memory, machines = {}, {}, {}
+    machines = {}
     for job in plan(suite):
         engine, replica = job["memory"], job["replica"]
         name = f'{job["kind"]}-{replica}'
@@ -75,6 +75,15 @@ def collect(suite, root):
         if not engine or engine == "roka":
             machine["roka_service_start_ns"] = int((folder / "service-start-ns").read_text())
         machines[name] = machine
+    return aggregate(suite, machines, commit=os.environ["GITHUB_SHA"], run_id=os.environ["GITHUB_RUN_ID"])
+
+
+def aggregate(suite, machines, *, commit, run_id):
+    timing, memory = {}, {}
+    for job in plan(suite):
+        engine, replica = job["memory"], job["replica"]
+        machine = machines[f'{job["kind"]}-{replica}']
+        rows = machine["samples"]
         if engine:
             memory_samples(rows, memory, engine, replica)
         else:
@@ -90,7 +99,7 @@ def collect(suite, root):
         for engine, values in engines.items():
             engines[engine] = {"median": median(values), "vm_medians": values}
 
-    return {"platform": "linux-amd64", "commit": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
+    return {"platform": "linux-amd64", "commit": commit, "run_id": run_id,
             "suite": suite, "timing_ms": timing, "engine_pss_mib": memory, "machines": machines}
 
 

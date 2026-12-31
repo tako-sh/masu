@@ -1,26 +1,40 @@
-name: Bencher COPY
+name: Bencher
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Workload to queue on Bencher hardware
+        type: choice
+        options: [copy, check, all]
+        default: copy
+      spec:
+        description: Bencher x86-64 microVM spec for check or all (test with check first)
+        type: string
+        default: intel-v1
 
 permissions:
   contents: read
   actions: read
 
-concurrency: bencher-copy
+concurrency: bencher
 
 jobs:
-  copy:
+  submit:
     if: github.ref == 'refs/heads/master'
+    # Package and dispatch only. Bencher runs every workload.
     runs-on: ubuntu-24.04
     environment: benchmarks
-    timeout-minutes: 20
+    timeout-minutes: 100
     env:
-      IMAGE: registry.bencher.dev/roka:copy-${{ github.run_id }}-${{ github.run_attempt }}
+      SUITE: ${{ inputs.suite }}
+      BENCH_SPEC: ${{ inputs.spec }}
+      IMAGE: registry.bencher.dev/roka:${{ inputs.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Retrieve the tested Linux binary for this commit
+      - name: Retrieve the tested Linux package for this commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -28,11 +42,24 @@ jobs:
             --json databaseId,event --jq 'map(select(.event == "push" or .event == "workflow_dispatch"))[0].databaseId // empty')
           test -n "$run" || { echo "::error::Run master CI for this commit first"; exit 1; }
           gh run download "$run" -n linux-amd64 -D dist
-          (cd dist && sha256sum -c *.tar.gz.sha256)
-          mkdir bench
-          tar -xzf dist/*.tar.gz --strip-components=1 -C bench --wildcards '*/roka'
-      - name: Package the offline benchmark
+          (cd dist && sha256sum -c ./*.tar.gz.sha256)
+          mkdir -p bench/engine
+          tar -xzf dist/*.tar.gz --strip-components=1 -C bench/engine
+      - name: Package the offline comparison
+        if: inputs.suite != 'copy'
         run: |
+          [[ $BENCH_SPEC =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]
+          cc -Os -static -s benchmarks/probe.c -o bench/probe
+          curl -fsSL --retry 3 https://github.com/opencontainers/umoci/releases/download/v0.6.0/umoci.linux.amd64 -o bench/umoci
+          echo "b51c267ec394499e42c6fde47f240b7b7dba57ea49df0b5acd304378b82a3b71  bench/umoci" | sha256sum -c -
+          chmod 755 bench/umoci
+          mkdir bench/benchmarks
+          cp -R benchmarks/{bencher,bencher.py,compare.py,memory.py,report.py,network.sh} bench/benchmarks/
+          docker build --provenance=false -t "$IMAGE" -f benchmarks/bencher/Dockerfile bench
+      - name: Package the offline COPY benchmark
+        if: inputs.suite == 'copy'
+        run: |
+          mv bench/engine/roka bench/roka
           cc -O2 benchmarks/build-time.c -o bench/timer
           cp benchmarks/builder.py bench/
           docker build --provenance=false -t "$IMAGE" -f - bench <<'EOF'
@@ -53,6 +80,10 @@ jobs:
           : "${BENCHER_API_KEY:?Set the Bencher project key in the benchmarks environment}"
           echo "$BENCHER_API_KEY" | docker login registry.bencher.dev -u roka --password-stdin
           docker push "$IMAGE"
+          if [[ $SUITE != copy ]]; then
+            bash benchmarks/bencher/submit.sh
+            exit
+          fi
           "$RUNNER_TEMP/bencher" run --detach --format json --project roka --branch master --hash "$GITHUB_SHA" \
             --testbed bencher-linux-amd64 --image "$IMAGE" --job-timeout 300 --adapter json \
             --threshold-measure latency --threshold-metric median --threshold-test percentage \
