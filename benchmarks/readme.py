@@ -64,7 +64,7 @@ def refresh(report):
     sha, run_id = report["commit"], report["run_id"]
     if (report["platform"] != "linux-amd64" or report["suite"] != "all" or not re.fullmatch("[0-9a-f]{40,64}", sha)
             or not str(run_id).isdigit()):
-        raise ValueError("Expected a complete Linux benchmark report")
+        raise ValueError("Expected a complete GitHub benchmark report")
     times = report["timing_ms"]
     ram = report["engine_pss_mib"]
 
@@ -93,9 +93,6 @@ def refresh(report):
             Path(f"assets/benchmark-{group}{suffix}.svg").write_text(
                 chart(measurements, bool(suffix)))
 
-    if report.get("runner") == "bencher":
-        print(f"[Bencher run at `{sha[:7]}`](https://bencher.dev/perf/roka) · batch {report['batch']}")
-        return
     print(f"[Run at `{sha[:7]}`](https://github.com/tako-sh/roka/actions/runs/{run_id})")
 
 

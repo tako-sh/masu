@@ -27,7 +27,7 @@ The [Linux run at `5390832`](https://github.com/tako-sh/roka/actions/runs/529499
 
 ### Refresh the GitHub-hosted Linux results
 
-Start [Linux benchmarks](../.github/workflows/benchmarks.yml) manually on the revision to measure. Choose `all` for the README. The `timing` and `memory` suites can run separately for investigation.
+Start [Linux benchmarks](https://github.com/tako-sh/roka/actions/workflows/benchmarks.yml) manually on the revision to measure. All Linux comparison measurements run on GitHub-hosted Ubuntu VMs. Choose `all` for the README. The `timing` and `memory` suites can run separately for investigation.
 
 ```sh
 gh workflow run benchmarks.yml --ref master -f suite=all
@@ -48,33 +48,6 @@ Review the medians in the job summary. Update the Linux rows above, the run link
 ```sh
 jq 'del(.machines)' "$report" > "benchmarks/results/linux-amd64-$(jq -r '.commit[:7]' "$report").json"
 ```
-
-### Run the Linux comparison on Bencher
-
-[Bencher](../.github/workflows/bencher.yml) runs only on manual dispatch from `master`. Wait for CI to pass for that revision. The GitHub job packages the tested Linux binaries and queues an offline OCI image. [Bencher runs the image](https://bencher.dev/docs/concepts/images/) on its own hardware. For `check` and `all`, GitHub waits for each remote job and stops on failure. The separate `copy` job returns after submission. The job summary links to each report.
-
-**Run `check` first.** The comparison needs an x86-64 Bencher microVM with cgroup v2, user namespaces, OverlayFS, TUN, veth and nftables with inet, FIB and masquerade support. The [default kernel in Bencher’s runner source](https://github.com/bencherdev/bencher/blob/3dbe11e8b974aa99e5565ef88dbfaf378b6d65ab/plus/bencher_runner/build.rs#L53) has [several of those nftables features disabled](https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261223-b7cee793f541-0/x86_64/vmlinux-6.1.188.config). If the check fails, request a compatible guest kernel from Bencher and select its [spec](https://bencher.dev/docs/concepts/testbeds/). A different OCI base image cannot change the guest kernel.
-
-| Suite | Work on Bencher |
-| --- | --- |
-| `check` | Boot one VM, start all three engines and run the same probe in each. |
-| `all` | Run three timing VMs and three memory VMs per engine. Each of the 12 jobs starts from a fresh image. |
-| `resume` | Check a previously submitted job by UUID and show its output without starting another job. |
-| `copy` (default) | Run the separate [offline COPY benchmark](builder.py) on the existing COPY testbed. |
-
-Use **Actions → Bencher → Run workflow** with the same spec for `check` and `all`. The workflow needs the `BENCHER_API_KEY` secret in the `benchmarks` environment and a claimed project with artifact storage.
-
-The [guest](bencher/boot.sh) starts systemd in a private PID namespace. It runs rootless Roka and Podman and rootful Docker. The [timing](compare.py) and [memory](memory.py) trials use local images. The first timing VM also runs the network checks with a local DNS fixture. The [reporter](bencher.py) records latency in nanoseconds and engine PSS in MiB. It saves the individual samples and package versions with each report.
-
-To review a completed `all` run, download its 12 JSON artifacts into one empty directory. Keep the filenames, such as `timing-1.json` and `docker-3.json`. The collector rejects incomplete or mixed batches. Run the chart command only after reviewing the results.
-
-```sh
-python3 benchmarks/bencher.py collect target/bench/bencher > target/bench/benchmarks.json
-jq '{commit, batch, spec, timing_ms, engine_pss_mib}' target/bench/benchmarks.json
-python3 benchmarks/readme.py target/bench/benchmarks.json
-```
-
-Update the platform description, table, saved summary and source links together. No workflow edits or publishes the README.
 
 ## Local COPY benchmarks
 
