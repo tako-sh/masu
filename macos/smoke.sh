@@ -103,7 +103,29 @@ check_saved() {
 
 check_host "$candidate"
 mkdir "$root/project"
-printf 'FROM alpine:latest\nCOPY hello /hello\nCMD ["cat", "/hello"]\n' > "$root/project/Dockerfile"
+# Current Alpine BusyBox images have no httpd applet, so serve fixed responses
+# with nc. Pause after the first stream byte so start runs while it is open.
+cat > "$root/project/serve" <<'SERVE'
+#!/bin/sh
+read -r request || exit
+path=${request#* }
+path=${path%% *}
+while read -r header; do
+  [ "${#header}" -le 1 ] && break
+done
+case "$path" in
+  /hello) printf 'HTTP/1.0 200 OK\r\nContent-Length: 18\r\n\r\nhello from the Mac' ;;
+  /tmp/stream)
+    printf 'HTTP/1.0 200 OK\r\nContent-Length: 8388608\r\n\r\n'
+    head -c 1 /tmp/stream
+    sleep 1
+    tail -c +2 /tmp/stream
+    ;;
+  *) printf 'HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n' ;;
+esac
+SERVE
+chmod 755 "$root/project/serve"
+printf 'FROM alpine:latest\nCOPY hello /hello\nCOPY serve /serve\nCMD ["cat", "/hello"]\n' > "$root/project/Dockerfile"
 if [[ -n "$previous" ]]; then
     check_host "$previous"
     echo "Testing upgrade from $(cat "$previous/revision") to $(cat "$candidate/revision")"
@@ -137,7 +159,7 @@ for _ in {1..150}; do
     "$roka" inspect "$name" >/dev/null 2>&1 || break
     sleep 0.1
 done
-"$roka" run -d --name "$name" -p 18081:8080 smoke busybox httpd -f -p 8080 -h /
+"$roka" run -d --name "$name" -p 18081:8080 smoke busybox nc -lk -p 8080 -e /serve
 if "$roka" machine stop; then echo "Stopped an active VM" >&2; exit 1; fi
 test "$(curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:18081/hello)" = "hello from the Mac"
 "$roka" exec "$name" cat /hello
