@@ -1,67 +1,13 @@
 """Refresh macOS README charts from a benchmark.py --compare orbstack JSON."""
 import json
 import sys
-from html import escape
 from pathlib import Path
 
-WHITE, MUTED, MINT, CORAL = "#fff4ea", "#c9bdd4", "#a4dfce", "#f39885"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
+from charts import chart
+
 ENGINES = ("Roka", "OrbStack")
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
-
-
-def chart(columns, mobile):
-    columns_count = len(columns)
-    if mobile:
-        width, pad = 306 + columns_count * 354, 39
-        first, step = 210, 153
-    else:
-        width, pad = 264 + columns_count * 632, 56
-        first, step = 210, 108
-    bottom = first + (len(ENGINES) - 1) * step + (78 if mobile else 72)
-    height = bottom + 28
-    svg = [
-        (f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
-         f'viewBox="0 0 {width} {height}" font-family="Arial, Helvetica, sans-serif">'),
-        ('<defs><radialGradient id="bg"><stop stop-color="#2b1930"/>'
-         '<stop offset="1" stop-color="#170f20"/></radialGradient></defs>'),
-        '<rect width="100%" height="100%" fill="url(#bg)"/>',
-    ]
-
-    def text(x, y, value, color=WHITE, size=44, weight=600, anchor="start"):
-        svg.append(f'<text x="{x}" y="{y}" font-size="{size}" font-weight="{weight}" '
-                   f'text-anchor="{anchor}" fill="{color}">{escape(value)}</text>')
-
-    def bar(x, y, w, h, color):
-        svg.append(f'<rect x="{x}" y="{y}" width="{w:.2f}" height="{h}" fill="{color}" rx="3"/>')
-
-    for y in [123, bottom]:
-        bar(pad, y, width - 2 * pad, 3, "#56475e")
-    for i, engine in enumerate(ENGINES):
-        text(pad, first + i * step, engine, MINT if not i else WHITE, 47 if mobile else 44)
-
-    for index, (name, values) in enumerate(columns):
-        x = (306 + index * 354) if mobile else (264 + index * 632)
-        header_size = 43 if not mobile else max(26, min(43, int(354 / max(1, len(name)) / 0.56)))
-        text(x, 87, name, size=header_size)
-        if not mobile:
-            bar(x - 2, 154, 2, bottom - 34 - 154, "#67576b")
-        for i, value in enumerate(values):
-            y = first + i * step
-            length = value / max(values) * (300 if mobile else 306)
-            color = CORAL if i else MINT
-            if mobile:
-                bar(x, y + 22, 300, 18, "#453749")
-                bar(x, y + 22, length, 18, color)
-                label_x = x
-            else:
-                bar(x, y - 38, length, 48, color)
-                label_x = round(x + length + 18)
-            text(label_x, y, f"{value:.1f}", color, 46 if mobile else 37)
-            ratio = "1" if i == 0 else f"{value / values[0]:.1f}".removesuffix(".0")
-            text(x + (300 if mobile else 562), y, ratio + "×", color,
-                 40 if mobile else 35, anchor="end")
-
-    return "\n".join(svg + ["</svg>", ""])
 
 
 def pair(table, key):
@@ -90,7 +36,7 @@ def refresh(data):
     ]:
         for suffix, mobile in (("", False), ("-mobile", True)):
             (ASSETS / f"benchmark-macos-{name}{suffix}.svg").write_text(
-                chart(columns, mobile))
+                chart(columns, ENGINES, "ms" if name == "speed" else "MiB", mobile))
 
 
 if __name__ == "__main__":

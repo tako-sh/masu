@@ -1,42 +1,48 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="2160" height="516" viewBox="0 0 2160 516" font-family="Arial, Helvetica, sans-serif">
-<defs><radialGradient id="bg"><stop stop-color="#2b1930"/><stop offset="1" stop-color="#170f20"/></radialGradient></defs>
-<rect width="100%" height="100%" fill="url(#bg)"/>
-<rect x="56" y="123" width="2048.00" height="3" fill="#56475e" rx="3"/>
-<rect x="56" y="488" width="2048.00" height="3" fill="#56475e" rx="3"/>
-<text x="56" y="210" font-size="44" font-weight="600" text-anchor="start" fill="#a4dfce">Roka</text>
-<text x="56" y="318" font-size="44" font-weight="600" text-anchor="start" fill="#fff4ea">Podman</text>
-<text x="56" y="426" font-size="44" font-weight="600" text-anchor="start" fill="#fff4ea">Docker</text>
-<text x="264" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">1 container</text>
-<rect x="262" y="154" width="2.00" height="300" fill="#67576b" rx="3"/>
-<rect x="264" y="172" width="17.13" height="48" fill="#a4dfce" rx="3"/>
-<text x="299" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">8.3</text>
-<text x="826" y="210" font-size="35" font-weight="600" text-anchor="end" fill="#a4dfce">1×</text>
-<rect x="264" y="280" width="35.95" height="48" fill="#f39885" rx="3"/>
-<text x="318" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#f39885">17.4</text>
-<text x="826" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#f39885">2.1×</text>
-<rect x="264" y="388" width="306.00" height="48" fill="#f39885" rx="3"/>
-<text x="588" y="426" font-size="37" font-weight="600" text-anchor="start" fill="#f39885">148.1</text>
-<text x="826" y="426" font-size="35" font-weight="600" text-anchor="end" fill="#f39885">17.9×</text>
-<text x="896" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">10 containers</text>
-<rect x="894" y="154" width="2.00" height="300" fill="#67576b" rx="3"/>
-<rect x="896" y="172" width="14.08" height="48" fill="#a4dfce" rx="3"/>
-<text x="928" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">8.5</text>
-<text x="1458" y="210" font-size="35" font-weight="600" text-anchor="end" fill="#a4dfce">1×</text>
-<rect x="896" y="280" width="273.17" height="48" fill="#f39885" rx="3"/>
-<text x="1187" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#f39885">164.5</text>
-<text x="1458" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#f39885">19.4×</text>
-<rect x="896" y="388" width="306.00" height="48" fill="#f39885" rx="3"/>
-<text x="1220" y="426" font-size="37" font-weight="600" text-anchor="start" fill="#f39885">184.3</text>
-<text x="1458" y="426" font-size="35" font-weight="600" text-anchor="end" fill="#f39885">21.7×</text>
-<text x="1528" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">50 containers</text>
-<rect x="1526" y="154" width="2.00" height="300" fill="#67576b" rx="3"/>
-<rect x="1528" y="172" width="3.43" height="48" fill="#a4dfce" rx="3"/>
-<text x="1549" y="210" font-size="37" font-weight="600" text-anchor="start" fill="#a4dfce">9.1</text>
-<text x="2090" y="210" font-size="35" font-weight="600" text-anchor="end" fill="#a4dfce">1×</text>
-<rect x="1528" y="280" width="306.00" height="48" fill="#f39885" rx="3"/>
-<text x="1852" y="318" font-size="37" font-weight="600" text-anchor="start" fill="#f39885">815.8</text>
-<text x="2090" y="318" font-size="35" font-weight="600" text-anchor="end" fill="#f39885">89.3×</text>
-<rect x="1528" y="388" width="127.68" height="48" fill="#f39885" rx="3"/>
-<text x="1674" y="426" font-size="37" font-weight="600" text-anchor="start" fill="#f39885">340.4</text>
-<text x="2090" y="426" font-size="35" font-weight="600" text-anchor="end" fill="#f39885">37.3×</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="472" viewBox="0 0 1800 472" font-family="Arial, Helvetica, sans-serif">
+<defs><linearGradient id="bg" x2="1" y2="0.25"><stop stop-color="#053238"/><stop offset="1" stop-color="#0b4542"/></linearGradient></defs>
+<rect width="100%" height="100%" rx="20" fill="url(#bg)"/>
+<text x="44" y="65" font-size="34" font-weight="600" text-anchor="start" fill="#acd1c9">MiB</text>
+<rect x="44" y="92" width="1712.00" height="2" fill="#41716b" rx="3"/>
+<text x="44" y="167" font-size="39" font-weight="600" text-anchor="start" fill="#ff9984">Roka</text>
+<text x="44" y="285" font-size="39" font-weight="600" text-anchor="start" fill="#ffe7c9">Podman</text>
+<text x="44" y="403" font-size="39" font-weight="600" text-anchor="start" fill="#ffe7c9">Docker</text>
+<text x="272" y="65" font-size="36" font-weight="600" text-anchor="start" fill="#ffe7c9">1 container</text>
+<text x="272" y="151" font-size="40" font-weight="600" text-anchor="start" fill="#ff9984">8.4</text>
+<text x="737" y="151" font-size="34" font-weight="600" text-anchor="end" fill="#ff9984">1×</text>
+<rect x="272" y="169" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="272" y="169" width="26.72" height="14" fill="#ff9984" rx="3"/>
+<text x="272" y="269" font-size="40" font-weight="600" text-anchor="start" fill="#ffe7c9">17.4</text>
+<text x="737" y="269" font-size="34" font-weight="600" text-anchor="end" fill="#98e5c8">2.1×</text>
+<rect x="272" y="287" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="272" y="287" width="55.51" height="14" fill="#98e5c8" rx="3"/>
+<text x="272" y="387" font-size="40" font-weight="600" text-anchor="start" fill="#ffe7c9">145.6</text>
+<text x="737" y="387" font-size="34" font-weight="600" text-anchor="end" fill="#98e5c8">17.4×</text>
+<rect x="272" y="405" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="272" y="405" width="465.00" height="14" fill="#98e5c8" rx="3"/>
+<text x="781" y="65" font-size="36" font-weight="600" text-anchor="start" fill="#ffe7c9">10 containers</text>
+<text x="781" y="151" font-size="40" font-weight="600" text-anchor="start" fill="#ff9984">8.6</text>
+<text x="1246" y="151" font-size="34" font-weight="600" text-anchor="end" fill="#ff9984">1×</text>
+<rect x="781" y="169" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="781" y="169" width="21.31" height="14" fill="#ff9984" rx="3"/>
+<text x="781" y="269" font-size="40" font-weight="600" text-anchor="start" fill="#ffe7c9">164.5</text>
+<text x="1246" y="269" font-size="34" font-weight="600" text-anchor="end" fill="#98e5c8">19.2×</text>
+<rect x="781" y="287" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="781" y="287" width="409.78" height="14" fill="#98e5c8" rx="3"/>
+<text x="781" y="387" font-size="40" font-weight="600" text-anchor="start" fill="#ffe7c9">186.7</text>
+<text x="1246" y="387" font-size="34" font-weight="600" text-anchor="end" fill="#98e5c8">21.8×</text>
+<rect x="781" y="405" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="781" y="405" width="465.00" height="14" fill="#98e5c8" rx="3"/>
+<text x="1290" y="65" font-size="36" font-weight="600" text-anchor="start" fill="#ffe7c9">50 containers</text>
+<text x="1290" y="151" font-size="40" font-weight="600" text-anchor="start" fill="#ff9984">9.2</text>
+<text x="1755" y="151" font-size="34" font-weight="600" text-anchor="end" fill="#ff9984">1×</text>
+<rect x="1290" y="169" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="1290" y="169" width="5.22" height="14" fill="#ff9984" rx="3"/>
+<text x="1290" y="269" font-size="40" font-weight="600" text-anchor="start" fill="#ffe7c9">815.7</text>
+<text x="1755" y="269" font-size="34" font-weight="600" text-anchor="end" fill="#98e5c8">89.1×</text>
+<rect x="1290" y="287" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="1290" y="287" width="465.00" height="14" fill="#98e5c8" rx="3"/>
+<text x="1290" y="387" font-size="40" font-weight="600" text-anchor="start" fill="#ffe7c9">341.8</text>
+<text x="1755" y="387" font-size="34" font-weight="600" text-anchor="end" fill="#98e5c8">37.4×</text>
+<rect x="1290" y="405" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="1290" y="405" width="194.86" height="14" fill="#98e5c8" rx="3"/>
 </svg>

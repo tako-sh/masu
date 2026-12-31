@@ -44,7 +44,7 @@ roka run --rm -p 8080:80 app
 
 ## Performance
 
-The charts show medians with Roka as the 1× baseline. Lower is better. [Compare all engines](benchmarks/README.md)
+The charts show medians with Roka as the 1× baseline. Lower is better.
 
 ### Linux
 
@@ -53,6 +53,13 @@ Warm startup, `run --rm` and `exec` in milliseconds across 72 samples per engine
 <picture>
   <source media="(max-width: 700px)" srcset="assets/benchmark-speed-mobile.svg">
   <img src="assets/benchmark-speed.svg" alt="Warm startup, run --rm and exec latency for Roka, Podman and Docker" width="100%">
+</picture>
+
+Build time in milliseconds. The first two builds copy and checksum a 4 MiB file. The third copies 8,192 small files and runs five filesystem steps with the build cache disabled.
+
+<picture>
+  <source media="(max-width: 700px)" srcset="assets/benchmark-build-mobile.svg">
+  <img src="assets/benchmark-build.svg" alt="The 8,192-file build took 852.9 ms with Roka, 3,807.9 ms with Podman and 3,666.1 ms with Docker." width="100%">
 </picture>
 
 Engine memory (PSS) in MiB with 1, 10 and 50 sleeping containers on three VMs per engine. These readings exclude application memory.
@@ -64,7 +71,7 @@ Engine memory (PSS) in MiB with 1, 10 and 50 sleeping containers on three VMs pe
 
 Roka and Podman ran rootless. Docker ran as root.
 
-[Methodology](benchmarks/README.md#linux) · [GitHub Actions run](https://github.com/tako-sh/roka/actions/runs/52949960194) · [Results at `5390832`](benchmarks/results/linux-amd64-5390832.json)
+[Methodology](benchmarks/README.md#linux) · [GitHub Actions run](https://github.com/tako-sh/roka/actions/runs/52959653057) · [Results at `0a63689`](benchmarks/results/linux-amd64-0a63689.json)
 
 ### macOS
 

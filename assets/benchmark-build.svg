@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="472" viewBox="0 0 1800 472" font-family="Arial, Helvetica, sans-serif">
+<defs><linearGradient id="bg" x2="1" y2="0.25"><stop stop-color="#053238"/><stop offset="1" stop-color="#0b4542"/></linearGradient></defs>
+<rect width="100%" height="100%" rx="20" fill="url(#bg)"/>
+<text x="44" y="65" font-size="34" font-weight="600" text-anchor="start" fill="#acd1c9">ms</text>
+<rect x="44" y="92" width="1712.00" height="2" fill="#41716b" rx="3"/>
+<text x="44" y="167" font-size="39" font-weight="600" text-anchor="start" fill="#ff9984">Roka</text>
+<text x="44" y="285" font-size="39" font-weight="600" text-anchor="start" fill="#ffe7c9">Podman</text>
+<text x="44" y="403" font-size="39" font-weight="600" text-anchor="start" fill="#ffe7c9">Docker</text>
+<text x="272" y="65" font-size="36" font-weight="600" text-anchor="start" fill="#ffe7c9">Cached</text>
+<text x="272" y="151" font-size="40" font-weight="600" text-anchor="start" fill="#ff9984">17.2</text>
+<text x="737" y="151" font-size="34" font-weight="600" text-anchor="end" fill="#ff9984">1×</text>
+<rect x="272" y="169" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="272" y="169" width="21.42" height="14" fill="#ff9984" rx="3"/>
+<text x="272" y="269" font-size="40" font-weight="600" text-anchor="start" fill="#ffe7c9">373.6</text>
+<text x="737" y="269" font-size="34" font-weight="600" text-anchor="end" fill="#98e5c8">21.7×</text>
+<rect x="272" y="287" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="272" y="287" width="465.00" height="14" fill="#98e5c8" rx="3"/>
+<text x="272" y="387" font-size="40" font-weight="600" text-anchor="start" fill="#ffe7c9">227.7</text>
+<text x="737" y="387" font-size="34" font-weight="600" text-anchor="end" fill="#98e5c8">13.2×</text>
+<rect x="272" y="405" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="272" y="405" width="283.41" height="14" fill="#98e5c8" rx="3"/>
+<text x="781" y="65" font-size="36" font-weight="600" text-anchor="start" fill="#ffe7c9">Uncached</text>
+<text x="781" y="151" font-size="40" font-weight="600" text-anchor="start" fill="#ff9984">78.7</text>
+<text x="1246" y="151" font-size="34" font-weight="600" text-anchor="end" fill="#ff9984">1×</text>
+<rect x="781" y="169" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="781" y="169" width="49.82" height="14" fill="#ff9984" rx="3"/>
+<text x="781" y="269" font-size="40" font-weight="600" text-anchor="start" fill="#ffe7c9">734.9</text>
+<text x="1246" y="269" font-size="34" font-weight="600" text-anchor="end" fill="#98e5c8">9.3×</text>
+<rect x="781" y="287" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="781" y="287" width="465.00" height="14" fill="#98e5c8" rx="3"/>
+<text x="781" y="387" font-size="40" font-weight="600" text-anchor="start" fill="#ffe7c9">688.0</text>
+<text x="1246" y="387" font-size="34" font-weight="600" text-anchor="end" fill="#98e5c8">8.7×</text>
+<rect x="781" y="405" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="781" y="405" width="435.28" height="14" fill="#98e5c8" rx="3"/>
+<text x="1290" y="65" font-size="36" font-weight="600" text-anchor="start" fill="#ffe7c9">8,192 files</text>
+<text x="1290" y="151" font-size="40" font-weight="600" text-anchor="start" fill="#ff9984">852.9</text>
+<text x="1755" y="151" font-size="34" font-weight="600" text-anchor="end" fill="#ff9984">1×</text>
+<rect x="1290" y="169" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="1290" y="169" width="104.15" height="14" fill="#ff9984" rx="3"/>
+<text x="1290" y="269" font-size="40" font-weight="600" text-anchor="start" fill="#ffe7c9">3807.9</text>
+<text x="1755" y="269" font-size="34" font-weight="600" text-anchor="end" fill="#98e5c8">4.5×</text>
+<rect x="1290" y="287" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="1290" y="287" width="465.00" height="14" fill="#98e5c8" rx="3"/>
+<text x="1290" y="387" font-size="40" font-weight="600" text-anchor="start" fill="#ffe7c9">3666.1</text>
+<text x="1755" y="387" font-size="34" font-weight="600" text-anchor="end" fill="#98e5c8">4.3×</text>
+<rect x="1290" y="405" width="465.00" height="14" fill="#295854" rx="3"/>
+<rect x="1290" y="405" width="447.69" height="14" fill="#98e5c8" rx="3"/>
+</svg>

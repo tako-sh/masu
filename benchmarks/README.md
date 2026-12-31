@@ -1,28 +1,25 @@
 # Benchmarks
 
-Compare medians within each row. Lower is better. A dash means we didn’t measure that combination. N/A means the engine is unavailable on that host.
-
-| Platform | Measurement | Roka | Docker | Podman | OrbStack |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Linux | Startup (ms) | 5.9 | 110.8 | 75.6 | N/A |
-| Linux | `run --rm` (ms) | 9.8 | 184.1 | 99.3 | N/A |
-| Linux | `exec` (ms) | 3.8 | 38.9 | 92.1 | N/A |
-| Linux | Engine PSS, 1 container (MiB) | 8.3 | 148.1 | 17.4 | N/A |
-| Linux | Engine PSS, 10 containers (MiB) | 8.5 | 184.3 | 164.5 | N/A |
-| Linux | Engine PSS, 50 containers (MiB) | 9.1 | 340.4 | 815.8 | N/A |
-| macOS | First output (ms) | 7.7 | — | — | 87.6 |
-| macOS | `run --rm` (ms) | 27.7 | — | — | 116.1 |
-| macOS | `exec` (ms) | 6.8 | — | — | 20.9 |
-| macOS | Four parallel runs (ms) | 37.9 | — | — | 230.1 |
-| macOS | Guest memory, 1 container (MiB) | 150.5 | — | — | 514.9 |
-| macOS | Guest memory, 10 containers (MiB) | 157.0 | — | — | 560.3 |
-| macOS | Guest memory, 50 containers (MiB) | 186.1 | — | — | 615.1 |
+Compare medians within each row. Lower is better. [Linux](#linux) and [macOS](#macos) use different hosts and memory measurements.
 
 ## Linux
 
-The [Linux run at `5390832`](https://github.com/tako-sh/roka/actions/runs/52949960194) used GitHub-hosted Ubuntu 26.04 x86-64 VMs. Roka and Podman 5.7.0 ran rootless. Docker 29.4.2 ran as root. The runners included both Intel and AMD CPUs. [OrbStack requires a Mac host](https://orbstack.dev/download), so its Linux VM appears under macOS.
+| Measurement | Roka | Podman | Docker |
+| --- | ---: | ---: | ---: |
+| Startup (ms) | 6.3 | 88.3 | 143.6 |
+| `run --rm` (ms) | 11.5 | 119.2 | 239.3 |
+| `exec` (ms) | 4.2 | 109.1 | 46.4 |
+| Cached build (ms) | 17.2 | 373.6 | 227.7 |
+| Uncached build (ms) | 78.7 | 734.9 | 688.0 |
+| 8,192-file build, uncached (ms) | 852.9 | 3,807.9 | 3,666.1 |
+| Engine PSS, 1 container (MiB) | 8.4 | 17.4 | 145.6 |
+| Engine PSS, 10 containers (MiB) | 8.6 | 164.5 | 186.7 |
+| Engine PSS, 50 containers (MiB) | 9.2 | 815.7 | 341.8 |
+
+The [Linux run at `0a63689`](https://github.com/tako-sh/roka/actions/runs/52959653057) used GitHub-hosted Ubuntu 26.04 x86-64 VMs. Roka and Podman 5.7.0 ran rootless. Docker 29.4.2 ran as root. The runners included both Intel and AMD CPUs. [OrbStack requires a Mac host](https://orbstack.dev/download), so its Linux VM appears under macOS.
 
 - **Startup** measures time from CLI launch to the first clock reading in the container. Each engine ran the same local probe image for 24 measured trials on each of three VMs. `run --rm` includes container removal. `exec` runs the probe in an existing container.
+- **Builds** run offline. The cached and uncached tests copy a 4 MiB file and compute its SHA-256 checksum. Each engine ran 30 measured trials per test. The 8,192-file build uses `--no-cache` and five `RUN` steps across nine measured trials per engine. The [benchmark](compare.py) checks each workload’s output.
 - **Memory** sums the proportional set size (PSS) of engine processes, excluding applications. Each engine had three dedicated VMs. The result is the median of the three VM medians, each based on five readings.
 
 ### Refresh the GitHub-hosted Linux results
@@ -43,7 +40,7 @@ jq '{commit, run_id, suite}' "$report"
 python3 benchmarks/readme.py "$report"
 ```
 
-Review the medians in the job summary. Update the Linux rows above, the run links and the [saved summary](results/linux-amd64-5390832.json). Keep the full artifact for the per-VM versions and raw samples. The following command saves the chart inputs without those samples.
+Review the medians in the job summary. Update the Linux rows above, the run links and the [saved summary](results/linux-amd64-0a63689.json). Keep the full artifact for the per-VM versions and raw samples. The following command saves the chart inputs without those samples.
 
 ```sh
 jq 'del(.machines)' "$report" > "benchmarks/results/linux-amd64-$(jq -r '.commit[:7]' "$report").json"
@@ -75,6 +72,16 @@ jq '.tree.medians, .file.medians' target/bench/copy.json
 ## macOS
 
 ### M1 results
+
+| Measurement | Roka | OrbStack |
+| --- | ---: | ---: |
+| First output (ms) | 7.7 | 87.6 |
+| `run --rm` (ms) | 27.7 | 116.1 |
+| `exec` (ms) | 6.8 | 20.9 |
+| Four parallel runs (ms) | 37.9 | 230.1 |
+| Guest memory, 1 container (MiB) | 150.5 | 514.9 |
+| Guest memory, 10 containers (MiB) | 157.0 | 560.3 |
+| Guest memory, 50 containers (MiB) | 186.1 | 615.1 |
 
 The [macOS charts](../README.md#macos) use the [full benchmark report](results/macos-m1-5390832.json) from an Apple M1 Pro with 16 GiB of RAM on macOS 27.2.1. The run used a local build of Roka `5390832` and the same Alpine 3.22 ARM64 image on both engines. The report includes the image digest and individual samples. The default Docker context pointed to OrbStack, so Docker Desktop has no separate measurement.
 
