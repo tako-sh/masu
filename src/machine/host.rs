@@ -318,18 +318,6 @@ async fn machine_metrics() -> io::Result<(GuestMemory, usize)> {
     .await?
 }
 
-// Reclaim only an empty, lightly loaded guest. Its next command restores
-// the full target before connecting. A failed check leaves memory unchanged.
-async fn reclaim_idle() -> io::Result<()> {
-    let (sample, count) = machine_metrics().await?;
-    if count == 0 && sample.total_kib.saturating_sub(sample.available_kib) < 512 * 1024 {
-        let mut helper = UnixStream::connect("vz.sock").await?;
-        send(&mut helper, &["reclaim"]).await?;
-        helper.readable().await?;
-    }
-    Ok(())
-}
-
 async fn state() -> io::Result<State> {
     timeout(Duration::from_secs(5), async {
         let mut transport = channel(()).await?;
@@ -498,38 +486,26 @@ async fn handshake(mut client: UnixStream) -> io::Result<(u8, UnixStream)> {
     Ok((kind, client))
 }
 
-// Only completed commands reset the deadlines. Status connections and
-// memory samples can wake the loop arbitrarily often.
+// Only completed commands reset the deadline. Status connections and
+// memory samples can wake the loop arbitrarily often. Keep the guest
+// at its normal target until shutdown: inflating the balloon after 30s
+// touched previously unused pages and grew the Mac VM's footprint.
 struct IdleTimer {
     next: Instant,
-    shutdown: Instant,
-}
-
-#[derive(Debug, PartialEq)]
-enum IdleCheck {
-    Reclaim,
-    Shutdown,
 }
 
 impl IdleTimer {
     fn since(last: Instant) -> Self {
-        Self {
-            next: last + Duration::from_secs(30),
-            shutdown: last + IDLE,
-        }
+        Self { next: last + IDLE }
     }
 
-    fn poll(&mut self, now: Instant) -> Option<IdleCheck> {
+    fn check_shutdown(&mut self, now: Instant) -> bool {
         if now < self.next {
-            None
-        } else if now < self.shutdown {
-            self.next = self.shutdown;
-            Some(IdleCheck::Reclaim)
-        } else {
-            // A running container or an unavailable guest blocks shutdown.
-            self.next = now + Duration::from_secs(10);
-            Some(IdleCheck::Shutdown)
+            return false;
         }
+        // A running container or an unavailable guest blocks shutdown.
+        self.next = now + Duration::from_secs(10);
+        true
     }
 }
 
@@ -541,18 +517,11 @@ async fn control(helper_pid: u32) -> io::Result<Option<UnixStream>> {
     let mut timer = IdleTimer::since(Instant::now());
     loop {
         let idle = clients.is_empty() && handshakes.is_empty();
-        if idle {
-            match timer.poll(Instant::now()) {
-                Some(IdleCheck::Shutdown) => {
-                    if state().await.is_ok_and(|s| s.containers == 0) {
-                        return Ok(None);
-                    }
-                }
-                Some(IdleCheck::Reclaim) => {
-                    let _ = timeout(Duration::from_secs(5), reclaim_idle()).await;
-                }
-                None => {}
-            }
+        if idle
+            && timer.check_shutdown(Instant::now())
+            && state().await.is_ok_and(|s| s.containers == 0)
+        {
+            return Ok(None);
         }
         tokio::select! {
             _ = sleep_until(timer.next), if idle => {}
@@ -576,8 +545,7 @@ async fn control(helper_pid: u32) -> io::Result<Option<UnixStream>> {
                         let _ = send(&mut client,&"machine in use, finish commands and remove containers first").await;
                     }
                     MEMORY => {
-                        // Read-only benchmark samples must not wake an idle
-                        // balloon or keep the machine from shutting down.
+                        // Memory snapshots do not extend the VM lifetime.
                         if let Ok((sample, count)) = machine_metrics().await {
                             let _ = send(&mut client, &(std::process::id(), helper_pid, sample, count)).await;
                         }
@@ -675,24 +643,15 @@ mod tests {
         let start = Instant::now();
         let mut timer = IdleTimer::since(start);
         let checks: Vec<_> = (0..=310)
-            .step_by(5)
-            .filter_map(|seconds| {
-                let now = start + Duration::from_secs(seconds);
-                timer.poll(now).map(|check| (seconds, check))
-            })
+            .filter(|&seconds| timer.check_shutdown(start + Duration::from_secs(seconds)))
             .collect();
-        assert_eq!(
-            checks,
-            [
-                (30, IdleCheck::Reclaim),
-                (300, IdleCheck::Shutdown),
-                (310, IdleCheck::Shutdown),
-            ]
-        );
-        // A new command completed just before the next retry.
+        assert_eq!(checks, [300, 310]);
+        // A completed command resets the full idle interval even if the
+        // previous shutdown check was about to retry.
         timer = IdleTimer::since(start + Duration::from_secs(319));
-        assert_eq!(timer.poll(start + Duration::from_secs(320)), None);
-        assert_eq!(timer.next, start + Duration::from_secs(349));
+        assert!(!timer.check_shutdown(start + Duration::from_secs(320)));
+        assert_eq!(timer.next, start + Duration::from_secs(619));
+        assert!(timer.check_shutdown(start + Duration::from_secs(619)));
     }
 
     #[tokio::test]

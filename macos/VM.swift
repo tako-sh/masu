@@ -33,7 +33,6 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
     let parent = DispatchSource.makeProcessSource(identifier: getppid(), eventMask: .exit, queue: .main)
     let terminate = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
     var shares: [String: VZSharedDirectory] = [:]
-    var workConnections = 0
     var leases: [Int32: DispatchSourceRead] = [:]
     var stopping = false
     static let memory: UInt64 = 2 * 1024 * 1024 * 1024
@@ -52,7 +51,6 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
                               VZVirtualMachineConfiguration.maximumAllowedCPUCount)
         config.memorySize = Self.memory
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
-        config.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
         config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
         let network = VZVirtioNetworkDeviceConfiguration()
         network.attachment = VZNATNetworkDeviceAttachment()
@@ -129,32 +127,15 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         guard !stopping, let device = vm.socketDevices.first as? VZVirtioSocketDevice,
               let fs = vm.directorySharingDevices.first as? VZVirtioFileSystemDevice
         else { close(client); return }
-        let balloon = vm.memoryBalloonDevices.first as? VZVirtioTraditionalMemoryBalloonDevice
-        if request == ["reclaim"] {
-            // Only a confirmed empty VM can be shrunk. A new command may
-            // have overtaken this request while the handshake was decoded.
-            if workConnections == 0 {
-                balloon?.targetVirtualMachineMemorySize = Self.memory / 2
-            }
-            close(client)
-            return
-        }
         let observing = request == ["metrics"]
-        if !observing && balloon?.targetVirtualMachineMemorySize != Self.memory {
-            balloon?.targetVirtualMachineMemorySize = Self.memory
-        }
         if let args = request, !observing {
             guard args.count == 2, args[0].hasPrefix("project-"), !args[0].contains("/"),
                   shares[args[0]] == nil else { close(client); return }
             shares[args[0]] = VZSharedDirectory(url: URL(fileURLWithPath: args[1]), readOnly: true)
             fs.share = VZMultipleDirectoryShare(directories: shares)
         }
-        // Count work from connection setup through lease cleanup. The
-        // preceding metrics lease may still be closing during reclamation.
-        if !observing { workConnections += 1 }
         let cleanup = {
             close(client)
-            if !observing { self.workConnections -= 1 }
             if let args = request, !observing {
                 self.shares.removeValue(forKey: args[0])
                 fs.share = VZMultipleDirectoryShare(directories: self.shares)

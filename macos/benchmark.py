@@ -315,8 +315,9 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
             with ThreadPoolExecutor(max_workers=4) as pool:
                 list(pool.map(remove, running))
         if not orb:
-            progress("Waiting 40 seconds for idle memory reclamation")
+            progress("Waiting 40 seconds to measure idle memory")
             sleep(40)
+            # Retain the historical key for comparisons with older bundles.
             sample("idle-after-reclaim", 0)
 
     if timings:

@@ -74,7 +74,7 @@ mkdir -p "$root/etc/roka"
 : >"$root/etc/roka/macos-guest"
 echo roka >"$root/etc/hostname"
 # Start probing the NIC alongside the host transports so DHCP can begin early.
-printf 'virtio_net\nvirtiofs\nvmw_vsock_virtio_transport\nvirtio_balloon\n' >"$root/etc/modules-load.d/roka.conf"
+printf 'virtio_net\nvirtiofs\nvmw_vsock_virtio_transport\n' >"$root/etc/modules-load.d/roka.conf"
 echo 'roka /mnt/roka virtiofs ro,nodev,nosuid,noexec,nofail 0 0' >>"$root/etc/fstab"
 kernel=$(find "$root/boot" -name 'vmlinuz-*' -print -quit)
 if gzip -t "$kernel" 2>/dev/null; then
