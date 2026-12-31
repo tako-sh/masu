@@ -11,9 +11,11 @@ from compare import ENGINES
 WHITE, MUTED, MINT, CORAL = "#fff4ea", "#c9bdd4", "#a4dfce", "#f39885"
 
 
-def chart(columns, footer, detail, mobile):
-    width, height = (1368, 711) if mobile else (2160, 612)
-    pad = 39 if mobile else 56
+def chart(columns, mobile):
+    width, pad = (1368, 39) if mobile else (2160, 56)
+    first, step = (210, 153) if mobile else (210, 108)
+    bottom = first + (len(ENGINES) - 1) * step + (78 if mobile else 62)
+    height = bottom + 28
     svg = [
         (f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
          f'viewBox="0 0 {width} {height}" font-family="Arial, Helvetica, sans-serif">'),
@@ -29,11 +31,8 @@ def chart(columns, footer, detail, mobile):
     def bar(x, y, w, h, color):
         svg.append(f'<rect x="{x}" y="{y}" width="{w:.2f}" height="{h}" fill="{color}" rx="3"/>')
 
-    bottom = height - (117 if mobile else 124)
     for y in [123, bottom]:
         bar(pad, y, width - 2 * pad, 3, "#56475e")
-    text(pad, 87, "Engine", MUTED)
-    first, step = (210, 153) if mobile else (210, 108)
     for i, engine in enumerate(ENGINES):
         text(pad, first + i * step, engine, MINT if not i else WHITE, 47 if mobile else 44)
 
@@ -58,9 +57,6 @@ def chart(columns, footer, detail, mobile):
             text(x + (300 if mobile else 562), y, ratio + "×", color,
                  40 if mobile else 35, anchor="end")
 
-    text(pad, height - 46, footer, MUTED, 39 if mobile else 32, 400)
-    text(width - pad, height - 46, "Lower is better · Ratios vs Roka" if mobile else detail,
-         MUTED, 39 if mobile else 32, 400, "end")
     return "\n".join(svg + ["</svg>", ""])
 
 
@@ -89,14 +85,13 @@ def refresh(report):
 
     speed = [("Startup", column("startup")), ("run --rm", column("run-rm")), ("exec", column("exec"))]
     memory = [(f"{n} container" + ("" if n == "1" else "s"), column(n, True)) for n in ("1", "10", "50")]
-    for group, measurements, label, detail in [
-        ("speed", speed, "Warm median in ms", "72 samples per engine · 3 Linux VMs"),
-        ("memory", memory, "Engine PSS in MiB", "3 Linux VMs per engine"),
+    for group, measurements in [
+        ("speed", speed),
+        ("memory", memory),
     ]:
         for suffix in ("", "-mobile"):
-            footer = label if suffix else label + " · Lower is better · Ratios vs Roka"
             Path(f"assets/benchmark-{group}{suffix}.svg").write_text(
-                chart(measurements, footer, detail, bool(suffix)))
+                chart(measurements, bool(suffix)))
 
     print(f"[Run at `{sha[:7]}`](https://github.com/tako-sh/roka/actions/runs/{run_id})")
 

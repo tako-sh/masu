@@ -9,15 +9,16 @@ ENGINES = ("Roka", "OrbStack")
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 
 
-def chart(columns, footer, detail, mobile):
+def chart(columns, mobile):
     columns_count = len(columns)
     if mobile:
-        width, height, pad = 306 + columns_count * 354, 558, 39
+        width, pad = 306 + columns_count * 354, 39
         first, step = 210, 153
     else:
-        width, height, pad = 264 + columns_count * 632, 514, 56
+        width, pad = 264 + columns_count * 632, 56
         first, step = 210, 108
-    bottom = height - (117 if mobile else 124)
+    bottom = first + (len(ENGINES) - 1) * step + (78 if mobile else 72)
+    height = bottom + 28
     svg = [
         (f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
          f'viewBox="0 0 {width} {height}" font-family="Arial, Helvetica, sans-serif">'),
@@ -35,7 +36,6 @@ def chart(columns, footer, detail, mobile):
 
     for y in [123, bottom]:
         bar(pad, y, width - 2 * pad, 3, "#56475e")
-    text(pad, 87, "Engine", MUTED)
     for i, engine in enumerate(ENGINES):
         text(pad, first + i * step, engine, MINT if not i else WHITE, 47 if mobile else 44)
 
@@ -61,9 +61,6 @@ def chart(columns, footer, detail, mobile):
             text(x + (300 if mobile else 562), y, ratio + "×", color,
                  40 if mobile else 35, anchor="end")
 
-    text(pad, height - 46, footer, MUTED, 39 if mobile else 32, 400)
-    text(width - pad, height - 46, "Lower is better · Ratios vs Roka" if mobile else detail,
-         MUTED, 39 if mobile else 32, 400, "end")
     return "\n".join(svg + ["</svg>", ""])
 
 
@@ -87,13 +84,13 @@ def refresh(data):
         (f"{count} container" + ("" if count == "1" else "s"), pair(memory, count))
         for count in ("1", "10", "50")
     ]
-    for name, columns, footer, detail in [
-        ("speed", speed, "Warm median in ms", "20 samples per engine · Apple M1"),
-        ("memory", ram, "Container visible memory in MiB", "Median of 5 readings · Apple M1"),
+    for name, columns in [
+        ("speed", speed),
+        ("memory", ram),
     ]:
         for suffix, mobile in (("", False), ("-mobile", True)):
             (ASSETS / f"benchmark-macos-{name}{suffix}.svg").write_text(
-                chart(columns, footer, detail, mobile))
+                chart(columns, mobile))
 
 
 if __name__ == "__main__":

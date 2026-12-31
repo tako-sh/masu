@@ -1,9 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1722" height="558" viewBox="0 0 1722 558" font-family="Arial, Helvetica, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="1722" height="469" viewBox="0 0 1722 469" font-family="Arial, Helvetica, sans-serif">
 <defs><radialGradient id="bg"><stop stop-color="#2b1930"/><stop offset="1" stop-color="#170f20"/></radialGradient></defs>
 <rect width="100%" height="100%" fill="url(#bg)"/>
 <rect x="39" y="123" width="1644.00" height="3" fill="#56475e" rx="3"/>
 <rect x="39" y="441" width="1644.00" height="3" fill="#56475e" rx="3"/>
-<text x="39" y="87" font-size="44" font-weight="600" text-anchor="start" fill="#c9bdd4">Engine</text>
 <text x="39" y="210" font-size="47" font-weight="600" text-anchor="start" fill="#a4dfce">Roka</text>
 <text x="39" y="363" font-size="47" font-weight="600" text-anchor="start" fill="#fff4ea">OrbStack</text>
 <text x="306" y="87" font-size="43" font-weight="600" text-anchor="start" fill="#fff4ea">First output</text>
@@ -42,6 +41,4 @@
 <rect x="1368" y="385" width="300.00" height="18" fill="#f39885" rx="3"/>
 <text x="1368" y="363" font-size="46" font-weight="600" text-anchor="start" fill="#f39885">196.4</text>
 <text x="1668" y="363" font-size="40" font-weight="600" text-anchor="end" fill="#f39885">6.2×</text>
-<text x="39" y="512" font-size="39" font-weight="400" text-anchor="start" fill="#c9bdd4">Warm median in ms</text>
-<text x="1683" y="512" font-size="39" font-weight="400" text-anchor="end" fill="#c9bdd4">Lower is better · Ratios vs Roka</text>
 </svg>
