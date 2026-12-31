@@ -263,18 +263,7 @@ pub fn append_fs_entry<W: Write>(
     let file = File::open(source)
         .map_err(|e| BuildError::new(format!("open {}: {e}", source.display())))?;
     let size = meta.len();
-    let content_mode = mode & 0o7777;
-    let entry = Entry {
-        path: dest.to_string(),
-        kind: EntryKind::Regular,
-        mode: content_mode,
-        uid: owner.0,
-        gid: owner.1,
-        mtime,
-        size,
-        xattrs: read_xattrs(source, Some(&file)),
-        ..Default::default()
-    };
+    let entry = regular_entry(dest, mode, owner, size, read_xattrs(source, Some(&file)));
     // io::copy can pass a BufReader's buffer directly to the tar writer.
     // Batch large reads without allocating a buffer for each small file.
     if size >= 128 * 1024 {
@@ -283,6 +272,25 @@ pub fn append_fs_entry<W: Write>(
         writer.write_file(&entry, file)?;
     }
     Ok(())
+}
+
+pub(crate) fn regular_entry(
+    dest: &str,
+    mode: u32,
+    owner: (u64, u64),
+    size: u64,
+    xattrs: Vec<(String, Vec<u8>)>,
+) -> Entry {
+    Entry {
+        path: dest.to_string(),
+        kind: EntryKind::Regular,
+        mode: mode & 0o7777,
+        uid: owner.0,
+        gid: owner.1,
+        size,
+        xattrs,
+        ..Default::default()
+    }
 }
 
 pub(crate) fn validate_dest_path(dest: &str) -> Result<()> {

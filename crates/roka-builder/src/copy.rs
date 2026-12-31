@@ -1,3 +1,5 @@
+mod prefetch;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -167,13 +169,21 @@ pub fn resolve_path_below(
 
 // All COPY paths and patterns use UTF-8. A partial tree must never be
 // mistaken for a successful build or a cache hit.
-fn sorted_names(dir: &Path) -> Result<Vec<String>> {
+fn sorted_names(dir: &Path) -> Result<impl Iterator<Item = String>> {
+    Ok(sorted_entries(dir, false)?
+        .into_iter()
+        .map(|(name, _)| name))
+}
+
+fn sorted_entries(dir: &Path, classify: bool) -> Result<Vec<(String, bool)>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        names.push(entry.file_name().into_string().map_err(|_| {
+        let name = entry.file_name().into_string().map_err(|_| {
             BuildError::new(format!("COPY source name is not UTF-8: {:?}", entry.path()))
-        })?);
+        })?;
+        let regular = classify && entry.file_type().is_ok_and(|kind| kind.is_file());
+        names.push((name, regular));
     }
     names.sort_unstable();
     Ok(names)
@@ -414,107 +424,187 @@ pub fn emit_source(
     ids: IdMap2,
     emitted: &mut usize,
     seen: &mut Option<BTreeMap<String, bool>>,
-    depth: u32,
 ) -> Result<()> {
-    if depth > 256 {
-        return Err(BuildError::new("COPY source tree is too deep"));
-    }
-    let source = if rel.is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(rel)
+    // Only the Mac guest mounts the read-only project share here. Merged
+    // sources and sparse linked copies need the serial destination map.
+    let parallel = cfg!(target_os = "linux")
+        && seen.is_none()
+        && !mode.preserve_owner
+        && mode.ignore.is_some()
+        && root.starts_with("/mnt/roka")
+        && Path::new("/etc/roka/macos-guest").is_file();
+    let mut tree = Tree {
+        writer,
+        links,
+        root,
+        mode,
+        ids,
+        emitted,
+        seen,
     };
-    let ignore_rel = if logical_rel.is_empty() {
-        rel
-    } else {
-        logical_rel
-    };
-    // .dockerignore applies to the whole context. --exclude starts at
-    // each source directory and cannot bring back ignored context files.
-    let ignored = mode
-        .ignore
-        .filter(|rules| rules.excluded(Path::new(ignore_rel)));
-    let filtered = if let Some((rules, root)) = mode.exclude {
-        let relative = ignore_rel
-            .strip_prefix(root)
-            .ok_or_else(|| BuildError::new("COPY path is outside its --exclude root"))?;
-        rules.excluded(Path::new(relative)).then_some(rules)
-    } else {
-        None
-    };
-    // A negation can bring back children only within its own rule set.
-    if ignored.is_some_and(|rules| !rules.has_includes())
-        || filtered.is_some_and(|rules| !rules.has_includes())
-    {
-        return Ok(());
-    }
-    let excluded = ignored.is_some() || filtered.is_some();
-    let meta = match fs::symlink_metadata(&source) {
-        Ok(meta) => meta,
-        Err(_) if excluded => return Ok(()),
-        Err(e) => return Err(BuildError::new(format!("inspect COPY source /{rel}: {e}"))),
-    };
-    let owner = match mode.owner {
-        Some(owner) => owner,
-        None if mode.preserve_owner && ids.uids > 1 && ids.gids > 1 => {
-            (u64::from(meta.uid()), u64::from(meta.gid()))
+    tree.run(rel, logical_rel, dest, parallel)
+}
+
+struct Tree<'a, W: std::io::Write> {
+    writer: &'a mut TarWriter<W>,
+    links: &'a mut LinkTracker,
+    root: &'a Path,
+    mode: &'a CopyMode<'a>,
+    ids: IdMap2,
+    emitted: &'a mut usize,
+    seen: &'a mut Option<BTreeMap<String, bool>>,
+}
+
+impl<W: std::io::Write> Tree<'_, W> {
+    fn run(&mut self, rel: &str, logical_rel: &str, dest: &str, parallel: bool) -> Result<()> {
+        if !parallel {
+            return self.emit(rel, logical_rel, dest, 0, false, None);
         }
-        None => (0, 0),
-    };
-    if !excluded && dest.is_empty() && !meta.is_dir() {
-        return Err(BuildError::new(
-            "a file cannot be copied to the image root directly",
-        ));
+        std::thread::scope(|scope| {
+            let mut readers = prefetch::Readers::new(scope);
+            let result = self.emit(rel, logical_rel, dest, 0, false, Some(&mut readers));
+            // An earlier read error takes precedence over a later walk error.
+            readers.finish(self)?;
+            result
+        })
     }
-    let is_dir = meta.is_dir();
-    if !excluded && !dest.is_empty() {
-        match seen.as_ref().and_then(|paths| paths.get(dest)).copied() {
-            Some(false) => {
-                // A later source owns this path with a non-directory. Do not
-                // emit this entry or descend into an overwritten directory.
-                return Ok(());
+
+    fn append(&mut self, source: &Path, meta: &fs::Metadata, dest: &str) -> Result<()> {
+        let owner = match self.mode.owner {
+            Some(owner) => owner,
+            None if self.mode.preserve_owner && self.ids.uids > 1 && self.ids.gids > 1 => {
+                (u64::from(meta.uid()), u64::from(meta.gid()))
             }
-            Some(true) => {
-                // A later directory already owns the metadata for this path;
-                // keep merging files from this earlier directory below it.
+            None => (0, 0),
+        };
+        layer::append_fs_entry(
+            self.writer,
+            source,
+            meta,
+            dest,
+            owner,
+            self.mode.mode,
+            self.links,
+        )
+    }
+
+    fn emit(
+        &mut self,
+        rel: &str,
+        logical_rel: &str,
+        dest: &str,
+        depth: u32,
+        regular: bool,
+        mut readers: Option<&mut prefetch::Readers<'_, '_>>,
+    ) -> Result<()> {
+        let mode = self.mode;
+        let root = self.root;
+        if depth > 256 {
+            return Err(BuildError::new("COPY source tree is too deep"));
+        }
+        let source = if rel.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(rel)
+        };
+        let ignore_rel = if logical_rel.is_empty() {
+            rel
+        } else {
+            logical_rel
+        };
+        // .dockerignore applies to the whole context. --exclude starts at
+        // each source directory and cannot bring back ignored context files.
+        let ignored = mode
+            .ignore
+            .filter(|rules| rules.excluded(Path::new(ignore_rel)));
+        let filtered = if let Some((rules, root)) = mode.exclude {
+            let relative = ignore_rel
+                .strip_prefix(root)
+                .ok_or_else(|| BuildError::new("COPY path is outside its --exclude root"))?;
+            rules.excluded(Path::new(relative)).then_some(rules)
+        } else {
+            None
+        };
+        // A negation can bring back children only within its own rule set.
+        if ignored.is_some_and(|rules| !rules.has_includes())
+            || filtered.is_some_and(|rules| !rules.has_includes())
+        {
+            return Ok(());
+        }
+        let excluded = ignored.is_some() || filtered.is_some();
+        if regular && let Some(pool) = readers.as_deref_mut() {
+            if !excluded {
+                pool.push(self, source, dest, None)?;
+                *self.emitted += 1;
             }
-            None => {
-                // An include rule can bring back a child without its parent.
-                if mode.linked && (depth == 0 || mode.has_includes()) {
-                    emit_link_parents(writer, dest, mode.owner, seen)?;
+            return Ok(());
+        }
+        let meta = match fs::symlink_metadata(&source) {
+            Ok(meta) => meta,
+            Err(_) if excluded => return Ok(()),
+            Err(e) => return Err(BuildError::new(format!("inspect COPY source /{rel}: {e}"))),
+        };
+        if !excluded && dest.is_empty() && !meta.is_dir() {
+            return Err(BuildError::new(
+                "a file cannot be copied to the image root directly",
+            ));
+        }
+        let is_dir = meta.is_dir();
+        if !excluded && !dest.is_empty() {
+            match self
+                .seen
+                .as_ref()
+                .and_then(|paths| paths.get(dest))
+                .copied()
+            {
+                Some(false) => {
+                    // A later source owns this path with a non-directory. Do not
+                    // emit this entry or descend into an overwritten directory.
+                    return Ok(());
                 }
-                layer::append_fs_entry(writer, &source, &meta, dest, owner, mode.mode, links)?;
-                *emitted += 1;
-                if let Some(paths) = seen {
-                    paths.insert(dest.to_string(), is_dir);
+                Some(true) => {
+                    // A later directory already owns the metadata for this path;
+                    // keep merging files from this earlier directory below it.
+                }
+                None => {
+                    // An include rule can bring back a child without its parent.
+                    if mode.linked && (depth == 0 || mode.has_includes()) {
+                        emit_link_parents(self.writer, dest, mode.owner, self.seen)?;
+                    }
+                    if let Some(pool) = readers.as_deref_mut() {
+                        pool.push(self, source.clone(), dest, Some(meta))?;
+                    } else {
+                        self.append(&source, &meta, dest)?;
+                    }
+                    *self.emitted += 1;
+                    if let Some(paths) = self.seen {
+                        paths.insert(dest.to_string(), is_dir);
+                    }
                 }
             }
         }
-    }
-    if is_dir {
-        // Usually the logical (ignore-rule) path is the same as the source.
-        // Only allocate a second string when traversing a resolved alias.
-        let alias = ignore_rel != rel;
-        for name in sorted_names(&source)? {
-            let child_rel = child_path(rel, &name);
-            let child_dest = join_dest(dest, &name)?;
-            let child_logical = alias.then(|| child_path(ignore_rel, &name));
-            emit_source(
-                writer,
-                links,
-                root,
-                &child_rel,
-                child_logical.as_deref().unwrap_or(&child_rel),
-                &child_dest,
-                mode,
-                ids,
-                emitted,
-                seen,
-                depth + 1,
-            )?;
+        if is_dir {
+            let alias = ignore_rel != rel;
+            // Only a regular-file hint allows deferring inspection. Directories
+            // still need an ordered walk for pruning and include rules.
+            let entries = sorted_entries(&source, readers.is_some())?;
+            for (name, regular) in entries {
+                let child_rel = child_path(rel, &name);
+                let child_dest = join_dest(dest, &name)?;
+                let logical = alias.then(|| child_path(ignore_rel, &name));
+                let child_logical = logical.as_deref().unwrap_or(&child_rel);
+                self.emit(
+                    &child_rel,
+                    child_logical,
+                    &child_dest,
+                    depth + 1,
+                    regular,
+                    readers.as_deref_mut(),
+                )?;
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 pub fn join_dest(parent: &str, child: &str) -> Result<String> {

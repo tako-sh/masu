@@ -256,7 +256,6 @@ fn write_inputs<W: Write>(inputs: &BTreeMap<&str, &Input>, out: W) -> Result<W> 
                     IdMap2 { uids: 1, gids: 1 },
                     &mut emitted,
                     &mut seen,
-                    0,
                 )?;
             }
         }

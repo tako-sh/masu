@@ -1953,7 +1953,6 @@ impl<'a> Engine<'a> {
                             self.ids,
                             &mut emitted,
                             &mut seen,
-                            0,
                         )?;
                         continue;
                     }
@@ -2008,7 +2007,6 @@ impl<'a> Engine<'a> {
                     self.ids,
                     &mut emitted,
                     &mut seen,
-                    0,
                 )?;
             }
             if emitted == 0 {
