@@ -38,9 +38,12 @@ if grep -qw roka.restore /proc/cmdline; then
 else
     # A scratch-only build cannot detect missing DHCP, DNS or CA certificates.
     ip -4 route show default | grep -q '^default '
+    test "$(readlink /etc/resolv.conf)" = /run/systemd/resolve/stub-resolv.conf
     grep -q '^nameserver ' /etc/resolv.conf
     as_user timeout 90 roka build /mnt/roka/alpine -t registry-probe
     as_user roka run --rm registry-probe cat /hello | grep -Fx 'hello from the Mac'
+    as_user roka run --rm registry-probe /bin/busybox nslookup registry-1.docker.io |
+        grep -q 'Non-authoritative answer'
     as_user roka build /mnt/roka/project -t probe > /home/roka/image-id
     as_user roka run --rm probe | grep -E '^[0-9]+$'
     echo ROKA_SMOKE_OK
@@ -68,7 +71,7 @@ StandardOutput=journal+console
 StandardError=journal+console
 UNIT
 mkdir -p share/project share/alpine
-printf 'FROM alpine:latest\nCOPY hello /hello\n' >share/alpine/Dockerfile
+printf 'FROM alpine:latest\nRUN apk add --no-cache ca-certificates >/dev/null\nCOPY hello /hello\n' >share/alpine/Dockerfile
 echo 'hello from the Mac' >share/alpine/hello
 gcc -Os -static -s -o share/project/probe ../benchmarks/probe.c
 cp "$(command -v busybox)" share/project/busybox

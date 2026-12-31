@@ -176,6 +176,7 @@ impl RegistryClient {
         let mut auth = session.lock().await.clone();
         let mut refreshed = false;
         let mut retried = false;
+        let mut waited_dns = false;
         loop {
             let mut request = self.client.request(method.clone(), url.clone());
             for (name, value) in headers {
@@ -191,12 +192,28 @@ impl RegistryClient {
                 Some(Authorization::Bearer(token)) => request.bearer_auth(token),
                 None => request,
             };
-            let response = body.apply(request).await?.send().await.map_err(|e| {
-                BuildError::new(format!(
-                    "registry {method} request failed: {}",
-                    request_failure(e)
-                ))
-            })?;
+            let response = match body.apply(request).await?.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    let reason = request_failure(error);
+                    if reason == "DNS lookup failed" && !waited_dns && roka_dns::enabled() {
+                        waited_dns = true;
+                        if let Some(host) = url.host_str()
+                            && let Err(error) = roka_dns::wait_for_host(host).await
+                        {
+                            return Err(BuildError::new(format!(
+                                "registry {method} request failed: {error}"
+                            )));
+                        }
+                        if url.host_str().is_some() {
+                            continue;
+                        }
+                    }
+                    return Err(BuildError::new(format!(
+                        "registry {method} request failed: {reason}"
+                    )));
+                }
+            };
             if !retried
                 && matches!(method, Method::GET | Method::HEAD)
                 && let Some(delay) = retry_delay(response.status(), response.headers())
@@ -271,16 +288,36 @@ impl RegistryClient {
     }
 
     async fn fetch_token(&self, reference: &ImageRef, url: Url) -> Result<String> {
-        let mut request = self.client.get(url);
-        if let Some((user, pass)) = self.credentials.lookup(reference).await {
-            request = request.basic_auth(user, Some(pass));
-        }
-        let response = request.send().await.map_err(|e| {
-            BuildError::new(format!(
-                "registry token request failed: {}",
-                request_failure(e)
-            ))
-        })?;
+        let credentials = self.credentials.lookup(reference).await;
+        let mut waited_dns = false;
+        let response = loop {
+            let mut request = self.client.get(url.clone());
+            if let Some((user, pass)) = &credentials {
+                request = request.basic_auth(user, Some(pass));
+            }
+            match request.send().await {
+                Ok(response) => break response,
+                Err(error) => {
+                    let reason = request_failure(error);
+                    if reason == "DNS lookup failed" && !waited_dns && roka_dns::enabled() {
+                        waited_dns = true;
+                        if let Some(host) = url.host_str()
+                            && let Err(error) = roka_dns::wait_for_host(host).await
+                        {
+                            return Err(BuildError::new(format!(
+                                "registry token request failed: {error}"
+                            )));
+                        }
+                        if url.host_str().is_some() {
+                            continue;
+                        }
+                    }
+                    return Err(BuildError::new(format!(
+                        "registry token request failed: {reason}"
+                    )));
+                }
+            }
+        };
         if response.status() != StatusCode::OK {
             return Err(BuildError::new(format!(
                 "registry authorization failed with HTTP {}",

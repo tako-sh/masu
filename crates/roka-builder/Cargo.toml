@@ -24,6 +24,7 @@ tar.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
 libc = "0.2"
+roka-dns.workspace = true
 base64 = "0.23"
 tokio-util = { version = "0.7", features = ["io"] }
 

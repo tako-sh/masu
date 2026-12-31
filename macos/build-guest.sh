@@ -62,7 +62,11 @@ for unit in roka-runtime.service roka-bridge.socket; do
 done
 printf '[Match]\nName=en* eth*\n[Network]\nDHCP=ipv4\n' >"$root/etc/systemd/network/20-roka.network"
 systemctl --root="$root" enable systemd-networkd systemd-resolved
-ln -sf /run/systemd/resolve/resolv.conf "$root/etc/resolv.conf"
+# Container DNS reaches the resolved stub through slirp; the marker enables
+# bounded resolver waits while the VM network finishes starting.
+ln -sf /run/systemd/resolve/stub-resolv.conf "$root/etc/resolv.conf"
+mkdir -p "$root/etc/roka"
+: >"$root/etc/roka/macos-guest"
 echo roka >"$root/etc/hostname"
 # Start probing the NIC alongside the host transports so DHCP can begin early.
 printf 'virtio_net\nvirtiofs\nvmw_vsock_virtio_transport\nvirtio_balloon\n' >"$root/etc/modules-load.d/roka.conf"

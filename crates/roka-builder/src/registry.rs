@@ -985,16 +985,36 @@ impl RegistryClient {
                     "external registry upload location must use HTTPS",
                 ));
             }
-            let put = self
-                .client
-                .put(target)
-                .header(CONTENT_TYPE, "application/octet-stream");
-            body.apply(put).await?.send().await.map_err(|e| {
-                BuildError::new(format!(
-                    "registry storage upload failed: {}",
-                    auth::request_failure(e)
-                ))
-            })?
+            let host = target.host_str().map(str::to_owned);
+            let mut waited_dns = false;
+            loop {
+                let put = self
+                    .client
+                    .put(target.clone())
+                    .header(CONTENT_TYPE, "application/octet-stream");
+                match body.apply(put).await?.send().await {
+                    Ok(response) => break response,
+                    Err(error) => {
+                        let reason = auth::request_failure(error);
+                        if reason == "DNS lookup failed" && !waited_dns && roka_dns::enabled() {
+                            waited_dns = true;
+                            if let Some(host) = &host
+                                && let Err(error) = roka_dns::wait_for_host(host).await
+                            {
+                                return Err(BuildError::new(format!(
+                                    "registry storage upload failed: {error}"
+                                )));
+                            }
+                            if host.is_some() {
+                                continue;
+                            }
+                        }
+                        return Err(BuildError::new(format!(
+                            "registry storage upload failed: {reason}"
+                        )));
+                    }
+                }
+            }
         };
         if !response.status().is_success() {
             return Err(BuildError::new(format!(

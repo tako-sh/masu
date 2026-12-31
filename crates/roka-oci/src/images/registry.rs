@@ -40,6 +40,33 @@ fn pinned(name: &str, pin: &str) -> String {
     format!("docker://{repo}@{pin}")
 }
 
+fn registry_host(name: &str) -> &str {
+    let first = name.split('/').next().unwrap_or(name);
+    let host = if name.contains('/')
+        && (first == "localhost" || first.contains('.') || first.contains(':'))
+    {
+        first
+    } else {
+        return "registry-1.docker.io";
+    };
+    let host = match host.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => {
+            host
+        }
+        _ => host,
+    };
+    match host {
+        "docker.io" | "index.docker.io" | "registry-1.docker.io" => "registry-1.docker.io",
+        _ => host,
+    }
+}
+
+async fn wait_registry_host(name: &str) -> Result<(), String> {
+    roka_dns::wait_for_host(registry_host(name))
+        .await
+        .map_err(|error| error.to_string())
+}
+
 const SKOPEO: &str = "/usr/bin/skopeo";
 
 /// Registry units execute a fixed binary independently of the caller's PATH.
@@ -340,6 +367,7 @@ pub(super) async fn resolve(
     let pin = match requested {
         Some(pin) => pin.to_owned(),
         None => {
+            wait_registry_host(name).await?;
             let mut unit = SkopeoUnit::new();
             let output = timeout(
                 Duration::from_secs(90),
@@ -443,6 +471,12 @@ async fn transfer(
     stage: &Path,
     download: Option<&Path>,
 ) -> Result<String, String> {
+    if let Some(name) = source.strip_prefix("docker://") {
+        wait_registry_host(name).await?;
+    }
+    if let Some(name) = destination.strip_prefix("docker://") {
+        wait_registry_host(name).await?;
+    }
     let mut unit = SkopeoUnit::new();
     let mut child = match skopeo(arch, stage, 1200, &unit.name)
         .stderr(Stdio::piped())
@@ -679,6 +713,22 @@ mod tests {
         ] {
             assert!(destination(invalid, &pin).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn registry_hosts_match_docker_reference_normalization() {
+        assert_eq!(registry_host("alpine:latest"), "registry-1.docker.io");
+        assert_eq!(registry_host("library/alpine"), "registry-1.docker.io");
+        assert_eq!(
+            registry_host("docker.io/library/alpine"),
+            "registry-1.docker.io"
+        );
+        assert_eq!(registry_host("ghcr.io/org/app:tag"), "ghcr.io");
+        assert_eq!(registry_host("localhost:5000/app"), "localhost");
+        assert_eq!(
+            registry_host("registry.example:5443/team/app"),
+            "registry.example"
+        );
     }
 
     #[test]
