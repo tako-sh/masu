@@ -46,7 +46,10 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         boot.commandLine = "console=hvc0 root=/dev/vda rw rootwait quiet panic=1"
         let config = VZVirtualMachineConfiguration()
         config.bootLoader = boot
-        config.cpuCount = min(4, ProcessInfo.processInfo.activeProcessorCount)
+        // More CPUs help parallel builds, but raise the idle guest footprint.
+        let requested = ProcessInfo.processInfo.environment["ROKA_VM_CPUS"].flatMap(Int.init) ?? 4
+        config.cpuCount = min(requested, ProcessInfo.processInfo.activeProcessorCount,
+                              VZVirtualMachineConfiguration.maximumAllowedCPUCount)
         config.memorySize = Self.memory
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         config.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]

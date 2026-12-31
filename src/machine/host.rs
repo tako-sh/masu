@@ -49,6 +49,13 @@ fn directory() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+fn vm_cpus(value: &std::ffi::OsStr) -> io::Result<std::num::NonZeroU16> {
+    value
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| Error::other("ROKA_VM_CPUS must be a positive integer up to 65535"))
+}
+
 async fn connect(dir: &Path) -> io::Result<UnixStream> {
     let socket = dir.join("control.sock");
     if let Ok(stream) = UnixStream::connect(&socket).await {
@@ -70,6 +77,11 @@ async fn connect(dir: &Path) -> io::Result<UnixStream> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+    // A running VM keeps its boot configuration. Forward only a validated
+    // number when starting the controller, never the caller's environment.
+    if let Some(value) = env::var_os("ROKA_VM_CPUS") {
+        start.env("ROKA_VM_CPUS", vm_cpus(&value)?.to_string());
+    }
     // Detach from the terminal without detaching foreground CLI commands.
     unsafe {
         start.pre_exec(|| {
@@ -649,6 +661,14 @@ mod tests {
     use super::*;
     use crate::Cli;
     use clap::Parser;
+
+    #[test]
+    fn only_positive_cpu_counts_reach_the_vm_helper() {
+        assert_eq!(vm_cpus("10".as_ref()).unwrap().get(), 10);
+        for value in ["", "0", "-1", "2.5", "8x", "65536"] {
+            assert!(vm_cpus(value.as_ref()).is_err());
+        }
+    }
 
     #[test]
     fn frequent_observations_preserve_idle_deadlines() {
