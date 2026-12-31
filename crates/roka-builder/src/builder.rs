@@ -656,7 +656,15 @@ impl Drop for StageTree {
     }
 }
 
+// Keep the RUN lock through publication. A partial group of copies must
+// never combine artifacts from two executions of a nondeterministic RUN.
+enum OutputCopies {
+    Cached(Vec<Layer>),
+    Building { key: String, _lock: File },
+}
+
 struct StageState {
+    outputs: Option<OutputCopies>,
     index: usize,
     base_count: usize,
     base_reference: Option<ImageRef>,
@@ -710,6 +718,7 @@ impl CopyDestination {
 }
 
 struct Engine<'a> {
+    cancelled: AtomicBool,
     opts: &'a BuildOptions,
     store: Store,
     workspace_path: PathBuf,
@@ -752,6 +761,7 @@ fn run_build(
         named_contexts.insert(name.clone(), canonical);
     }
     let engine = Engine {
+        cancelled: AtomicBool::new(false),
         opts: &opts,
         store,
         workspace_path: workspace.path().to_path_buf(),
@@ -763,53 +773,7 @@ fn run_build(
         deferred,
         named_contexts,
     };
-    let mut stages = Vec::with_capacity(plan.target + 1);
-    for plan_stage in &plan.stages[..=plan.target] {
-        if !plan.required[plan_stage.index] {
-            stages.push(None);
-            continue;
-        }
-        let mut stage = engine.initial_stage(plan_stage, &stages)?;
-        if let BaseSpec::Registry(reference) = &plan_stage.base {
-            stage.base_kind = plan.base_kind(reference);
-        }
-        let triggers = std::mem::take(&mut stage.onbuild);
-        for instruction in triggers.iter().chain(&plan_stage.instructions) {
-            let started = std::time::Instant::now();
-            let result = engine.execute_instruction(&mut stage, instruction, &mut stages, &plan);
-            if trace_enabled() {
-                trace(format!(
-                    "stage {} line {} {} took {:?}",
-                    plan_stage.index,
-                    instruction.line,
-                    instruction.keyword,
-                    started.elapsed()
-                ));
-            }
-            result.map_err(|e| {
-                if instruction.line == 0 {
-                    e.context(format!(
-                        "ONBUILD {}",
-                        instruction.keyword.to_ascii_uppercase()
-                    ))
-                } else {
-                    e.context(format!(
-                        "Dockerfile line {}: {}",
-                        instruction.line,
-                        instruction.keyword.to_ascii_uppercase()
-                    ))
-                }
-            })?;
-        }
-        if let Some(tree) = &mut stage.tree {
-            tree.snapshot = None;
-        }
-        stages.push(Some(stage));
-    }
-    let target = stages
-        .pop()
-        .flatten()
-        .ok_or_else(|| BuildError::new("Dockerfile has no build stages"))?;
+    let (stages, target) = engine.run_stages(&plan)?;
     let image = finish_image(
         engine.store.clone(),
         opts.platform,
@@ -1040,12 +1004,142 @@ fn set_env(config: &mut Map<String, Value>, pairs: impl IntoIterator<Item = (Str
 }
 
 impl<'a> Engine<'a> {
+    fn run_stages(&self, plan: &Plan) -> Result<(Vec<Option<StageState>>, StageState)> {
+        let target = &plan.stages[plan.target];
+        let prefix = plan.independent_prefix();
+        std::thread::scope(|scope| {
+            // One worker can prepare the runtime while its inputs build.
+            // It has no access to unfinished stages, context or cache mounts.
+            let worker = if prefix != 0
+                && let Ok(mut stage) = self.initial_stage(target, &[])
+                && stage.onbuild.is_empty()
+            {
+                std::thread::Builder::new()
+                    .name("roka-target".into())
+                    .spawn_scoped(scope, move || {
+                        self.run_instructions(
+                            &mut stage,
+                            &target.instructions[..prefix],
+                            &mut [],
+                            plan,
+                        )?;
+                        Ok::<_, BuildError>(stage)
+                    })
+                    .ok()
+            } else {
+                None
+            };
+            let mut stages = Vec::with_capacity(plan.target);
+            for stage_plan in &plan.stages[..plan.target] {
+                if !plan.required[stage_plan.index] {
+                    stages.push(None);
+                    continue;
+                }
+                let result = self
+                    .initial_stage(stage_plan, &stages)
+                    .and_then(|mut stage| {
+                        self.run_instructions(
+                            &mut stage,
+                            &stage_plan.instructions,
+                            &mut stages,
+                            plan,
+                        )?;
+                        Ok(stage)
+                    });
+                if result.is_err() {
+                    self.cancelled.store(true, Ordering::Relaxed);
+                }
+                stages.push(Some(result?));
+            }
+            let (mut stage, mut offset) = if let Some(worker) = worker {
+                (
+                    worker
+                        .join()
+                        .map_err(|_| BuildError::new("target stage panicked"))??,
+                    prefix,
+                )
+            } else {
+                (self.initial_stage(target, &stages)?, 0)
+            };
+            if let Some(OutputCopies::Cached(layers)) = stages
+                .last_mut()
+                .and_then(Option::as_mut)
+                .and_then(|s| s.outputs.as_mut())
+            {
+                offset = layers.len();
+                for layer in layers.drain(..) {
+                    stage.layers.push(layer);
+                    self.record_history(&mut stage, "copy", true);
+                }
+            }
+            self.run_instructions(
+                &mut stage,
+                &target.instructions[offset..],
+                &mut stages,
+                plan,
+            )?;
+            if let Some(OutputCopies::Building { key, .. }) = stages
+                .last()
+                .and_then(Option::as_ref)
+                .and_then(|s| s.outputs.as_ref())
+            {
+                self.store.write_outputs(key, &stage.layers)?;
+            }
+            Ok((stages, stage))
+        })
+    }
+
+    fn run_instructions(
+        &self,
+        stage: &mut StageState,
+        instructions: &[Instruction],
+        stages: &mut [Option<StageState>],
+        plan: &Plan,
+    ) -> Result<()> {
+        if let BaseSpec::Registry(reference) = &plan.stages[stage.index].base {
+            stage.base_kind = plan.base_kind(reference);
+        }
+        let triggers = std::mem::take(&mut stage.onbuild);
+        for instruction in triggers.iter().chain(instructions) {
+            let started = std::time::Instant::now();
+            let result = self.execute_instruction(stage, instruction, stages, plan);
+            if trace_enabled() {
+                trace(format!(
+                    "stage {} line {} {} took {:?}",
+                    stage.index,
+                    instruction.line,
+                    instruction.keyword,
+                    started.elapsed()
+                ));
+            }
+            result.map_err(|e| {
+                if instruction.line == 0 {
+                    e.context(format!(
+                        "ONBUILD {}",
+                        instruction.keyword.to_ascii_uppercase()
+                    ))
+                } else {
+                    e.context(format!(
+                        "Dockerfile line {}: {}",
+                        instruction.line,
+                        instruction.keyword.to_ascii_uppercase()
+                    ))
+                }
+            })?;
+        }
+        if let Some(tree) = &mut stage.tree {
+            tree.snapshot = None;
+        }
+        Ok(())
+    }
+
     fn initial_stage(
         &self,
         plan_stage: &crate::plan::StagePlan,
         stages: &[Option<StageState>],
     ) -> Result<StageState> {
         let mut state = StageState {
+            outputs: None,
             index: plan_stage.index,
             base_count: 0,
             base_reference: None,
@@ -1742,6 +1836,9 @@ impl<'a> Engine<'a> {
             && let Some(from) = &flags.from
             && let Some(index) = plan.find_stage(from)
             && let Some(source) = stages.get(index).and_then(Option::as_ref)
+            // A projected RUN has no layer of its own. Only a full content
+            // match or the all-or-nothing output receipt can reuse its files.
+            && source.outputs.is_none()
         {
             let mut input = json!([
                 // Earlier multi-source receipts discarded repeated inputs.
@@ -2033,7 +2130,9 @@ impl<'a> Engine<'a> {
         // Local COPY always walks the current context. A content receipt
         // covers the normalized tar (including paths, ownership and modes)
         // and its exact parents. Avoid keeping blobs for tiny file edits.
-        let reuse = !self.opts.no_cache && copy_key.is_none() && scratch.cacheable();
+        // An unrelated edit can change a source stage's ancestry without
+        // changing the selected subtree. The full content key still applies.
+        let reuse = !self.opts.no_cache && scratch.cacheable();
         let compressed = reuse.then(|| {
             if flags.link {
                 // The normalized tar covers all inputs, including the resolved
@@ -2047,6 +2146,10 @@ impl<'a> Engine<'a> {
             && let Some(layer) = self.store.cached_copy(key, &diff_id, self.opts.compression)
         {
             self.append_cached(stage, layer)?;
+            if let Some(key) = &copy_key {
+                self.store
+                    .write_step(key, stage.layers.last(), CacheKind::Application)?;
+            }
             destination.remember(&self.store, stage.layers.last(), checkpoints)?;
             self.record_history(stage, if is_add { "add" } else { "copy" }, true);
             return Ok(());
@@ -2077,10 +2180,11 @@ impl<'a> Engine<'a> {
                 self.append_tar(stage, &diff_id, file)?;
             }
         }
-        if let Some(key) = copy_key.as_ref().or(compressed.as_ref()) {
+        for key in copy_key.iter().chain(&compressed) {
             self.store
                 .write_step(key, stage.layers.last(), CacheKind::Application)?;
-        } else if !validated && let Some(key) = &validation {
+        }
+        if !validated && let Some(key) = &validation {
             self.store.write_step(key, None, CacheKind::Application)?;
         }
         destination.remember(&self.store, stage.layers.last(), checkpoints)?;
@@ -2532,7 +2636,7 @@ impl<'a> Engine<'a> {
         };
         // Recheck the receipt after acquiring the lock. A concurrent build
         // may have completed the same step while we waited.
-        let _run_lock = cache_key
+        let mut run_lock = cache_key
             .as_deref()
             .map(|key| self.store.lock_entry("run", key))
             .transpose()?;
@@ -2542,6 +2646,24 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
 
+        if let Some(key) = &cache_key
+            && let Some(copies) = plan.output_copies(stage.index, instruction)
+            && let Some(lock) = run_lock.take()
+        {
+            let key = Store::json_cache_key(&json!(["run-outputs-v1", key, copies]));
+            if let Some(layers) = self.store.read_outputs(&key)
+                && layers.len() == copies.len()
+                && layers.iter().all(|layer| {
+                    layer.media_type == self.opts.compression.media_type()
+                        && layer.diff_id_hex().is_ok()
+                        && self.store.verify_blob(layer)
+                })
+            {
+                stage.outputs = Some(OutputCopies::Cached(layers));
+                return Ok(());
+            }
+            stage.outputs = Some(OutputCopies::Building { key, _lock: lock });
+        }
         self.materialize_stage(stage)?;
         let run_user = self.resolve_run_user(stage, &user_setting)?;
         let env = self.env_for_run(stage, run_user.as_ref(), true);
@@ -2553,15 +2675,26 @@ impl<'a> Engine<'a> {
             None
         };
         let snap_started = std::time::Instant::now();
-        let before = match stage.tree.as_mut().expect("materialized").snapshot.take() {
-            Some(previous) => previous,
-            None => layer::snapshot(&tree_root)?,
-        };
+        // File-only consumers read the live tree. When caching is disabled
+        // or the copies themselves are the cache entry, no consumer needs
+        // a layer containing the entire compiler cache and build directory.
+        let before =
+            if stage.outputs.is_some() || (self.opts.no_cache && !plan.needs_layers(stage.index)) {
+                None
+            } else {
+                Some(
+                    match stage.tree.as_mut().expect("materialized").snapshot.take() {
+                        Some(previous) => previous,
+                        None => layer::snapshot(&tree_root)?,
+                    },
+                )
+            };
         trace(format!("snapshot before {:?}", snap_started.elapsed()));
         let run_started = std::time::Instant::now();
         let timeout = (self.opts.run_timeout_secs != 0)
             .then(|| std::time::Duration::from_secs(self.opts.run_timeout_secs));
         let result = exec::run_isolated_as(exec::RunStep {
+            cancelled: &self.cancelled,
             root: &tree_root,
             cwd: &cwd,
             argv: &argv,
@@ -2588,6 +2721,9 @@ impl<'a> Engine<'a> {
                 command_preview(&argv)
             )));
         }
+        let Some(before) = before else {
+            return Ok(());
+        };
         let snap_started = std::time::Instant::now();
         let after = layer::snapshot(&tree_root)?;
         trace(format!("snapshot after {:?}", snap_started.elapsed()));
@@ -3836,6 +3972,7 @@ mod tests {
             fs::write(&input, vec![byte; 256 * 1024])?;
             let workspace = store.workdir()?;
             let engine = Engine {
+                cancelled: AtomicBool::new(false),
                 opts: &opts,
                 store: store.clone(),
                 workspace_path: workspace.path().to_path_buf(),

@@ -92,6 +92,11 @@ pub(crate) struct BaseRecord {
 struct StepRecord {
     kind: CacheKind,
     layer: Option<Layer>,
+    // All output COPY layers of one terminal RUN, published atomically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    outputs: Vec<Layer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outputs_id: Option<String>,
     // Only the content receipt owns the blob. A prefix hint may
     // go stale after eviction and does not extend the lifetime of a layer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -318,12 +323,36 @@ impl Store {
 
     pub fn read_step(&self, key: &str) -> Option<Option<Layer>> {
         self.read_step_with_usage(key)
-            .map(|(record, _)| record.layer)
+            .and_then(|(record, _)| record.outputs.is_empty().then_some(record.layer))
+    }
+
+    pub(crate) fn read_outputs(&self, key: &str) -> Option<Vec<Layer>> {
+        let (record, _) = self.read_step_with_usage(key)?;
+        // Bind the whole ordered group to this RUN and these copy
+        // instructions. A misplaced or partially stale receipt is a miss.
+        let id = record.outputs_id?;
+        (record.layer.is_none()
+            && !record.outputs.is_empty()
+            && id == Store::json_cache_key(&serde_json::json!([key, record.outputs])))
+        .then_some(record.outputs)
+    }
+
+    pub(crate) fn write_outputs(&self, key: &str, layers: &[Layer]) -> Result<()> {
+        self.write_record(
+            key,
+            StepRecord {
+                kind: CacheKind::Application,
+                layer: None,
+                outputs: layers.to_vec(),
+                outputs_id: Some(Store::json_cache_key(&serde_json::json!([key, layers]))),
+                copy: Vec::new(),
+            },
+        )
     }
 
     pub(crate) fn read_copy_destination(&self, key: &str) -> Option<(SystemTime, Vec<CopyHint>)> {
         let (record, used) = self.read_step_with_usage(key)?;
-        record.layer.is_none().then_some((used, record.copy))
+        (record.layer.is_none() && record.outputs.is_empty()).then_some((used, record.copy))
     }
 
     fn read_step_with_usage(&self, key: &str) -> Option<(StepRecord, SystemTime)> {
@@ -336,10 +365,12 @@ impl Store {
         if used.elapsed().unwrap_or_default() >= record.kind.lifetime() {
             return None;
         }
-        if let (Some(lease), Some(layer)) = (&self.lease, &record.layer) {
-            lease
-                .record(&self.blobs_dir().join(layer.digest_hex().ok()?))
-                .ok()?;
+        if let Some(lease) = &self.lease {
+            for layer in record.layer.iter().chain(&record.outputs) {
+                lease
+                    .record(&self.blobs_dir().join(layer.digest_hex().ok()?))
+                    .ok()?;
+            }
         }
         touch(&path);
         Some((record, used))
@@ -356,6 +387,8 @@ impl Store {
             StepRecord {
                 kind,
                 layer: layer.cloned(),
+                outputs: Vec::new(),
+                outputs_id: None,
                 copy: Vec::new(),
             },
         )
@@ -367,6 +400,8 @@ impl Store {
             StepRecord {
                 kind: CacheKind::Application,
                 layer: None,
+                outputs: Vec::new(),
+                outputs_id: None,
                 copy,
             },
         )
@@ -690,7 +725,12 @@ impl Store {
                     read::<StepRecord>(&path).map(|record| {
                         (
                             record.kind,
-                            record.layer.into_iter().map(|layer| layer.digest).collect(),
+                            record
+                                .layer
+                                .into_iter()
+                                .chain(record.outputs)
+                                .map(|layer| layer.digest)
+                                .collect(),
                         )
                     })
                 } else {
@@ -824,6 +864,35 @@ mod tests {
             .map(|d| allocated(&store.blobs_dir().join(d).metadata().unwrap()))
             .sum();
         store.maintenance((records + blobs) * 5 / 4).unwrap();
+    }
+
+    #[test]
+    fn output_groups_are_ordered_pinned_and_evicted_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let layers = vec![layer(&store, 1), layer(&store, 2)];
+        store.write_outputs("a", &layers).unwrap();
+        store.maintenance(DEFAULT_LIMIT).unwrap();
+        assert!(layers.iter().all(|l| store.verify_blob(l)));
+        assert_eq!(store.read_outputs("a").as_ref(), Some(&layers));
+        assert!(store.read_step("a").is_none());
+        assert!(store.read_copy_destination("a").is_none());
+
+        fs::copy(store.step_path("a"), store.step_path("b")).unwrap();
+        assert!(store.read_outputs("b").is_none());
+        let mut record: StepRecord = read(&store.step_path("b")).unwrap();
+        record.outputs.reverse();
+        store.write_record("a", record).unwrap();
+        assert!(store.read_outputs("a").is_none());
+
+        store.write_outputs("a", &layers).unwrap();
+        let live = store.clone().begin_build().unwrap();
+        assert_eq!(live.read_outputs("a").unwrap(), layers);
+        store.maintenance(0).unwrap();
+        assert!(layers.iter().all(|l| store.blob_exists(l)));
+        drop(live);
+        store.maintenance(0).unwrap();
+        assert!(layers.iter().all(|l| !store.blob_exists(l)));
     }
 
     #[test]

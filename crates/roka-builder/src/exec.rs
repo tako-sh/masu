@@ -531,6 +531,13 @@ mod imp {
             .map(|name| CString::new(format!("/dev/{name}")).expect("static device path"))
             .collect();
 
+        // Do not inherit a sibling RUN's open synchronization endpoints.
+        // Only creation and namespace setup are serialized, never execution.
+        static SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let setup = SETUP.lock().unwrap_or_else(|error| error.into_inner());
+        if step.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(BuildError::new("RUN cancelled"));
+        }
         // Two full-duplex socketpairs: a sync channel for user namespace
         // mapping, and a status pipe that carries setup errno codes before
         // exec closes it.
@@ -623,6 +630,7 @@ mod imp {
         unsafe {
             libc::close(sync_fds[0]);
         }
+        drop(setup);
         if let Err(error) = map_result {
             // Closing the sync pipe tells the child to abort. Reap it below.
             let mut status = 0i32;
@@ -684,9 +692,8 @@ mod imp {
                 wait_failed = true;
                 break;
             }
-            if let Some(limit) = timeout
-                && started.elapsed() >= limit
-            {
+            let cancelled = step.cancelled.load(std::sync::atomic::Ordering::Relaxed);
+            if cancelled || timeout.is_some_and(|limit| started.elapsed() >= limit) {
                 unsafe {
                     libc::kill(pid, libc::SIGKILL);
                 }
@@ -698,10 +705,12 @@ mod imp {
                         break;
                     }
                 }
-                return Err(BuildError::new(format!(
-                    "RUN timed out after {}s",
-                    limit.as_secs()
-                )));
+                return Err(BuildError::new(match timeout {
+                    Some(limit) if !cancelled => {
+                        format!("RUN timed out after {}s", limit.as_secs())
+                    }
+                    _ => "RUN cancelled".into(),
+                }));
             }
             if min_free_bytes > 0 && last_disk_check.elapsed() >= disk_period {
                 last_disk_check = Instant::now();
@@ -872,6 +881,9 @@ mod imp {
         }
         if pid > 0 {
             libc::close(status_write);
+            // The supervisor only waits. Release inherited store locks and
+            // descriptors from other build threads as soon as possible.
+            libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);
             let mut status = 0i32;
             loop {
                 let waited = libc::waitpid(pid, &mut status, 0);
@@ -1315,6 +1327,7 @@ mod imp {
 pub(crate) use imp::run_isolated_as;
 
 pub(crate) struct RunStep<'a> {
+    pub cancelled: &'a std::sync::atomic::AtomicBool,
     pub root: &'a Path,
     pub cwd: &'a str,
     pub argv: &'a [String],

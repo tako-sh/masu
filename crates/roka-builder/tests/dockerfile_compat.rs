@@ -115,6 +115,45 @@ async fn filtered_stage_copy_cache_tracks_expanded_rules_in_order() -> Result<()
 }
 
 #[tokio::test]
+async fn stage_copy_reuses_only_identical_selected_content() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir()?;
+    let mut opts = options(dir.path())?;
+    let data = opts.context.join("data");
+    let other = opts.context.join("other");
+    fs::write(&data, vec![1; 160 * 1024])?;
+    fs::write(&other, b"one")?;
+    fs::write(
+        opts.context.join("Dockerfile"),
+        "FROM scratch AS src\nCOPY data other /src/\nFROM scratch\nCOPY --from=src /src/data /out\n",
+    )?;
+    let first = build(opts.clone()).await?;
+    let blob = first.blob_path(&first.layers[0].digest);
+    let original = fs::File::open(&blob)?;
+    fs::write(&other, b"two")?;
+    let second = build(opts.clone()).await?;
+    assert_eq!(first.config_id, second.config_id);
+    // A re-encode would atomically replace the inode even for identical bytes.
+    assert_eq!(original.metadata()?.ino(), blob.metadata()?.ino());
+
+    fs::write(&blob, vec![0; first.layers[0].size as usize])?;
+    fs::write(&other, b"new")?;
+    let repaired = build(opts.clone()).await?;
+    assert_eq!(first.layers, repaired.layers);
+    assert!(repaired.store.verify_blob(&repaired.layers[0]));
+
+    let time = data.metadata()?.modified()?;
+    fs::write(&data, vec![2; 160 * 1024])?;
+    fs::File::open(&data)?.set_modified(time)?;
+    let edited = build(opts.clone()).await?;
+    assert_ne!(first.config_id, edited.config_id);
+    opts.no_cache = true;
+    assert_eq!(edited.config_id, build(opts).await?.config_id);
+    Ok(())
+}
+
+#[tokio::test]
 async fn named_context_filters_use_logical_paths_across_symlinks() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut opts = options(dir.path())?;

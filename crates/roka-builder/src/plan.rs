@@ -177,6 +177,68 @@ impl Plan {
         true
     }
 
+    // COPY --from and RUN bind mounts read the live tree. Only FROM
+    // inherits the layer chain, including through an intermediate parent.
+    pub fn needs_layers(&self, index: usize) -> bool {
+        index == self.target
+            || self.stages[..=self.target].iter().any(|stage| {
+                self.required[stage.index]
+                    && matches!(stage.base, BaseSpec::Stage(parent) if parent == index)
+            })
+    }
+
+    // In this shape the last RUN is observable only through a sequence
+    // of copies into a fresh scratch image. No destination state, inherited
+    // triggers, or mutable context can influence those copies.
+    pub fn output_copies(&self, index: usize, run: &Instruction) -> Option<Vec<&str>> {
+        let target = &self.stages[self.target];
+        if index + 1 != self.target
+            || !matches!(target.base, BaseSpec::Scratch)
+            || self.stages[index].instructions.last() != Some(run)
+        {
+            return None;
+        }
+        let mut copies = Vec::new();
+        for (i, instruction) in target.instructions.iter().enumerate() {
+            match instruction.keyword.as_str() {
+                "copy" if copies.len() == i && instruction.heredocs.is_empty() => {
+                    let source = dockerfile::copy_prefix(&instruction.args, true)
+                        .ok()?
+                        .from?;
+                    if self.find_stage(&source) != Some(index) {
+                        return None;
+                    }
+                    copies.push(instruction.args.as_str());
+                }
+                "arg" | "cmd" | "entrypoint" | "env" | "expose" | "healthcheck" | "label"
+                | "maintainer" | "onbuild" | "shell" | "stopsignal" | "user" | "volume" => (),
+                _ => return None,
+            }
+        }
+        (!copies.is_empty()).then_some(copies)
+    }
+
+    // A separate registry base may begin with its own setup commands.
+    // Stop before any COPY, ADD, RUN flags (including mounts), or other
+    // potential dependency. Leave inherited triggers to the serial path.
+    pub fn independent_prefix(&self) -> usize {
+        let target = &self.stages[self.target];
+        if !matches!(target.base, BaseSpec::Registry(_))
+            || !self.required[..self.target].contains(&true)
+        {
+            return 0;
+        }
+        let mut end = 0;
+        for (index, instruction) in target.instructions.iter().enumerate() {
+            match instruction.keyword.as_str() {
+                "run" if !instruction.args.trim_start().starts_with("--") => end = index + 1,
+                "arg" | "env" | "workdir" | "shell" | "user" | "label" => (),
+                _ => break,
+            }
+        }
+        end
+    }
+
     pub fn base_kind(&self, reference: &ImageRef) -> CacheKind {
         // A single reference can supply both stages. Keep the higher priority.
         let mut kind = CacheKind::Builder;
@@ -387,6 +449,71 @@ mod tests {
         opts.dockerfile = None;
         let _ = dockerfile;
         opts
+    }
+
+    #[test]
+    fn file_consumers_do_not_inherit_layers_but_from_and_target_do() {
+        let text = "FROM scratch AS src\nFROM src AS build\nFROM scratch AS unused\nFROM scratch\nCOPY --from=build /a /a";
+        let plan = Plan::parse(dockerfile::parse(text).unwrap(), &options(text)).unwrap();
+        assert!(plan.needs_layers(0));
+        assert!(!plan.needs_layers(1));
+        assert!(plan.needs_layers(3));
+        let mut opts = options(text);
+        opts.target = Some("build".into());
+        let plan = Plan::parse(dockerfile::parse(text).unwrap(), &opts).unwrap();
+        assert!(plan.needs_layers(1));
+    }
+
+    #[test]
+    fn only_plain_setup_runs_before_the_first_dependency_are_independent() {
+        for (target, end) in [
+            ("alpine\nENV A=b\nRUN true\nWORKDIR /app", 2),
+            ("alpine\nRUN true\nRUN false", 2),
+            ("alpine\nRUN --mount=type=cache,target=/tmp true", 0),
+            (
+                "alpine\nRUN --mount=type=bind,from=build,target=/src true",
+                0,
+            ),
+            ("alpine\nCOPY file /file\nRUN true", 0),
+            ("build\nRUN true", 0),
+            ("scratch\nRUN true", 0),
+        ] {
+            let text =
+                format!("FROM alpine AS build\nFROM {target}\nCOPY --from=build /a /b\nRUN true");
+            let plan = Plan::parse(dockerfile::parse(&text).unwrap(), &options(&text)).unwrap();
+            assert_eq!(plan.independent_prefix(), end, "{target}");
+        }
+    }
+
+    #[test]
+    fn output_groups_require_complete_scratch_copy_consumers() {
+        let plan_for = |target: &str| {
+            let text = format!("FROM alpine AS build\nRUN first\nRUN last\nFROM {target}");
+            Plan::parse(dockerfile::parse(&text).unwrap(), &options(&text)).unwrap()
+        };
+        let plan =
+            plan_for("scratch\nCOPY --from=build /one /one\nCOPY --from=0 /two /two\nCMD /one");
+        let source = &plan.stages[0].instructions;
+        assert!(plan.output_copies(0, &source[0]).is_none());
+        assert_eq!(
+            plan.output_copies(0, &source[1]).unwrap(),
+            ["--from=build /one /one", "--from=0 /two /two"]
+        );
+        for target in [
+            "build\nCOPY --from=build /a /b",
+            "alpine\nCOPY --from=build /a /b",
+            "scratch\nCOPY --from=build /a /b\nCOPY file /file",
+            "scratch\nCOPY --from=build /a /b\nRUN true",
+            "scratch\nARG DEST\nCOPY --from=build /a $DEST",
+            "scratch\nCOPY --from=build /a /b\nCOPY --from=alpine /c /c",
+        ] {
+            let plan = plan_for(target);
+            assert!(
+                plan.output_copies(0, &plan.stages[0].instructions[1])
+                    .is_none(),
+                "{target}"
+            );
+        }
     }
 
     #[test]
