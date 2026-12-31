@@ -51,6 +51,11 @@ for range in subuid subgid; do
     grep -q '^roka:' "$root/etc/$range" || echo 'roka:100000:65536' >>"$root/etc/$range"
 done
 
+# Limit per-CPU free page lists to about 4 MiB total in the default VM.
+# The kernel default kept tens of MiB on these lists after startup.
+mkdir -p "$root/etc/sysctl.d"
+echo 'vm.percpu_pagelist_high_fraction = 512' >"$root/etc/sysctl.d/90-roka-vm.conf"
+
 # Rebuild the guest on upgrade, keep user-owned layers and cache on disk two.
 echo '/dev/vdb /home ext4 defaults,x-systemd.makefs 0 2' >"$root/etc/fstab"
 echo 'd /home/roka 0700 roka roka -' >"$root/etc/tmpfiles.d/roka.conf"

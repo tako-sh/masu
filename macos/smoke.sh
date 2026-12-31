@@ -135,6 +135,7 @@ if [[ -n "$previous" ]]; then
     check_saved before "before upgrade"
 fi
 build_and_write smoke "hello from the Mac"
+test "$("$roka" run --rm smoke cat /proc/sys/vm/percpu_pagelist_high_fraction)" = 512
 "$roka" save smoke -o "$root/smoke.tar"
 "$roka" load -i "$root/smoke.tar" -t restored
 test "$("$roka" run --rm restored)" = "hello from the Mac"
