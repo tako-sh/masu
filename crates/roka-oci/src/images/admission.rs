@@ -1,6 +1,10 @@
 //! Make a private, uncompressed image containing exactly the approved
 //! descriptors. Never pass an uploader-controlled tree or tag to umoci.
-use super::{Mapping, check, ranges};
+use super::{
+    Mapping, check,
+    incremental::{Bounds, Import},
+    ranges,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use oci_spec::image::{
     Arch, Descriptor, Digest, DigestAlgorithm, ImageConfiguration, ImageManifest, MediaType, Os,
@@ -450,11 +454,22 @@ pub(super) fn write_json(
     ))
 }
 
+#[cfg(test)]
 pub(super) fn stage(
     layout: &Path,
     image: &Path,
     pin: &str,
     map: &Mapping,
+) -> Result<(Vec<u8>, tempfile::TempDir)> {
+    prepare(layout, image, pin, map, &mut Import::default())
+}
+
+pub(super) fn prepare(
+    layout: &Path,
+    image: &Path,
+    pin: &str,
+    map: &Mapping,
+    import: &mut Import<'_>,
 ) -> Result<(Vec<u8>, tempfile::TempDir)> {
     let root = File::from(sys::openat2(
         sys::CWD,
@@ -516,11 +531,15 @@ pub(super) fn stage(
     super::write(&dir.join(config.digest().digest()), &bytes)?;
     super::write(&dir.join("version"), b"Directory Transport Version: 1.1\n")?;
     let mut stored = STORED;
-    let mut expanded = EXPANDED;
-    let mut entries = ENTRIES;
-    let mut links = BTreeSet::new();
+    let mut state = import
+        .plan(image_manifest.layers(), diffs)
+        .unwrap_or_else(|| Bounds {
+            expanded: EXPANDED,
+            entries: ENTRIES,
+            links: BTreeSet::new(),
+        });
     let mut layers = Vec::new();
-    for (desc, diff) in image_manifest.layers().iter().zip(diffs) {
+    for (index, (desc, diff)) in image_manifest.layers().iter().zip(diffs).enumerate() {
         local(desc)?;
         check(desc.data().is_none(), "embedded layer unsupported")?;
         let digest = diff.parse::<Digest>().map_err(Error::other)?;
@@ -541,6 +560,11 @@ pub(super) fn stage(
         let mut blob = blob
             .persist(dir.join(desc.digest().digest()))
             .map_err(|e| e.error)?;
+        // Even on a hit, authenticate each new blob into the private
+        // transport. Only decoding and inspecting identical bytes is skipped.
+        if import.skipping(index) {
+            continue;
+        }
         blob.rewind()?;
         let decoded: Box<dyn Read> = match desc.media_type() {
             ty if format_is(ty, MediaType::ImageLayer) => Box::new(blob),
@@ -555,14 +579,15 @@ pub(super) fn stage(
             _ => return Err(Error::other("unsupported layer media type")),
         };
         let mut raw = tempfile::NamedTempFile::new_in(image)?;
-        let size = stream(decoded, raw.as_file_mut(), expanded, diff)?;
+        let size = stream(decoded, raw.as_file_mut(), state.expanded, diff)?;
         raw.as_file_mut().rewind()?;
-        expanded -= size;
-        let digest = if inspect(raw.as_file_mut(), map, &mut entries, &mut links)? {
+        state.expanded -= size;
+        let digest = if inspect(raw.as_file_mut(), map, &mut state.entries, &mut state.links)? {
             rehash(raw.as_file_mut())?
         } else {
             digest
         };
+        import.observe(index, &state, raw.as_file_mut());
         raw.persist(objects.join(digest.digest()))
             .map_err(|e| e.error)?;
         layers.push(Descriptor::new(MediaType::ImageLayer, size, digest));

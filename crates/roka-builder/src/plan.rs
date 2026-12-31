@@ -187,28 +187,34 @@ impl Plan {
             })
     }
 
-    // In this shape the last RUN is observable only through a sequence
-    // of copies into a fresh scratch image. No destination state, inherited
-    // triggers, or mutable context can influence those copies.
+    // The final RUN is observable only through one contiguous group of
+    // copies. Require a known destination before looking up the group.
+    // Any subsequent local inputs are always read separately.
     pub fn output_copies(&self, index: usize, run: &Instruction) -> Option<Vec<&str>> {
         let target = &self.stages[self.target];
         if index + 1 != self.target
-            || !matches!(target.base, BaseSpec::Scratch)
+            || run.keyword != "run"
             || self.stages[index].instructions.last() != Some(run)
         {
             return None;
         }
+        let start = self.independent_prefix();
+        if start == 0 && !matches!(target.base, BaseSpec::Scratch) {
+            return None;
+        }
         let mut copies = Vec::new();
-        for (i, instruction) in target.instructions.iter().enumerate() {
+        for (i, instruction) in target.instructions[start..].iter().enumerate() {
             match instruction.keyword.as_str() {
-                "copy" if copies.len() == i && instruction.heredocs.is_empty() => {
-                    let source = dockerfile::copy_prefix(&instruction.args, true)
-                        .ok()?
-                        .from?;
-                    if self.find_stage(&source) != Some(index) {
-                        return None;
+                "copy" if instruction.heredocs.is_empty() => {
+                    match dockerfile::copy_prefix(&instruction.args, true).ok()?.from {
+                        Some(source)
+                            if copies.len() == i && self.find_stage(&source) == Some(index) =>
+                        {
+                            copies.push(instruction.args.as_str());
+                        }
+                        None if start != 0 => (),
+                        _ => return None,
                     }
-                    copies.push(instruction.args.as_str());
                 }
                 "arg" | "cmd" | "entrypoint" | "env" | "expose" | "healthcheck" | "label"
                 | "maintainer" | "onbuild" | "shell" | "stopsignal" | "user" | "volume" => (),
@@ -232,7 +238,11 @@ impl Plan {
         for (index, instruction) in target.instructions.iter().enumerate() {
             match instruction.keyword.as_str() {
                 "run" if !instruction.args.trim_start().starts_with("--") => end = index + 1,
-                "arg" | "env" | "workdir" | "shell" | "user" | "label" => (),
+                "arg" | "env" | "workdir" | "shell" | "user" | "label" => {
+                    if end != 0 {
+                        end = index + 1;
+                    }
+                }
                 _ => break,
             }
         }
@@ -467,7 +477,7 @@ mod tests {
     #[test]
     fn only_plain_setup_runs_before_the_first_dependency_are_independent() {
         for (target, end) in [
-            ("alpine\nENV A=b\nRUN true\nWORKDIR /app", 2),
+            ("alpine\nENV A=b\nRUN true\nWORKDIR /app", 3),
             ("alpine\nRUN true\nRUN false", 2),
             ("alpine\nRUN --mount=type=cache,target=/tmp true", 0),
             (
@@ -486,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn output_groups_require_complete_scratch_copy_consumers() {
+    fn output_groups_require_complete_copy_consumers() {
         let plan_for = |target: &str| {
             let text = format!("FROM alpine AS build\nRUN first\nRUN last\nFROM {target}");
             Plan::parse(dockerfile::parse(&text).unwrap(), &options(&text)).unwrap()
@@ -499,7 +509,19 @@ mod tests {
             plan.output_copies(0, &source[1]).unwrap(),
             ["--from=build /one /one", "--from=0 /two /two"]
         );
+        let planned = plan_for(
+            "alpine\nRUN true\nWORKDIR /app\nCOPY --from=build /one one\nCOPY --from=0 /two two\nCOPY local .",
+        );
+        assert_eq!(
+            planned
+                .output_copies(0, &planned.stages[0].instructions[1])
+                .unwrap(),
+            ["--from=build /one one", "--from=0 /two two"]
+        );
         for target in [
+            "alpine\nRUN true\nCOPY --from=build /a /b\nCOPY file /file\nCOPY --from=build /c /d",
+            "alpine\nRUN true\nCOPY --from=build /a /b\nRUN true",
+            "alpine\nRUN true\nCOPY --from=build /a /b\nCOPY --from=other /c /d",
             "build\nCOPY --from=build /a /b",
             "alpine\nCOPY --from=build /a /b",
             "scratch\nCOPY --from=build /a /b\nCOPY file /file",

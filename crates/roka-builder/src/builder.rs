@@ -660,10 +660,15 @@ impl Drop for StageTree {
 // never combine artifacts from two executions of a nondeterministic RUN.
 enum OutputCopies {
     Cached(Vec<Layer>),
-    Building { key: String, _lock: File },
+    Building {
+        key: String,
+        count: usize,
+        _lock: File,
+    },
 }
 
 struct StageState {
+    output_parent: Option<String>,
     outputs: Option<OutputCopies>,
     index: usize,
     base_count: usize,
@@ -1029,6 +1034,17 @@ impl<'a> Engine<'a> {
             } else {
                 None
             };
+            // With an independent runtime setup we need its actual filesystem,
+            // config and build args to key the final output group. Join before
+            // taking the last RUN lock. A no-cache build can run in parallel
+            // all the way through, since it never reads or writes a receipt.
+            let deferred = (worker.is_some() && !self.opts.no_cache)
+                .then(|| &plan.stages[plan.target - 1])
+                .and_then(|s| {
+                    s.instructions
+                        .last()
+                        .filter(|run| plan.output_copies(s.index, run).is_some())
+                });
             let mut stages = Vec::with_capacity(plan.target);
             for stage_plan in &plan.stages[..plan.target] {
                 if !plan.required[stage_plan.index] {
@@ -1038,12 +1054,11 @@ impl<'a> Engine<'a> {
                 let result = self
                     .initial_stage(stage_plan, &stages)
                     .and_then(|mut stage| {
-                        self.run_instructions(
-                            &mut stage,
-                            &stage_plan.instructions,
-                            &mut stages,
-                            plan,
-                        )?;
+                        let mut commands = stage_plan.instructions.as_slice();
+                        if stage_plan.index + 1 == plan.target && deferred.is_some() {
+                            commands = &commands[..commands.len() - 1];
+                        }
+                        self.run_instructions(&mut stage, commands, &mut stages, plan)?;
                         Ok(stage)
                     });
                 if result.is_err() {
@@ -1061,14 +1076,25 @@ impl<'a> Engine<'a> {
             } else {
                 (self.initial_stage(target, &stages)?, 0)
             };
+            if let Some(last) = deferred {
+                let (producer, earlier) = stages.split_last_mut().expect("output stage");
+                let producer = producer.as_mut().expect("required output stage");
+                producer.output_parent =
+                    Some(self.filesystem_key(
+                        &stage,
+                        json!(["copy-parent-v1", stage.config, stage.args]),
+                    ));
+                self.run_instructions(producer, std::slice::from_ref(last), earlier, plan)?;
+            }
+            let first_output = stage.layers.len();
             if let Some(OutputCopies::Cached(layers)) = stages
                 .last_mut()
                 .and_then(Option::as_mut)
                 .and_then(|s| s.outputs.as_mut())
             {
-                offset = layers.len();
+                offset += layers.len();
                 for layer in layers.drain(..) {
-                    stage.layers.push(layer);
+                    self.append_cached(&mut stage, layer)?;
                     self.record_history(&mut stage, "copy", true);
                 }
             }
@@ -1078,12 +1104,13 @@ impl<'a> Engine<'a> {
                 &mut stages,
                 plan,
             )?;
-            if let Some(OutputCopies::Building { key, .. }) = stages
+            if let Some(OutputCopies::Building { key, count, .. }) = stages
                 .last()
                 .and_then(Option::as_ref)
                 .and_then(|s| s.outputs.as_ref())
             {
-                self.store.write_outputs(key, &stage.layers)?;
+                self.store
+                    .write_outputs(key, &stage.layers[first_output..first_output + count])?;
             }
             Ok((stages, stage))
         })
@@ -1139,6 +1166,7 @@ impl<'a> Engine<'a> {
         stages: &[Option<StageState>],
     ) -> Result<StageState> {
         let mut state = StageState {
+            output_parent: None,
             outputs: None,
             index: plan_stage.index,
             base_count: 0,
@@ -2001,8 +2029,8 @@ impl<'a> Engine<'a> {
         // Globs and multiple sources have no single timestamp to predict a
         // hit. Checkpoint the final tar after applying ignore and merge rules.
         let track_prefixes = destination.key.is_some()
-            && local_copy
-            && (overlapping || source.as_ref().is_some_and(fs::Metadata::is_dir));
+            && ((local_copy && (overlapping || source.as_ref().is_some_and(fs::Metadata::is_dir)))
+                || flags.from.is_some());
         let emit = |probe: bool| -> Result<_> {
             let mut builder = TarWriter::new(CopyWriter::new(
                 target,
@@ -2647,10 +2675,17 @@ impl<'a> Engine<'a> {
         }
 
         if let Some(key) = &cache_key
+            && (stage.output_parent.is_some()
+                || matches!(plan.stages[plan.target].base, BaseSpec::Scratch))
             && let Some(copies) = plan.output_copies(stage.index, instruction)
             && let Some(lock) = run_lock.take()
         {
-            let key = Store::json_cache_key(&json!(["run-outputs-v1", key, copies]));
+            let key = match &stage.output_parent {
+                Some(parent) => {
+                    Store::json_cache_key(&json!(["run-outputs-v2", key, parent, copies]))
+                }
+                None => Store::json_cache_key(&json!(["run-outputs-v1", key, copies])),
+            };
             if let Some(layers) = self.store.read_outputs(&key)
                 && layers.len() == copies.len()
                 && layers.iter().all(|layer| {
@@ -2662,7 +2697,11 @@ impl<'a> Engine<'a> {
                 stage.outputs = Some(OutputCopies::Cached(layers));
                 return Ok(());
             }
-            stage.outputs = Some(OutputCopies::Building { key, _lock: lock });
+            stage.outputs = Some(OutputCopies::Building {
+                key,
+                count: copies.len(),
+                _lock: lock,
+            });
         }
         self.materialize_stage(stage)?;
         let run_user = self.resolve_run_user(stage, &user_setting)?;

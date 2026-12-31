@@ -8,6 +8,7 @@ mod archive;
 mod assets;
 mod collect;
 pub(crate) use collect::allocated;
+mod incremental;
 mod registry;
 mod unpack;
 
@@ -424,8 +425,34 @@ impl Store {
         pin: &str,
         expected: Option<&str>,
     ) -> io::Result<String> {
+        self.publish_with(stage, layout, pin, expected, incremental::Import::default())
+    }
+
+    fn publish_build(&self, layout: &Path, pin: &str, id: &str) -> io::Result<String> {
+        let stage = self.stage()?;
+        if !roka_dns::enabled() {
+            return self.publish(stage.path(), layout, pin, Some(id));
+        }
+        self.publish_with(
+            stage.path(),
+            layout,
+            pin,
+            Some(id),
+            incremental::Import::local(self),
+        )
+    }
+
+    fn publish_with(
+        &self,
+        stage: &Path,
+        layout: &Path,
+        pin: &str,
+        expected: Option<&str>,
+        mut import: incremental::Import<'_>,
+    ) -> io::Result<String> {
         let synthetic = stage.join("local");
-        let (bytes, transport) = admission::stage(layout, &synthetic, pin, &self.map)?;
+        let (bytes, transport) =
+            admission::prepare(layout, &synthetic, pin, &self.map, &mut import)?;
         let hex = sha(&bytes);
         if let Some(id) = expected {
             check(parse_id(id)? == hex, "imported config ID mismatch")?;
@@ -438,13 +465,27 @@ impl Store {
         }
         let output = stage.join("output");
         private(&output)?;
-        unpack::unpack(&synthetic, &output)?;
-        directory(&output.join("rootfs"))?;
+        let root_bytes = match import.unpack(&synthetic, &output) {
+            Ok(bytes) => bytes,
+            Err(_) if import.reused() => {
+                // Re-admit the same pinned layout in a fresh staging directory.
+                // Never publish a partial result or downgrade a validation error.
+                drop(transport);
+                let fresh = self.stage()?;
+                return self.publish_with(
+                    fresh.path(),
+                    layout,
+                    pin,
+                    expected,
+                    incremental::Import::refresh(self),
+                );
+            }
+            Err(e) => return Err(e),
+        };
         // Publish control metadata only after the unpacker's writable bind
         // mount has gone away. An archive entry never supplies a store key.
         fs::hard_link(transport.path().join(&hex), output.join("config.json"))?;
-        let allocated_bytes = collect::allocated(&output.join("rootfs"))?
-            .saturating_add(collect::allocated(transport.path())?);
+        let allocated_bytes = root_bytes.saturating_add(collect::allocated(transport.path())?);
         fs::rename(transport.path(), output.join("transport"))?;
         write(
             &output.join("record.json"),
@@ -464,6 +505,7 @@ impl Store {
         if !target.try_exists()? {
             sys::renameat_with(sys::CWD, &output, sys::CWD, &target, RenameFlags::NOREPLACE)?;
             directory(&self.objects)?.sync_all()?;
+            import.remember(&hex, pin);
         }
         self.load(&hex).map(|image| image.id)
     }
@@ -579,10 +621,9 @@ pub(crate) async fn import_layout(path: PathBuf, manifest: String, id: String) -
         parse_id(&id)?;
         parse_id(&manifest)?;
         let store = Store::open()?;
-        let stage = store.stage()?;
         // The builder is an untrusted producer. Use the same size, digest,
         // platform and filesystem checks as a registry image.
-        store.publish(stage.path(), &path, &manifest, Some(&id))
+        store.publish_build(&path, &manifest, &id)
     })
     .await
 }

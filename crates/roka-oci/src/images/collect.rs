@@ -281,15 +281,28 @@ impl Store {
 // Charge each inode once, including directory blocks. Publication computes
 // this only for the immutable lower. Writable task storage is separate.
 pub(crate) fn allocated(root: &Path) -> Result<u64> {
+    walk(root, false, |_, _| Ok(()))
+}
+
+pub(super) fn walk(
+    root: &Path,
+    ordered: bool,
+    mut visit: impl FnMut(&Path, &fs::Metadata) -> Result<()>,
+) -> Result<u64> {
     use std::os::unix::fs::MetadataExt;
     let mut links = HashSet::new();
     let mut total = 0u64;
     let mut pending = vec![root.to_owned()];
     while let Some(path) = pending.pop() {
         let stat = path.symlink_metadata()?;
+        visit(&path, &stat)?;
         if stat.is_dir() {
+            let offset = pending.len();
             for entry in fs::read_dir(path)? {
                 pending.push(entry?.path());
+            }
+            if ordered {
+                pending[offset..].sort_unstable_by(|l, r| l.as_os_str().cmp(r.as_os_str()));
             }
         } else if stat.nlink() > 1 && !links.insert((stat.dev(), stat.ino())) {
             continue;

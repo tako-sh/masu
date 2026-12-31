@@ -31,7 +31,33 @@ pub fn checked_umoci() -> Result<&'static str> {
 // host mount is the throwaway output directory. No ambient environment,
 // runtime sockets, application mounts, registry credentials or host /proc.
 pub(super) fn unpack(image: &Path, output: &Path) -> Result<()> {
-    let umoci = checked_umoci()?;
+    sandbox(
+        checked_umoci()?,
+        image,
+        output,
+        &["raw", "unpack", "--image", "/image:verified", "/out/rootfs"],
+    )
+}
+
+// Populate only missing files in the fresh unpack. The immutable image
+// is mounted read-only and never linked into the destination.
+pub(super) fn fill(image: &Path, output: &Path) -> Result<()> {
+    sandbox(
+        "/bin/cp",
+        image,
+        output,
+        &[
+            "--archive",
+            "--reflink=auto",
+            "--no-clobber",
+            "--",
+            "/image/.",
+            "/out/rootfs",
+        ],
+    )
+}
+
+fn sandbox(program: &str, image: &Path, output: &Path, args: &[&str]) -> Result<()> {
     let bubblewrap = if Path::new("/usr/local/libexec/roka/userns/bwrap").try_exists()? {
         "/usr/local/libexec/roka/userns/bwrap"
     } else {
@@ -62,8 +88,8 @@ pub(super) fn unpack(image: &Path, output: &Path) -> Result<()> {
             "--cap-add",
             "CAP_DAC_OVERRIDE",
             "--ro-bind",
-            umoci,
-            "/umoci",
+            program,
+            "/tool",
             "--ro-bind",
             "/lib",
             "/lib",
@@ -91,13 +117,9 @@ pub(super) fn unpack(image: &Path, output: &Path) -> Result<()> {
             "GOMAXPROCS",
             "2",
             "--",
-            "/umoci",
-            "raw",
-            "unpack",
-            "--image",
-            "/image:verified",
-            "/out/rootfs",
-        ]);
+            "/tool",
+        ])
+        .args(args);
     let mut child = cmd.spawn()?;
     let start = Instant::now();
     use rustix::{
