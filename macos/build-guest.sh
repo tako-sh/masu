@@ -54,7 +54,20 @@ done
 # Limit per-CPU free page lists to about 4 MiB total in the default VM.
 # The kernel default kept tens of MiB on these lists after startup.
 mkdir -p "$root/etc/sysctl.d"
-echo 'vm.percpu_pagelist_high_fraction = 512' >"$root/etc/sysctl.d/90-roka-vm.conf"
+# Start address detection immediately on the VM's private NAT uplink.
+# Leave the probe count and the routable network readiness check intact.
+cat >"$root/etc/sysctl.d/90-roka-vm.conf" <<'SYSCTL'
+vm.percpu_pagelist_high_fraction = 512
+net.ipv6.conf.en*.router_solicitation_delay = 0
+net.ipv6.conf.eth*.router_solicitation_delay = 0
+SYSCTL
+
+# systemd 257 defers mount jobs after five mount table events in a
+# second. Let the guest's boot mounts fit in one burst. Keep the rate
+# limit, filesystem checks and normal service ordering in place.
+mkdir -p "$root/etc/systemd/system.conf.d"
+printf '[Manager]\nManagerEnvironment=SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST=32\n' \
+    >"$root/etc/systemd/system.conf.d/90-roka.conf"
 
 # Rebuild the guest on upgrade, keep user-owned layers and cache on disk two.
 echo '/dev/vdb /home ext4 defaults,x-systemd.makefs 0 2' >"$root/etc/fstab"
