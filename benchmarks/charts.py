@@ -1,8 +1,8 @@
 """Shared README charts. Each workload has its own linear scale and Roka baseline."""
 from html import escape
 
-CREAM, CORAL, MINT = "#ffe7c9", "#ff9984", "#98e5c8"
-MUTED, TRACK = "#acd1c9", "#295854"
+CREAM = "#ffe7c9"
+TRACK = "#295854"
 
 
 def chart(columns, engines, unit, mobile):
@@ -30,10 +30,10 @@ def chart(columns, engines, unit, mobile):
         svg.append(f'<rect x="{x}" y="{y}" width="{w:.2f}" height="{h}" fill="{color}" rx="3"/>')
 
     if not mobile:
-        text(pad, 65, unit, MUTED, 34)
+        text(pad, 65, unit, CREAM, 34)
         bar(pad, 92, width - 2 * pad, 2, "#41716b")
         for i, engine in enumerate(engines):
-            text(pad, 167 + i * 118, engine, CORAL if i == 0 else CREAM, 39)
+            text(pad, 167 + i * 118, engine, CREAM, 39)
 
     for index, (name, values) in enumerate(columns):
         if mobile:
@@ -41,7 +41,7 @@ def chart(columns, engines, unit, mobile):
             if index:
                 bar(pad, top + 6, width - 2 * pad, 2, "#41716b")
             text(pad, top + 54, name, size=32)
-            text(width - pad, top + 54, unit, MUTED, 27, anchor="end")
+            text(width - pad, top + 54, unit, CREAM, 27, anchor="end")
         else:
             stride = (width - 272) // len(columns)
             x, span = 272 + index * stride, stride - pad
@@ -49,20 +49,20 @@ def chart(columns, engines, unit, mobile):
 
         for i, engine in enumerate(engines):
             value = values[i]
-            color = CORAL if i == 0 else MINT
-            label = CORAL if i == 0 else CREAM
-            ratio = f"{value / values[0]:.1f}".removesuffix(".0") + "×"
+            multiple = value / values[0]
+            precision = 2 if 0.1 <= multiple < 2 else 1
+            ratio = f"{multiple:.{precision}f}".rstrip("0").rstrip(".") + "×"
             if mobile:
                 y = top + 108 + i * 58
-                text(pad, y, engine, label, 28)
+                text(pad, y, engine, CREAM, 28)
                 x, span, bar_y = 180, 262, y - 17
-                text(562, y, f"{value:.1f}", label, 29, anchor="end")
-                text(width - pad, y, ratio, color, 26, anchor="end")
+                text(562, y, f"{value:.1f}", CREAM, 29, anchor="end")
+                text(width - pad, y, ratio, CREAM, 26, anchor="end")
             else:
                 y = 151 + i * 118
                 bar_y = y + 18
-                text(x, y, f"{value:.1f}", label, 40)
-                text(x + span, y, ratio, color, 34, anchor="end")
+                text(x, y, f"{value:.1f}", CREAM, 40)
+                text(x + span, y, ratio, CREAM, 34, anchor="end")
             bar(x, bar_y, span, 14, TRACK)
-            bar(x, bar_y, span * value / max(values), 14, color)
+            bar(x, bar_y, span * value / max(values), 14, CREAM)
     return "\n".join(svg + ["</svg>", ""])

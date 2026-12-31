@@ -73,41 +73,46 @@ jq '.tree.medians, .file.medians' target/bench/copy.json
 
 ### M1 results
 
-| Measurement | Roka | OrbStack |
-| --- | ---: | ---: |
-| First output (ms) | 7.7 | 87.6 |
-| `run --rm` (ms) | 27.7 | 116.1 |
-| `exec` (ms) | 6.8 | 20.9 |
-| Four parallel runs (ms) | 37.9 | 230.1 |
-| Guest memory, 1 container (MiB) | 150.5 | 514.9 |
-| Guest memory, 10 containers (MiB) | 157.0 | 560.3 |
-| Guest memory, 50 containers (MiB) | 186.1 | 615.1 |
+| Measurement | Roka | OrbStack | Docker Desktop |
+| --- | ---: | ---: | ---: |
+| First output (ms) | 7.8 | 97.4 | 84.3 |
+| `run --rm` (ms) | 27.5 | 133.9 | 145.9 |
+| `exec` (ms) | 6.9 | 22.2 | 45.4 |
+| Four parallel runs (ms) | 50.0 | 250.0 | 279.7 |
+| Cached 4 MiB build (ms) | 11.6 | 199.3 | 140.5 |
+| Cached 4,096-file build (ms) | 254.6 | 296.9 | 237.2 |
+| One file edited out of 4,096 (ms) | 597.9 | 553.4 | 475.9 |
+| Guest memory, 1 container (MiB) | 149.4 | 500.3 | 410.9 |
+| Guest memory, 10 containers (MiB) | 155.1 | 486.8 | 490.0 |
+| Guest memory, 50 containers (MiB) | 183.9 | 527.4 | 840.6 |
 
-The [macOS charts](../README.md#macos) use the [full benchmark report](results/macos-m1-5390832.json) from an Apple M1 Pro with 16 GiB of RAM on macOS 27.2.1. The run used a local build of Roka `5390832` and the same Alpine 3.22 ARM64 image on both engines. The report includes the image digest and individual samples. The default Docker context pointed to OrbStack, so Docker Desktop has no separate measurement.
+The [macOS charts](../README.md#macos) use [measurements from an Apple M1 Pro](results/macos-m1-0a63689.json) with 16 GiB of RAM on macOS 27.2.1. The [Roka package at `0a63689`](https://github.com/tako-sh/roka/actions/runs/52957923658) ran first, followed by OrbStack and Docker Desktop. All three used the same Alpine 3.22 ARM64 image digest. The two Docker contexts each reported zero running containers before the test.
 
 | Engine | vCPUs | Memory visible to Linux |
 | --- | ---: | ---: |
 | Roka | 4 | 1,972 MiB |
 | OrbStack (Docker Engine 29.10.2) | 10 | 8,034 MiB |
+| Docker Desktop (Docker Engine 29.10.2) | 10 | 1,968 MiB |
 
-- **Startup** measures CLI launch to the first byte of output from a new container. The VM was already running and the image was local. The separate Roka VM startup test took a median of 2.49 s across three starts.
-- **Memory** is `MemTotal - MemAvailable` from `/proc/meminfo` inside one sleeping container. The median of five readings at each container count includes applications and other VM activity. Host RAM use requires a separate measurement.
-- **Build validation** checks the edited file in a 4,096-file image. The run excluded the preserved-timestamp comparison because the image loaded by OrbStack still contained the previous contents. The report records the failure under `validation_errors`.
+- **Startup** measures CLI launch to the first byte of output from a new container. The VM was already running and the image was local. The separate Roka VM startup test took a median of 2.51 s across three starts.
+- **Builds** measure the time to build and load a local image. The first test copies a 4 MiB file. The other two use a 4,096-file directory with an ignored edit or a change to one included file. Each timing median uses 20 trials.
+- **Build validation** checks the edited file inside the loaded image. The table uses edits that update the file timestamp. In a separate test that preserved timestamps, OrbStack and Docker Desktop both loaded the previous contents. The report records those failures under `validation_errors` and excludes those trials from the comparison.
+- **Memory** is `MemTotal - MemAvailable` from `/proc/meminfo` inside one sleeping container. The median of five readings at each container count includes applications and other VM activity. The readings exclude macOS host memory.
 
 ### Measure on your Mac
 
-Run [the benchmark](../macos/benchmark.py) in the unpacked Apple Silicon bundle with other workloads closed. To measure both engines, start OrbStack and make sure the Docker CLI, Buildx and the local `orbstack` context are available.
+Run [the benchmark](../macos/benchmark.py) in the unpacked Apple Silicon bundle with other workloads closed. For the three-engine comparison, start OrbStack and Docker Desktop. Check that the Docker CLI and Buildx can access the local `orbstack` and `desktop-linux` contexts.
 
 ```sh
-python3 benchmark.py --compare orbstack > benchmarks-macos.json
+python3 benchmark.py --compare all > benchmarks-macos.json
 ```
 
-Omit `--compare orbstack` to measure Roka alone. Use `--suite timing` or `--suite memory` to run a single suite. The script pins one image digest for the comparison, measures Roka in a disposable VM, then shuts it down before measuring the next engine. It removes its own containers and tags and leaves the active Docker context unchanged.
+Use `--compare orbstack` or `--compare docker` to include just one other engine. Omit `--compare` to measure Roka alone. Use `--suite timing` or `--suite memory` to run a single suite. The script pins one image digest for the comparison, measures Roka in a disposable VM, then shuts it down before measuring the next engine. It removes its own containers and tags and leaves the active Docker context unchanged.
 
-The [manual macOS workflow](../.github/workflows/macos.yml) runs on a dedicated Apple Silicon runner labelled `roka-bench`. Select `orbstack` to include both engines and download the `benchmarks-macos` artifact.
+The [manual macOS workflow](../.github/workflows/macos.yml) runs on a dedicated Apple Silicon runner labelled `roka-bench`. Select both `orbstack` and `docker` for the three-engine comparison and download the `benchmarks-macos` artifact.
 
 Regenerate the macOS charts from the repository root. For a new run, update the macOS rows, hardware details, image descriptions and report links together.
 
 ```sh
-python3 macos/readme.py benchmarks/results/macos-m1-5390832.json
+python3 macos/readme.py benchmarks/results/macos-m1-0a63689.json
 ```

@@ -75,21 +75,28 @@ Roka and Podman ran rootless. Docker ran as root.
 
 ### macOS
 
-Time to first output, `run --rm`, `exec` and four parallel runs in milliseconds on an Apple M1 Pro. Each test used 20 samples with the VM running and the image already pulled. The Roka VM itself took a median of 2.49 s to start.
+Roka, OrbStack and Docker Desktop ran on the same Apple M1 Pro. Each timing uses 20 samples with the VM running and the image already pulled. The Roka VM itself took a median of 2.51 s to start.
 
 <picture>
   <source media="(max-width: 700px)" srcset="assets/benchmark-macos-speed-mobile.svg">
-  <img src="assets/benchmark-macos-speed.svg" alt="Warm container latency on Apple M1 Pro. Median time to first output was 7.7 ms for Roka and 87.6 ms for OrbStack." width="100%">
+  <img src="assets/benchmark-macos-speed.svg" alt="Median time to first output was 7.8 ms for Roka, 97.4 ms for OrbStack and 84.3 ms for Docker Desktop." width="100%">
+</picture>
+
+Build time in milliseconds for a cached 4 MiB file, a cached directory of 4,096 files and a rebuild after editing one file. The edit changed the file’s contents and timestamp.
+
+<picture>
+  <source media="(max-width: 700px)" srcset="assets/benchmark-macos-build-mobile.svg">
+  <img src="assets/benchmark-macos-build.svg" alt="Rebuilding after one edit took 597.9 ms for Roka, 553.4 ms for OrbStack and 475.9 ms for Docker Desktop." width="100%">
 </picture>
 
 Linux guest memory in MiB with 1, 10 and 50 sleeping containers. These readings include all guest activity. The VMs had different memory limits, and the test excludes macOS host memory.
 
 <picture>
   <source media="(max-width: 700px)" srcset="assets/benchmark-macos-memory-mobile.svg">
-  <img src="assets/benchmark-macos-memory.svg" alt="Linux guest memory on Apple M1 Pro. With 50 containers, Roka reported 186.1 MiB and OrbStack reported 615.1 MiB." width="100%">
+  <img src="assets/benchmark-macos-memory.svg" alt="With 50 containers, Roka reported 183.9 MiB, OrbStack 527.4 MiB and Docker Desktop 840.6 MiB of guest memory." width="100%">
 </picture>
 
-[Methodology](benchmarks/README.md#m1-results) · [Run it yourself](benchmarks/README.md#measure-on-your-mac) · [Raw results at `5390832`](benchmarks/results/macos-m1-5390832.json)
+[Methodology](benchmarks/README.md#m1-results) · [Run it yourself](benchmarks/README.md#measure-on-your-mac) · [Raw results at `0a63689`](benchmarks/results/macos-m1-0a63689.json)
 
 ## License
 

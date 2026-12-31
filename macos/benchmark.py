@@ -40,7 +40,7 @@ def measure_copy_tree(project, run, rounds=20, preserve_time=True, marker=None):
         sub.mkdir()
         for index in range(64):
             (sub / str(index)).write_bytes(b"00000000")
-    # OrbStack's BuildKit cache persists across runs. Give both engines the
+    # BuildKit caches persist across runs. Give all engines the
     # same unique tree so an edit can't hit a previous benchmark's layer.
     if marker:
         (src / "0" / "0").write_bytes(marker)
@@ -122,33 +122,40 @@ def arm_image(index):
     raise ValueError("Alpine index has no Linux ARM64 image")
 
 
-class OrbStack:
-    """Use only the local OrbStack engine and its integrated BuildKit builder."""
+class DockerEngine:
+    """Restrict each comparison to its own local engine and integrated builder."""
 
-    def __init__(self):
-        self.command = ["docker", "--context", "orbstack"]
+    def __init__(self, key):
+        self.display, self.context, socket_path = {
+            "orbstack": ("OrbStack", "orbstack", ".orbstack/run/docker.sock"),
+            "docker": ("Docker Desktop", "desktop-linux", ".docker/run/docker.sock"),
+        }[key]
+        self.command = ["docker", "--context", self.context]
         self.env = os.environ.copy()
-        for key in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_DEFAULT_PLATFORM",
+        for var in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_DEFAULT_PLATFORM",
                     "BUILDX_BUILDER", "BUILDKIT_HOST", "DOCKER_BUILDKIT"):
-            self.env.pop(key, None)
+            self.env.pop(var, None)
         self.name = "roka-bench-" + uuid.uuid4().hex
         self.label = "dev.roka.benchmark=" + self.name
         self.tags = []
-        endpoint = self.call("context", "inspect", "orbstack", "--format",
+        endpoint = self.call("context", "inspect", self.context, "--format",
                              "{{.Endpoints.docker.Host}}").decode()
-        local = Path.home() / ".orbstack/run/docker.sock"
+        local = Path.home() / socket_path
         if not endpoint.startswith("unix://") or Path(endpoint[7:]).resolve() != local.resolve():
-            raise ValueError("Expected the local OrbStack Docker socket at ~/.orbstack/run/docker.sock")
+            raise ValueError(f"Expected the local {self.display} socket at {local}")
         info = json.loads(self.call("info", "--format", "{{json .}}"))
         if info["OSType"] != "linux" or info["Architecture"] not in ("arm64", "aarch64"):
-            raise ValueError("Expected the Linux ARM64 OrbStack engine")
+            raise ValueError(f"Expected the Linux ARM64 {self.display} engine")
+        if info["OperatingSystem"] != self.display:
+            raise ValueError(f"Context {self.context} does not point to {self.display}")
         self.metadata = {
+            "context": self.context,
             "docker_server": info["ServerVersion"],
             "kernel": info["KernelVersion"],
             "cpus": info["NCPU"],
             "running_at_start": info["ContainersRunning"],
         }
-        index = self.call("buildx", "imagetools", "inspect", "--builder", "orbstack",
+        index = self.call("buildx", "imagetools", "inspect", "--builder", self.context,
                           "--raw", "docker.io/library/alpine:3.22")
         self.image = arm_image(json.loads(index))
 
@@ -161,7 +168,7 @@ class OrbStack:
         tag = f"{self.name}:build-{len(self.tags)}"
         self.tags.append(tag)
         flags = ["--no-cache"] if "--no-cache" in args else []
-        return ["buildx", "build", "--builder", "orbstack", "--load", "--quiet",
+        return ["buildx", "build", "--builder", self.context, "--load", "--quiet",
                 "--platform", "linux/arm64", "--provenance=false", "-t", tag, *flags, project]
 
     def tree_value(self, project):
@@ -178,10 +185,10 @@ class OrbStack:
             names = {Path(item.name): item for item in tree if item.isfile()}
             target = Path("src/32/0")
             if len(names) != 4096 or target not in names or Path("src/ignored") in names:
-                raise ValueError("Unexpected COPY contents in OrbStack image")
+                raise ValueError(f"Unexpected COPY contents in {self.display} image")
             value = tree.extractfile(names[target]).read()
         if value != (Path(project) / target).read_bytes():
-            raise StaleCopy("OrbStack loaded stale bytes after a source edit")
+            raise StaleCopy(f"{self.display} loaded stale bytes after a source edit")
         return value
 
     def cleanup(self):
@@ -215,25 +222,33 @@ def visible_memory(data):
     return {"visible_used": (total - available) / 1024, "visible_total": total / 1024}
 
 
-def comparison(roka, orb):
-    def pair(left, right):
-        return {stat: {"roka": left[stat], "orbstack": right[stat]} for stat in ("median", "p95")}
+def comparison(roka, peers):
+    engines = {"roka": roka, **peers}
 
-    times = {key: pair(stats, orb["timing_ms"][key])
-             for key, stats in roka["timing_ms"].items() if key in orb["timing_ms"]}
-    memory = {phase: pair(stats["visible_used"], orb["memory_mib"][phase]["visible_used"])
-              for phase, stats in roka["memory_mib"].items() if phase in orb["memory_mib"]}
-    return {"timing_ms": times, "container_visible_used_mib": memory}
+    def shared(section, key=None):
+        rows = {}
+        for name in roka[section]:
+            if not all(name in data[section] for data in peers.values()):
+                continue
+            stats = {engine: data[section][name] for engine, data in engines.items()}
+            if key:
+                stats = {engine: values[key] for engine, values in stats.items()}
+            rows[name] = {stat: {engine: values[stat] for engine, values in stats.items()}
+                          for stat in ("median", "p95")}
+        return rows
+
+    return {"timing_ms": shared("timing_ms"),
+            "container_visible_used_mib": shared("memory_mib", "visible_used")}
 
 
-def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
-    command = orb.command if orb else [str(Path.cwd() / "roka")]
-    env = orb.env if orb else dict(os.environ, HOME=str(home))
+def measure(home, suite, *, image="alpine:3.22", comparison_id=None, peer=None):
+    command = peer.command if peer else [str(Path.cwd() / "roka")]
+    env = peer.env if peer else dict(os.environ, HOME=str(home))
 
     def progress(message):
-        print(f"[{'OrbStack' if orb else 'Roka'}] {message}", file=sys.stderr, flush=True)
+        print(f"[{peer.display if peer else 'Roka'}] {message}", file=sys.stderr, flush=True)
 
-    prefix = orb.name + "-" if orb else ""
+    prefix = peer.name + "-" if peer else ""
     errors = {}
     samples = {}
 
@@ -241,8 +256,8 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
         samples.setdefault(name, []).append((perf_counter_ns() - start) / 1e6)
 
     def run(*args, metric=None, expected=None):
-        build = orb and args[0] == "build"
-        actual = orb.build(*args[1:]) if build else args
+        build = peer and args[0] == "build"
+        actual = peer.build(*args[1:]) if build else args
         start = perf_counter_ns()
         data = subprocess.check_output([*command, *actual], env=env, timeout=180)
         if metric:
@@ -250,10 +265,10 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
         if expected is not None and data.strip() != expected:
             raise ValueError(f"Unexpected {args[0]} output: {data!r}")
         if build and "tree-bench" in args:
-            return orb.tree_value(args[1])
+            return peer.tree_value(args[1])
         return data.strip()
 
-    launch = ("run", "--label", orb.label) if orb else ("run",)
+    launch = ("run", "--label", peer.label) if peer else ("run",)
     probe = (*launch, "--rm", image, "echo", "ready")
     project = home / "project"
     project.mkdir()
@@ -262,13 +277,13 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
     build = ("build", str(project), "-t", "copy-bench")
     timings = suite != "memory"
     ram = {}
-    if not orb:
+    if not peer:
         baseline = processes()
         run("machine", "start", metric="first_boot")
     progress("Pulling Alpine")
     run("pull", image)
     if timings:
-        if not orb:
+        if not peer:
             for _ in range(3):
                 run("machine", "stop")
                 baseline = processes()
@@ -284,7 +299,7 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
         for i in range(5):
             if i:
                 sleep(1)
-            reading = {} if orb else sample_memory(home, baseline, count)
+            reading = {} if peer else sample_memory(home, baseline, count)
             if comparison_id and count:
                 reading.update(visible_memory(run("exec", running[0], "cat", "/proc/meminfo")))
             readings.append(reading)
@@ -298,7 +313,7 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
     if suite != "timing":
         running = []
         try:
-            if not orb:
+            if not peer:
                 sample("0", 0)
             for count in (1, 10, 50):
                 while len(running) < count:
@@ -314,7 +329,7 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
         finally:
             with ThreadPoolExecutor(max_workers=4) as pool:
                 list(pool.map(remove, running))
-        if not orb:
+        if not peer:
             progress("Waiting 40 seconds to measure idle memory")
             sleep(40)
             # Retain the historical key for comparisons with older bundles.
@@ -356,7 +371,7 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
         try:
             measure_copy_tree(home / "tree", run, marker=comparison_id)
         except StaleCopy as error:
-            if not orb:
+            if not peer:
                 raise
             # Never turn a stale BuildKit cache hit into a speedup.
             for key in ("cached_copy_4096_files", "edited_copy_4096_files"):
@@ -375,19 +390,26 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, orb=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--suite", choices=["all", "timing", "memory"], default="all")
-    parser.add_argument("--compare", choices=["orbstack"],
-                        help="also measure a running local OrbStack Docker engine")
+    parser.add_argument("--compare", choices=["orbstack", "docker", "all"],
+                        help="also measure OrbStack, Docker Desktop or both local engines")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         sys.exit("Requires an Apple Silicon Mac")
     if not subprocess.check_output(["./roka-vm", "--check"]).strip().endswith(b"true"):
         sys.exit("Hardware virtualization unavailable")
-    try:
-        orb = OrbStack() if args.compare else None
-    except (OSError, subprocess.SubprocessError, ValueError) as error:
-        sys.exit(f"OrbStack setup failed. Check docker --context orbstack info, Buildx "
-                 f"and access to Docker Hub.\n{error}")
-    shared = {"image": orb.image, "comparison_id": orb.name[-8:].encode()} if orb else {}
+    keys = ("orbstack", "docker") if args.compare == "all" else ([args.compare] if args.compare else [])
+    engines = {}
+    for key in keys:
+        try:
+            engines[key] = DockerEngine(key)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            sys.exit(f"{key} setup failed. Check the Docker context, Buildx and Docker Hub access.\n{error}")
+    shared = {}
+    if engines:
+        images = {engine.image for engine in engines.values()}
+        if len(images) != 1:
+            sys.exit("Selected engines resolved different Alpine digests")
+        shared = {"image": images.pop(), "comparison_id": uuid.uuid4().hex[:8].encode()}
     root = Path(tempfile.mkdtemp(prefix="roka-bench.", dir="/tmp"))
     try:
         result = measure(root, args.suite, **shared)
@@ -398,14 +420,16 @@ def main():
         if stopped.returncode:
             sys.exit(f"Unable to stop benchmark VM. See {root}/.roka/machine.log")
         shutil.rmtree(root)
-    if orb:
-        with tempfile.TemporaryDirectory(prefix="roka-orb.", dir="/tmp") as other:
+    peers = {}
+    for key, engine in engines.items():
+        with tempfile.TemporaryDirectory(prefix=f"roka-{key}.", dir="/tmp") as other:
             try:
-                peer = measure(Path(other), args.suite, orb=orb, **shared)
+                readings = measure(Path(other), args.suite, peer=engine, **shared)
             finally:
-                orb.cleanup()
-        result.update(image=orb.image, orbstack={**orb.metadata, **peer},
-                      comparison=comparison(result, peer))
+                engine.cleanup()
+        peers[key] = {**engine.metadata, **readings}
+    if peers:
+        result.update(image=shared["image"], comparison=comparison(result, peers), **peers)
     commit = Path("revision")
     print(json.dumps({"platform": "macos-arm64", "macos": platform.mac_ver()[0],
                       "commit": commit.read_text().strip() if commit.exists() else None,

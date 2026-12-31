@@ -55,35 +55,46 @@ class CopyTest(unittest.TestCase):
             self.assertEqual(stamps, [stamps[0], stamps[0], stamps[0] + 10**9, stamps[0] + 10**9])
 
 
-class OrbStackTest(unittest.TestCase):
-    def setup_engine(self):
+class DockerEngineTest(unittest.TestCase):
+    def setup_engine(self, key="orbstack", other=False):
+        desktop = key == "docker"
+        context = "desktop-linux" if desktop else "orbstack"
+        folder = ".docker" if desktop else ".orbstack"
         digest = "sha256:" + "a" * 64
         index = {"manifests": [
             {"platform": {"os": "linux", "architecture": "amd64"}, "digest": "sha256:" + "b" * 64},
             {"platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}, "digest": digest},
         ]}
         info = {
+            "OperatingSystem": "Docker Desktop" if desktop != other else "OrbStack",
             "OSType": "linux", "Architecture": "aarch64", "ServerVersion": "28",
             "KernelVersion": "6", "NCPU": 8, "ContainersRunning": 0,
         }
         env = patch.dict(benchmark.os.environ, DOCKER_HOST="tcp://unused", BUILDX_BUILDER="other")
         replies = [
-            f"unix://{Path.home()}/.orbstack/run/docker.sock\n".encode(),
+            f"unix://{Path.home()}/{folder}/run/docker.sock\n".encode(),
             json.dumps(info).encode(), json.dumps(index).encode(),
         ]
         with env, patch.object(benchmark.subprocess, "check_output", side_effect=replies) as call:
-            engine = benchmark.OrbStack()
+            engine = benchmark.DockerEngine(key)
             for args, kwargs in call.call_args_list:
-                self.assertEqual(args[0][:3], ["docker", "--context", "orbstack"])
+                self.assertEqual(args[0][:3], ["docker", "--context", context])
                 self.assertNotIn("DOCKER_HOST", kwargs["env"])
                 self.assertNotIn("BUILDX_BUILDER", kwargs["env"])
         self.assertEqual(engine.image, "docker.io/library/alpine@" + digest)
         return engine
 
+    def test_desktop_and_orbstack_must_be_distinct(self):
+        engine = self.setup_engine("docker")
+        self.assertEqual(engine.build("/work")[:4], ["buildx", "build", "--builder", "desktop-linux"])
+        for key in ["docker", "orbstack"]:
+            with self.assertRaisesRegex(ValueError, "does not point to"):
+                self.setup_engine(key, other=True)
+
     def test_rejects_remote_context_before_contacting_engine(self):
         with patch.object(benchmark.subprocess, "check_output", return_value=b"tcp://remote") as call:
             with self.assertRaisesRegex(ValueError, "local OrbStack"):
-                benchmark.OrbStack()
+                benchmark.DockerEngine("orbstack")
             self.assertEqual(call.call_count, 1)
             self.assertEqual(call.call_args.args[0][3:5], ["context", "inspect"])
 
@@ -133,11 +144,16 @@ class OrbStackTest(unittest.TestCase):
             "memory_mib": {"0": {"guest_used": one}, "1": {"visible_used": one}},
         }
         orb = {"timing_ms": {"exec": two}, "memory_mib": {"1": {"visible_used": two}}}
-        result = benchmark.comparison(roka, orb)
+        result = benchmark.comparison(roka, {"orbstack": orb})
         self.assertEqual(set(result["timing_ms"]), {"exec"})
         self.assertEqual(set(result["container_visible_used_mib"]), {"1"})
         self.assertEqual(result["timing_ms"]["exec"]["median"], {"roka": 1, "orbstack": 2})
         self.assertEqual(result["container_visible_used_mib"]["1"]["p95"], {"roka": 1, "orbstack": 2})
+
+        desktop = {"timing_ms": {"exec": benchmark.summary([3])}, "memory_mib": {}}
+        result = benchmark.comparison(roka, {"orbstack": orb, "docker": desktop})
+        self.assertEqual(result["timing_ms"]["exec"]["median"], {"roka": 1, "orbstack": 2, "docker": 3})
+        self.assertEqual(result["container_visible_used_mib"], {})
 
     def test_visible_memory(self):
         data = benchmark.visible_memory(b"MemTotal: 4096 kB\nMemFree: 150 kB\nMemAvailable: 1024 kB")
