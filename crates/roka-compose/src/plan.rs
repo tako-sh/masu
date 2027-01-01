@@ -1,75 +1,54 @@
 //! Compile a resolved document into project-scoped service requests.
 //! Extensions never participate in runtime fingerprints or ownership labels.
 use crate::{
-    Condition, Dependency, DependencyGraph, Environment, Project, Result, Selection, Value, flag,
-    identifier, keys, map, model::project_name, service, text,
+    Build, Condition, Dependency, DependencyGraph, Project, Result, Selection, Value, identifier,
+    keys, map, model::project_name, service, text,
 };
 use roka_oci::service::Service;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    time::Duration,
 };
 
 pub(crate) const PROJECT: &str = "com.docker.compose.project";
 pub(crate) const SERVICE: &str = "com.docker.compose.service";
 pub(crate) const OWNER: &str = "sh.roka.compose";
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Build {
-    pub context: PathBuf,
-    pub dockerfile: Option<PathBuf>,
-    pub target: Option<String>,
-    pub args: Environment,
-    pub no_cache: bool,
-    pub pull: bool,
-    pub network: String,
+/// Replacement constraints. A controller can apply these to its own rollout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    pub order: UpdateOrder,
+    pub monitor: Duration,
 }
 
-impl Build {
-    fn parse(spec: &Value) -> Result<Self> {
-        keys(
-            spec,
-            &[
-                "context",
-                "dockerfile",
-                "target",
-                "args",
-                "no_cache",
-                "pull",
-                "network",
-            ],
-        )?;
-        let mut args = Environment::new();
-        if let Some(values) = spec.get("args") {
-            for (name, v) in map(values)? {
-                if !v.is_null() {
-                    args.insert(name.clone(), text(v)?.into());
-                }
-            }
-        }
-        let network = spec
-            .get("network")
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateOrder {
+    StopFirst,
+    StartFirst,
+}
+
+impl UpdateConfig {
+    fn parse(value: &Value) -> Result<Self> {
+        keys(value, &["order", "monitor"])?;
+        let order = match value
+            .get("order")
             .map(text)
             .transpose()?
-            .unwrap_or("default");
-        if !matches!(network, "default" | "none") {
-            return Err("unsupported build network".into());
-        }
-        Ok(Self {
-            context: text(&spec["context"])?.into(),
-            dockerfile: spec
-                .get("dockerfile")
-                .map(text)
-                .transpose()?
-                .map(PathBuf::from),
-            target: spec.get("target").map(text).transpose()?.map(String::from),
-            args,
-            network: network.into(),
-            pull: flag(spec, "pull")?,
-            no_cache: flag(spec, "no_cache")?,
-        })
+            .unwrap_or("stop-first")
+        {
+            "start-first" => UpdateOrder::StartFirst,
+            "stop-first" => UpdateOrder::StopFirst,
+            _ => return Err("invalid deploy.update_config.order".into()),
+        };
+        let monitor = match value.get("monitor") {
+            Some(v) => roka_oci::service::parse_duration(&crate::scalar(v)?)
+                .ok_or("invalid deploy.update_config.monitor")?,
+            None => Duration::from_secs(5),
+        };
+        Ok(Self { order, monitor })
     }
 }
 
@@ -101,7 +80,12 @@ pub struct PlannedService {
     pub replicas: u32,
     /// Another service requires this one to exit successfully.
     pub completion_required: bool,
+    #[serde(default)]
+    pub update_config: Option<UpdateConfig>,
     pub build: Option<Build>,
+    /// Only explicit image names are eligible for registry publication.
+    #[serde(default)]
+    pub explicit_image: bool,
     pub pull_policy: String,
     pub platform: Option<String>,
 }
@@ -112,6 +96,8 @@ pub struct Plan {
     /// Dependency order, with deterministic tie breaking.
     pub services: Vec<PlannedService>,
     pub volumes: Vec<String>,
+    #[serde(default)]
+    pub build_inputs: BTreeMap<String, Build>,
     graph: DependencyGraph,
     pub(crate) launch: bool,
     // Disabled profiles and unselected services are never orphans.
@@ -213,10 +199,11 @@ impl Plan {
             }
             services.push(entry);
         }
-        let plan = Self {
+        let mut plan = Self {
             name: name.into(),
             services,
             volumes,
+            build_inputs: BTreeMap::new(),
             graph,
             launch,
             declared: definitions
@@ -225,6 +212,7 @@ impl Plan {
                 .cloned()
                 .collect(),
         };
+        plan.collect_build_inputs(project)?;
         plan.validate_dependencies()?;
         Ok(plan)
     }
@@ -261,6 +249,15 @@ impl Plan {
             }
         }
         Ok(())
+    }
+
+    /// Resolve a declared Compose volume key to the supervisor's qualified name.
+    pub fn volume_name(&self, key: &str) -> Option<&str> {
+        let name = format!("{}_{key}", scope(&self.name));
+        self.volumes
+            .iter()
+            .find(|n| **n == name)
+            .map(String::as_str)
     }
 
     /// Look up a selected service by Compose name.
@@ -335,6 +332,18 @@ impl Plan {
         if let Some(name) = selected.difference(&current).next() {
             return Err(format!("service '{name}' is outside this plan").into());
         }
+        let builds = self
+            .build_order(
+                self.services
+                    .iter()
+                    .filter(|s| s.build.is_some() && selected.contains(s.name.as_str()))
+                    .map(|s| s.name.as_str()),
+            )?
+            .into_iter()
+            .filter(|name| !selected.contains(name))
+            .map(|name| (name.to_owned(), self.build_spec(name).unwrap().clone()))
+            .collect();
+        self.build_inputs = builds;
         self.services.retain(|s| selected.contains(s.name.as_str()));
         Ok(())
     }
@@ -346,6 +355,18 @@ pub(crate) fn pinned(image: &str) -> bool {
 }
 
 impl PlannedService {
+    /// Select an immutable local image. No build context or registry lookup is
+    /// needed on the destination once the controller imports that image.
+    pub fn pin_image(&mut self, id: &str) -> Result<()> {
+        if !pinned(id) {
+            return Err("expected a local SHA-256 image ID".into());
+        }
+        self.request.image = format!("sha256:{}", id.trim_start_matches("sha256:"));
+        self.pull_policy = "never".into();
+        self.build = None;
+        Ok(())
+    }
+
     /// Explicit --build wins over the service policy. --no-build still permits
     /// an explicit registry pull. A local image ID never needs a registry.
     pub fn image_action(&self, mode: BuildMode) -> ImageAction {
@@ -394,7 +415,15 @@ impl PlannedService {
         } else {
             s
         };
-        let build = s.get("build").map(Build::parse).transpose()?;
+        let platform = s.get("platform").map(text).transpose()?;
+        let build = s
+            .get("build")
+            .map(|spec| Build::parse(project, spec, platform))
+            .transpose()?;
+        let update_config = s
+            .pointer("/deploy/update_config")
+            .map(UpdateConfig::parse)
+            .transpose()?;
         let image = match s.get("image") {
             Some(value) => text(value)?.to_owned(),
             None if build.is_some() => format!("{}-{}", project.name()?, name.to_lowercase()),
@@ -404,6 +433,16 @@ impl PlannedService {
             return Err("empty image".into());
         }
         let request = service::create(project, name, s, &image, launch)?;
+        if let Some(update) = update_config {
+            if request.name.is_some() {
+                return Err("update_config requires generated container names".into());
+            }
+            if update.order == UpdateOrder::StartFirst
+                && request.ports.iter().any(|p| p.host.is_some())
+            {
+                return Err("start-first requires dynamic host ports".into());
+            }
+        }
         let replicas = s
             .get("scale")
             .or_else(|| s.pointer("/deploy/replicas"))
@@ -439,8 +478,10 @@ impl PlannedService {
             replicas,
             completion_required: false,
             build,
+            explicit_image: s.get("image").is_some(),
             pull_policy: pull_policy.into(),
-            platform: s.get("platform").map(text).transpose()?.map(String::from),
+            platform: platform.map(String::from),
+            update_config,
         })
     }
 }

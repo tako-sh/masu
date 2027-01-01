@@ -43,13 +43,19 @@ else
     as_user timeout 90 roka build /mnt/roka/alpine -t registry-probe
     as_user roka run --rm registry-probe cat /hello | grep -Fx 'hello from the Mac'
     # Drain every answer so the runtime can finish writing under pipefail.
-    as_user roka run --rm registry-probe /bin/busybox nslookup registry-1.docker.io |
+    as_user roka run --rm --network external registry-probe /bin/busybox nslookup registry-1.docker.io |
         grep -F 'Non-authoritative answer' >/dev/null
     as_user roka build /mnt/roka/project -t probe > /home/roka/image-id
     as_user roka run --rm probe | grep -E '^[0-9]+$'
     # Run even on hosts without vhost-vsock. Check the guest supervisor
     # before the first 60s image interval elapses.
-    as_user roka run -d --name monitored probe /probe hold
+    as_user roka run -d --name monitored -v /mnt/roka/project:/src:ro -v /mnt/roka/work:/work probe /probe hold
+    as_user roka exec monitored /busybox cat /src/Dockerfile | grep -Fx 'FROM scratch'
+    if as_user roka exec monitored /busybox touch /src/changed; then false; fi
+    as_user roka exec monitored /busybox sh -c 'echo from-task > /work/live'
+    grep -Fx from-task /mnt/roka/work/live
+    echo from-host > /mnt/roka/work/live
+    as_user roka exec monitored /busybox cat /work/live | grep -Fx from-host
     deadline=$((SECONDS + 25))
     until as_user roka health monitored | grep -F '"health":"healthy"' >/dev/null; do
         if (( SECONDS >= deadline )); then false; fi
@@ -85,7 +91,8 @@ ExecStart=/bin/bash /smoke
 StandardOutput=journal+console
 StandardError=journal+console
 UNIT
-mkdir -p share/project share/alpine
+mkdir -p share/project share/alpine share/work
+chmod 777 share/work
 printf 'FROM alpine:latest\nRUN apk add --no-cache ca-certificates >/dev/null\nCOPY hello /hello\n' >share/alpine/Dockerfile
 echo 'hello from the Mac' >share/alpine/hello
 gcc -Os -static -s -o share/project/probe ../benchmarks/probe.c

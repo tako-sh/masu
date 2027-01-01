@@ -85,6 +85,7 @@ struct Supervisor {
     fail_watch: bool,
     restart_on_watch: bool,
     fail_job: bool,
+    complete_job: bool,
     change: Option<ReplicaChange>,
 }
 
@@ -150,6 +151,9 @@ impl Supervisor {
                         "started_at":10,"restart_count":0
                     }),
                 );
+                if self.complete_job && v["job"] == true {
+                    self.tasks.get_mut(&id).unwrap()["state"] = json!("exited");
+                }
                 if self.fail_job && v["job"] == true {
                     let task = self.tasks.get_mut(&id).unwrap();
                     task["state"] = json!("exited");
@@ -178,6 +182,11 @@ impl Supervisor {
                         .filter(|v| v["labels"]["com.docker.compose.project"] == name)
                         .collect::<Vec<_>>()
                 )
+            }
+            "Health" => {
+                let task = &self.tasks[v.as_str().unwrap()];
+                self.events.push("monitor".into());
+                json!({"id":v,"state":task["state"],"health":task["health"],"started_at":10,"restart_count":0})
             }
             "Watch" => {
                 let task = &self.tasks[v.as_str().unwrap()];
@@ -212,6 +221,12 @@ impl Supervisor {
                 } else {
                     json!("running")
                 };
+                Value::Null
+            }
+            "Remove" => {
+                let task = self.tasks.remove(v.as_str().unwrap()).unwrap();
+                self.events
+                    .push(format!("discard {}", task["name"].as_str().unwrap()));
                 Value::Null
             }
             "RemoveStopped" => {
@@ -928,5 +943,85 @@ async fn dockerfile_compose_and_supervisor_agree_on_duration_syntax_and_nanos() 
         } else {
             assert!(plan.is_err() && image.is_err(), "{value}");
         }
+    }
+}
+
+#[tokio::test]
+async fn unchanged_successful_jobs_are_reused_until_forced_or_failed() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    fs::create_dir(home.join("roka-oci")).unwrap();
+    let socket = UnixListener::bind(home.join("roka-oci/control.sock")).unwrap();
+    fs::write(
+        home.join("compose.yaml"),
+        r#"
+services:
+  init: {image: redis:7}
+  api:
+    image: redis:7
+    depends_on: {init: {condition: service_completed_successfully}}
+"#,
+    )
+    .unwrap();
+    let mut engine = Supervisor {
+        complete_job: true,
+        ..Supervisor::default()
+    };
+    for _ in 0..2 {
+        engine.run(home, &socket, &["up", "-d"]).await;
+    }
+    assert_eq!(engine.events.iter().filter(|e| *e == "run init").count(), 1);
+    assert!(!engine.events.iter().any(|e| e.starts_with("Start ")));
+    let job = engine
+        .tasks
+        .values_mut()
+        .find(|t| t["name"] == "test-init-1")
+        .unwrap();
+    job["exit_code"] = json!(1);
+    engine.run(home, &socket, &["up", "-d"]).await;
+    engine
+        .run(home, &socket, &["up", "-d", "--force-recreate"])
+        .await;
+    assert_eq!(engine.events.iter().filter(|e| *e == "run init").count(), 3);
+}
+
+#[tokio::test]
+async fn monitored_update_orders_and_failed_candidate_rollback() {
+    for order in ["start-first", "stop-first"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        fs::create_dir(home.join("roka-oci")).unwrap();
+        let socket = UnixListener::bind(home.join("roka-oci/control.sock")).unwrap();
+        fs::write(home.join("compose.yaml"),format!("services: {{db: {{image: 'redis:7', deploy: {{update_config: {{order: {order}, monitor: 1ms}}}}}}}}")).unwrap();
+        let mut engine = Supervisor::default();
+        engine.run(home, &socket, &["up", "-d"]).await;
+        let original = engine.tasks.keys().next().unwrap().clone();
+        engine.unhealthy = true;
+        let replace = ["up", "-d", "--force-recreate"];
+        let out = engine.output(home, &socket, &replace).await;
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("unhealthy"),
+            "{out:?}"
+        );
+        assert_eq!(engine.tasks.len(), 1);
+        assert_eq!(engine.tasks[&original]["state"], "running");
+        assert_eq!(
+            engine.events.iter().any(|s| s.starts_with("Start ")),
+            order == "stop-first"
+        );
+        engine.unhealthy = false;
+        let offset = engine.events.len();
+        engine.run(home, &socket, &replace).await;
+        assert_eq!(engine.tasks.len(), 1);
+        assert!(!engine.tasks.contains_key(&original));
+        let pos = |prefix: &str| {
+            engine.events[offset..]
+                .iter()
+                .position(|s| s.starts_with(prefix))
+                .unwrap()
+        };
+        assert!(pos("monitor") < pos("remove "));
+        assert_eq!(pos("monitor") < pos("Stop "), order == "start-first");
     }
 }

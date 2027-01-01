@@ -204,6 +204,11 @@ impl Instance {
         call_at(&self.socket, Request::ResolveTask(key.into())).await
     }
 
+    /// Start a retained container by exact ID, for example after a failed replacement.
+    pub async fn start(&self, id: &str) -> Result<(), InstanceError> {
+        call_at(&self.socket, Request::Start(id.into())).await
+    }
+
     /// Request a graceful stop, allowing up to `grace` seconds before a kill.
     pub async fn stop(&self, id: &str, grace: u64) -> Result<(), InstanceError> {
         call_at(&self.socket, Request::Stop(id.into(), grace)).await

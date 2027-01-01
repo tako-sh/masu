@@ -70,6 +70,35 @@ roka compose ps -a --format json
 - Repeating `up` preserves matching containers and replaces changed services. Use `--force-recreate` to replace all selected containers. `--remove-orphans` on `up` or `down` removes services deleted from the file. Failed startup can leave containers available for inspection. Use `ps -a` and `logs` to diagnose them.
 - `stop`, `start` and `restart` operate on existing containers. `exec` runs a noninteractive command. Use `roka exec -it NAME sh` for a terminal.
 
+## Building and replacing services
+
+`build.dockerfile_inline` supplies a Dockerfile directly. `build.additional_contexts` accepts local directories and `service:NAME` references. Roka builds those inputs in dependency order even when you select just the consuming service. An image reference in this list does not add a runtime dependency.
+
+```yaml
+services:
+  web:
+    image: registry.example.com/shop/web:1
+    build:
+      context: .
+      additional_contexts: {assets: ./public}
+      platforms: [linux/amd64, linux/arm64]
+      secrets: [{source: registry_token, target: token}]
+      dockerfile_inline: |
+        FROM alpine
+        RUN --mount=type=secret,id=token,required test -s /run/secrets/token
+        COPY --from=assets . /srv
+    deploy:
+      update_config: {order: start-first, monitor: 5s}
+secrets:
+  registry_token: {environment: REGISTRY_TOKEN}
+```
+
+`roka compose build` tags the local service platform. `roka compose build --push` builds the listed platforms and publishes an image or index for services with explicit image names. Foreign-platform `RUN` steps need a compatible builder or emulation. File and environment secrets are mounted only for the requested build step. Keep secret files out of copy contexts and avoid logging their contents.
+
+For an unchanged `service_completed_successfully` dependency, a subsequent `up` reuses the successful exit. A failed job, changed request, changed image or `--force-recreate` runs the job again. Removing the container also removes that history.
+
+`deploy.update_config` replaces local replicas one at a time. The default order is `stop-first` with a five-second monitor when the section is present. `start-first` keeps the old replica running during readiness checks and requires dynamic or unpublished host ports. Both modes require generated names. After a failed check Roka removes the candidate and restarts a predecessor it stopped. An ambiguous launch result requires reconciliation. Allow enough time for all replicas with `--wait-timeout`. Both generations can appear in service DNS during overlap. Use an external traffic switch when readiness must gate traffic.
+
 ## Container names and DNS
 
 On the same machine, services sharing a Compose network can use the service name and container port, such as `cache:6379`. Roka creates a private default network for each project. No host port is required for this traffic.
@@ -101,9 +130,9 @@ This is a subset of the Compose specification. Roka supports local Dockerfile co
 
 Compose health checks, Dockerfile `HEALTHCHECK` and the supervisor accept the same nonnegative duration syntax, including `1.5s`, `500µs` and `2m1.25s`.
 
-Published ports use TCP on IPv4 loopback. Linux bind mounts require existing directories and [runtime grants](https://github.com/tako-sh/roka/blob/master/systemd/README.md#host-access-for-embedded-services). The Mac VM shares local build contexts read-only and supports named volumes. Host bind mounts are unavailable there. The VM runs native ARM64 images.
+Published ports use TCP on IPv4 loopback. Linux bind mounts require existing directories and [runtime grants](https://github.com/tako-sh/roka/blob/master/systemd/README.md#host-access-for-embedded-services). The Mac VM shares local build contexts read-only and supports named volumes. On macOS, existing host directories can be mounted read-only or read-write through VirtioFS and stay shared until the VM stops. The VM runs native ARM64 images.
 
-Unsupported settings include privileged containers, host networking, external resources, anonymous volumes, UDP publication, remote build contexts, `include`, `extends`, Swarm deployment policies and interactive service settings. Unknown runtime fields fail validation. Extension fields are available to callers and carry no engine behavior.
+Unsupported settings include privileged containers, host networking, external resources, anonymous volumes, UDP publication, remote build contexts, `include`, `extends`, Swarm placement and cluster rollout policies and interactive service settings. Unknown runtime fields fail validation. Extension fields are available to callers and carry no engine behavior.
 
 ## Rust API
 
@@ -218,3 +247,13 @@ For inspection, image operations and existing containers, `project.full_operatio
 Call `plan.down(DownOptions::default()).await?` to remove the selected containers and keep volumes. Set `remove_volumes: true` only on a full plan. The optional timeout overrides the service stop grace period and rounds up to whole seconds.
 
 Use `plan.service_mut("web")` to customize a selected request before launch. The plan also provides `build`, `pull`, `ps`, `stop`, `start`, `restart` and `down`. The CLI handles Mac VM transport. Parsing, resolution and plan inspection work on both platforms.
+
+## Building a controller in Rust
+
+On Linux, `plan.build_for(name, platform)` builds a single architecture without a supervisor. `plan.build_images(name)` returns every declared platform. `plan.prepare_images(mode)` resolves local image IDs without changing containers. On the destination, import the image and use `plan.service_mut(name).unwrap().pin_image(id)?` to prevent registry lookups or rebuilds.
+
+For application-controlled rollouts, `plan.replica_request(name, number, id)` produces a pinned launch request. Assign a unique name, launch it through `roka_oci::client::Instance`, wait for readiness, switch traffic and retire the old ID. Use the same instance for observation and mutations. A controller decides how to recover from a lost reply.
+
+A controller can keep one `roka_oci::network::RouteTable` per network. Its gateway DNS handler calls `resolve` for private names and applies its upstream policy on a miss. For each accepted TCP connection, call `forward_tcp` or use `target` with an existing tunnel. `replace` atomically changes the names and destinations for new lookups and connections. The controller supplies the DNS server, listener sockets and transport.
+
+For offline volume migration, remove all referencing containers, including stopped ones. Use `plan.volume_name("data")` with `roka_oci::client::backup_volume` and `restore_volume` on the respective machines. The archive contains the volume's files, directories and symbolic links under `_data`. Restoration requires a new volume name. For standalone volumes use `roka volume backup data -o data.tar` and `roka volume restore copy -i data.tar`.

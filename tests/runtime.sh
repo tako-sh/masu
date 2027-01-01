@@ -58,6 +58,22 @@ ROKA_TEST_KEY=from-env "$work/build-host" build "$work/mapped" -t "$mapped" \
 test "$(roka run --rm "$mapped" /bin/busybox cat /result)" = 1000
 test "$(roka run --rm "$mapped" /bin/busybox stat -c '%u:%g' /result)" = 1000:1000
 
+# Compose resolves host secrets and uses the same native secret mounts.
+cat > "$work/secret.yaml" <<'COMPOSE'
+services:
+  check:
+    image: localhost/compose-secret:test
+    build:
+      context: ./mapped
+      no_cache: true
+      secrets: [token, {source: session, target: key}]
+secrets:
+  token: {file: ./token}
+  session: {environment: ROKA_TEST_KEY}
+COMPOSE
+ROKA_TEST_KEY=from-env roka compose -p secrets -f "$work/secret.yaml" build check
+test "$(roka run --rm localhost/compose-secret:test /bin/busybox cat /result)" = 1000
+
 # Verify a cached export and repair a same-size corrupted public layer.
 layout="$work/oci"
 export_image() {
@@ -169,6 +185,13 @@ wait_greeting() {
 roka run -d --name greeting --hostname greeting-1 --network services --network-alias hello -v served:/data "$server" \
     /bin/busybox sh -c 'echo welcome > /data/index.html; exec /bin/busybox httpd -f -p 8080 -h /data'
 wait_greeting
+# Identical aliases on disjoint networks must resolve to the right container.
+roka run -d --name elsewhere --network isolated --network-alias hello "$client" \
+    /bin/busybox sh -c 'echo isolated > /index.html; exec /bin/busybox httpd -f -p 8080 -h /'
+test "$(roka run --rm --network isolated "$client" /bin/busybox wget -T 5 -qO- http://hello:8080/)" = isolated
+test "$(roka run --rm --network services "$client" /bin/busybox wget -T 5 -qO- http://hello:8080/)" = welcome
+roka stop -t 1 elsewhere
+roka rm elsewhere
 test "$(roka exec greeting /bin/busybox hostname)" = greeting-1
 test "$(roka run --rm --network services "$client" /bin/busybox wget -T 5 -qO- http://hello:8080/)" = welcome
 
@@ -209,7 +232,13 @@ for _ in {1..100}; do
 done
 test -s "$work/events.jsonl"
 roka stop -t 1 greeting
+if roka volume backup served -o "$work/in-use.tar"; then exit 1; fi
 roka rm greeting
+roka volume backup served -o "$work/served.tar"
+roka volume restore copy -i "$work/served.tar"
+if roka volume restore copy -i "$work/served.tar"; then exit 1; fi
+test "$(roka run --rm -v copy:/data:ro "$client" /bin/busybox cat /data/index.html)" = welcome
+roka volume rm copy
 roka volume rm served
 wait "$watcher"
 jq -se 'map(.kind) == ["snapshot","stopping","exited","removed"] and
@@ -235,7 +264,13 @@ services:
     command: [/bin/busybox, sh, -ec, 'if ! test -s /data/index.html; then echo welcome > /data/index.html; fi']
     volumes: [pages:/data]
   reader:
-    build: ./client
+    build:
+      context: ./client
+      additional_contexts:
+        base: service:init
+      dockerfile_inline: |
+        FROM base
+        COPY --from=base /bin/busybox /check
     command: [/bin/busybox, sleep, "300"]
     depends_on:
       web: {condition: service_healthy}
@@ -248,11 +283,14 @@ addr=$("${stack[@]}" port web 8080)
 test "$(curl --noproxy '*' -fsS "http://$addr/")" = welcome
 test "$("${stack[@]}" exec -T reader /bin/busybox wget -T 5 -qO- http://web:8080/)" = welcome
 web_id=$("${stack[@]}" ps -q web)
+init_id=$("${stack[@]}" ps -a -q init)
+test -n "$init_id"
 test -n "$web_id"
 roka health "$web_id" | jq -e --arg id "$web_id" '.id == $id and .state == "running" and .health == "healthy"'
 roka stats "$web_id" | jq -e --arg id "$web_id" '.[$id] | .cpu_usage_micros != null and .memory_bytes > 0'
 "${stack[@]}" up -d --no-build --wait --wait-timeout 30
 test "$("${stack[@]}" ps -q web)" = "$web_id"
+test "$("${stack[@]}" ps -a -q init)" = "$init_id"
 "${stack[@]}" exec -T web /bin/busybox sh -ec 'echo preserved > /data/index.html'
 "${stack[@]}" down
 "${stack[@]}" up -d --no-build --wait --wait-timeout 30

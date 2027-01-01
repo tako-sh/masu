@@ -234,9 +234,18 @@ async fn runtime_info_at(path: &Path) -> Result<RuntimeInfo, InstanceError> {
 pub async fn create(service: crate::service::Service) -> Result<String, String> {
     call(Request::Create(Box::new(service))).await
 }
+/// Launch once and distinguish a definitive rejection from a lost reply.
+pub async fn run_checked(service: crate::service::Service) -> Result<String, InstanceError> {
+    call_at(
+        &run_dir().join("control.sock"),
+        Request::Run(Box::new(service)),
+    )
+    .await
+}
+
 /// Reserve and launch in a single mutation. Never retry a lost reply.
 pub async fn run(service: crate::service::Service) -> Result<String, String> {
-    call(Request::Run(Box::new(service))).await
+    run_checked(service).await.map_err(|e| e.to_string())
 }
 /// Only MissingTag permits pulling and trying again with a pinned digest.
 pub async fn launch(
@@ -332,23 +341,63 @@ pub async fn load_archive(path: &Path) -> Result<String, String> {
 /// Stream a single-image OCI archive without buffering it in client memory.
 pub async fn save_image(
     reference: &str,
-    mut output: impl tokio::io::AsyncWrite + Unpin,
+    output: impl tokio::io::AsyncWrite + Unpin,
 ) -> Result<(), String> {
-    let mut socket = connect(&Request::Save(reference.into()))
+    download(Request::Save(reference.into()), output).await
+}
+
+/// Stream an offline, qualified named volume as a tar archive. Remove tasks
+/// referencing the volume first, including stopped tasks.
+pub async fn backup_volume(
+    name: &str,
+    output: impl tokio::io::AsyncWrite + Unpin,
+) -> Result<(), String> {
+    download(Request::BackupVolume(name.into()), output).await
+}
+
+/// Restore a volume archive under a new qualified name without overwriting data.
+pub async fn restore_volume(name: &str, archive: &Path) -> Result<(), String> {
+    let file = tokio::fs::File::open(archive).await.map_err(error)?;
+    let meta = file.metadata().await.map_err(error)?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("expected a volume archive".into());
+    }
+    let mut socket = connect(&Request::RestoreVolume(name.into(), meta.len()))
         .await
         .map_err(error)?;
+    protocol::receive::<Reply>(&mut socket)
+        .await
+        .map_err(error)??;
+    if tokio::io::copy(&mut file.take(meta.len()), &mut socket)
+        .await
+        .map_err(error)?
+        != meta.len()
+    {
+        return Err("truncated volume archive".into());
+    }
+    protocol::receive::<Reply>(&mut socket)
+        .await
+        .map_err(error)??;
+    Ok(())
+}
+
+async fn download(
+    request: Request,
+    mut output: impl tokio::io::AsyncWrite + Unpin,
+) -> Result<(), String> {
+    let mut socket = connect(&request).await.map_err(error)?;
     let size = protocol::receive::<Reply>(&mut socket)
         .await
         .map_err(error)??
         .as_u64()
         .filter(|n| *n > 0)
-        .ok_or("Invalid image archive size")?;
+        .ok_or("Invalid archive size")?;
     if tokio::io::copy(&mut socket.take(size), &mut output)
         .await
         .map_err(error)?
         != size
     {
-        return Err("Truncated image archive".into());
+        return Err("Truncated archive".into());
     }
     output.flush().await.map_err(error)
 }

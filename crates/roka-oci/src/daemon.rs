@@ -1005,6 +1005,8 @@ impl Runtime {
             }
             Request::ExecStream { .. }
             | Request::Assets(..)
+            | Request::BackupVolume(_)
+            | Request::RestoreVolume(..)
             | Request::Save(_)
             | Request::GcInstalls(_)
             | Request::ForwardPort(_) => {
@@ -1014,25 +1016,60 @@ impl Runtime {
         Ok(Value::Null)
     }
 
+    fn check_unused(&self, name: &str) -> Result<()> {
+        let inv = self.inventory.lock().unwrap();
+        if !inv.quarantine.is_empty() {
+            return Err("Volume operation suspended for unreconciled tasks".into());
+        }
+        for item in inv.tasks.values() {
+            let spec = &item.record.spec;
+            if spec
+                .mounts
+                .iter()
+                .any(|m| m.kind == "volume" && m.source == name)
+            {
+                return Err(format!("Volume is in use by {}", spec.name));
+            }
+        }
+        Ok(())
+    }
+
+    async fn backup_volume(&self, name: String) -> Result<fs::File> {
+        let _guard = self.mounts.write().await;
+        self.check_unused(&name)?;
+        tokio::task::spawn_blocking(move || spec::volumes::backup(&volume_root(), &name))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    async fn restore_volume(&self, name: String, size: u64, stream: &mut UnixStream) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let mut file =
+            tokio::fs::File::from_std(tempfile::tempfile_in(volume_root()).map_err(error)?);
+        protocol::send(stream, &Reply::Ok(Value::Null))
+            .await
+            .map_err(error)?;
+        if tokio::io::copy(&mut stream.take(size), &mut file)
+            .await
+            .map_err(error)?
+            != size
+        {
+            return Err("Truncated volume archive".into());
+        }
+        file.flush().await.map_err(error)?;
+        let file = file.into_std().await;
+        // No mount lock while receiving bytes. Atomic no-replace publication
+        // also prevents races with first use of a brand new volume.
+        self.check_unused(&name)?;
+        tokio::task::spawn_blocking(move || spec::volumes::restore(&volume_root(), &name, file))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
     async fn remove_volume(&self, name: &str) -> Result<()> {
         let trash = {
             let _guard = self.mounts.write().await;
-            {
-                let inv = self.inventory.lock().unwrap();
-                if !inv.quarantine.is_empty() {
-                    return Err("Volume removal suspended for unreconciled tasks".into());
-                }
-                for item in inv.tasks.values() {
-                    let spec = &item.record.spec;
-                    if spec
-                        .mounts
-                        .iter()
-                        .any(|m| m.kind == "volume" && m.source == name)
-                    {
-                        return Err(format!("Volume is in use by {}", spec.name));
-                    }
-                }
-            }
+            self.check_unused(name)?;
             spec::volumes::retire(&volume_root(), name)?
         };
         tokio::task::spawn_blocking(move || trash.close())
@@ -1118,7 +1155,15 @@ impl Runtime {
             self.reap_installers().await;
             return sent;
         }
+        if let Request::RestoreVolume(name, size) = request {
+            let result = self
+                .restore_volume(name, size, &mut stream)
+                .await
+                .map(|_| Value::Null);
+            return protocol::send(&mut stream, &result).await;
+        }
         let download = match &request {
+            Request::BackupVolume(name) => Some(self.backup_volume(name.clone()).await),
             Request::Assets(reference, source) => {
                 Some(images::copy_assets(reference, source).await)
             }

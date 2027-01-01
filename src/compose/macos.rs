@@ -1,80 +1,86 @@
 //! Resolve files and submit individual build contexts on the Mac. Never ask
 //! the guest to resolve a host path or to interpret the caller's environment.
 use super::{Action, Compose, Result};
-use crate::{Command, cli::BuildArgs, machine::host};
-use roka_compose::{Build, ImageAction, PlannedService};
+use crate::{Command, machine::host};
+use roka_compose::{BuildSecret, ImageAction, Plan};
 use std::process::ExitCode;
 
-// Consume every host path here. A guest can pull a registry image itself,
-// but a local context must go through the host's cached build transport.
-fn host_build(service: &mut PlannedService, action: &Action) -> Option<Build> {
-    let source = service.image_action(action.build_mode());
-    let build = service.build.take()?;
-    let submit = match action {
-        Action::Build { .. } => true,
-        Action::Up { .. } => match source {
-            ImageAction::Skip | ImageAction::Pull => return None,
-            ImageAction::Build | ImageAction::LocalOrBuild => true,
-            ImageAction::LocalOnly | ImageAction::LocalOrPull => false,
-        },
-        _ => false,
-    };
-    // Use the local tag after a build or with --no-build. Also keep buildable
-    // services out of the registry-only compose pull command.
-    service.pull_policy = "never".into();
-    submit.then_some(build)
+// Keep only the build and bind inputs needed for this invocation. A scaled
+// down or registry-only service may still supply a service: image to a build.
+fn select_inputs(plan: &mut Plan, action: &Action) -> Result<()> {
+    let up = matches!(action, Action::Up { .. });
+    let targets: Vec<_> = plan
+        .services
+        .iter()
+        .filter(|s| {
+            s.build.is_some()
+                && (matches!(action, Action::Build { .. })
+                    || up
+                        && matches!(
+                            s.image_action(action.build_mode()),
+                            ImageAction::Build | ImageAction::LocalOrBuild
+                        ))
+        })
+        .map(|s| s.name.as_str())
+        .collect();
+    let needed: std::collections::BTreeSet<_> = plan
+        .build_order(targets)?
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    plan.build_inputs.retain(|name, _| needed.contains(name));
+    for service in &mut plan.services {
+        if !up || service.replicas == 0 {
+            service
+                .request
+                .mounts
+                .retain(|m| !matches!(m, roka_oci::service::Mount::Bind { .. }));
+        }
+        if service.build.is_none() {
+            continue;
+        }
+        let source = service.image_action(action.build_mode());
+        if matches!(action, Action::Build { .. })
+            || up && matches!(source, ImageAction::Build | ImageAction::LocalOrBuild)
+        {
+            service.pull_policy = "build".into();
+        } else {
+            // Avoid pulling a generated local tag for --no-build or compose pull.
+            if !up || !matches!(source, ImageAction::Skip | ImageAction::Pull) {
+                service.pull_policy = "never".into();
+            }
+            let build = service.build.take().unwrap();
+            if needed.contains(&service.name) {
+                plan.build_inputs.insert(service.name.clone(), build);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn run(mut args: Box<Compose>) -> Result<ExitCode> {
     let attach = args.foreground();
     let plan = args.plan.as_mut().ok_or("missing Compose plan")?;
-    let build_only = matches!(args.action, Action::Build { .. });
-    let up = matches!(args.action, Action::Up { .. });
-    if up
-        && plan.services.iter().any(|s| {
-            s.replicas > 0
-                && s.request
-                    .mounts
-                    .iter()
-                    .any(|v| matches!(v, roka_oci::service::Mount::Bind { .. }))
-        })
+    select_inputs(plan, &args.action)?;
+    for build in plan
+        .services
+        .iter_mut()
+        .filter_map(|s| s.build.as_mut())
+        .chain(plan.build_inputs.values_mut())
     {
-        return Err("host bind mounts require Linux. Use a named volume on macOS".into());
-    }
-    for service in &mut plan.services {
-        if let Some(spec) = host_build(service, &args.action) {
-            let status = host::run(Command::Build(BuildArgs {
-                context: spec.context,
-                file: spec.dockerfile,
-                platform: service.platform.clone(),
-                target: spec.target,
-                build_arg: spec.args.into_iter().map(|(k, v)| (k, Some(v))).collect(),
-                build_context: vec![],
-                secret: vec![],
-                secret_values: Default::default(),
-                no_cache: spec.no_cache,
-                pull: spec.pull,
-                network: spec.network,
-                tag: Some(service.request.image.clone()),
-                load: true,
-                compression: Default::default(),
-                oci: None,
-                docker_tar: None,
-                bundle: None,
-                store: None,
-                capture_output: false,
-                run_timeout_secs: None,
-                push: None,
-                remote_only: false,
-            }))
-            .await?;
-            if status != ExitCode::SUCCESS {
-                return Ok(status);
-            }
+        build.context = build.context.canonicalize()?;
+        if let Some(file) = &mut build.dockerfile {
+            *file = build
+                .context
+                .join(&*file)
+                .canonicalize()?
+                .strip_prefix(&build.context)
+                .map_err(|_| "Dockerfile must be inside the build context")?
+                .to_owned();
         }
-    }
-    if build_only {
-        return Ok(ExitCode::SUCCESS);
+        for secret in build.secrets.values_mut() {
+            *secret = BuildSecret::Bytes(secret.read()?);
+        }
     }
     if !attach {
         return host::run(Command::Compose(args)).await;
@@ -85,6 +91,13 @@ pub(crate) async fn run(mut args: Box<Compose>) -> Result<ExitCode> {
     }
     let mut follow = args.clone();
     follow.action = Action::Attach;
+    if let Some(plan) = &mut follow.plan {
+        plan.build_inputs.clear();
+        for service in &mut plan.services {
+            service.build = None;
+            service.request.mounts.clear();
+        }
+    }
     let status = host::run(Command::Compose(args)).await?;
     if status != ExitCode::SUCCESS {
         return Ok(status);
@@ -99,7 +112,7 @@ mod tests {
     use roka_compose::{ComposeFile, Options};
 
     #[test]
-    fn guest_keeps_explicit_pulls_and_never_receives_a_host_context() {
+    fn guest_receives_only_the_builds_chosen_by_image_policy() {
         #[derive(Parser)]
         struct Cli {
             #[command(subcommand)]
@@ -108,12 +121,12 @@ mod tests {
         for (args, scale, policy, submit, guest_policy) in [
             (vec!["up"], 1, "always", false, "always"),
             (vec!["up", "--no-build"], 1, "always", false, "always"),
-            (vec!["up", "--build"], 1, "always", true, "never"),
+            (vec!["up", "--build"], 1, "always", true, "build"),
             (vec!["up"], 0, "missing", false, "missing"),
             (vec!["up", "--build"], 0, "build", false, "build"),
-            (vec!["up"], 1, "missing", true, "never"),
+            (vec!["up"], 1, "missing", true, "build"),
             (vec!["up", "--no-build"], 1, "missing", false, "never"),
-            (vec!["build"], 0, "always", true, "never"),
+            (vec!["build"], 0, "always", true, "build"),
             (vec!["pull"], 1, "always", false, "never"),
         ] {
             let cli = Cli::parse_from(std::iter::once("compose").chain(args));
@@ -125,10 +138,10 @@ mod tests {
                 .unwrap()
                 .plan()
                 .unwrap();
-            let service = &mut plan.services[0];
-            assert_eq!(host_build(service, &cli.action).is_some(), submit);
+            select_inputs(&mut plan, &cli.action).unwrap();
+            let service = &plan.services[0];
+            assert_eq!(service.build.is_some(), submit);
             assert_eq!(service.pull_policy, guest_policy);
-            assert!(service.build.is_none());
         }
     }
 }

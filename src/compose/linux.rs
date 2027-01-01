@@ -19,6 +19,13 @@ pub(crate) async fn run(
     let plan = args.plan.ok_or("missing Compose plan")?;
     match args.action {
         Action::Config { .. } => return Err("config requires a local file".into()),
+        Action::Build { push: true, .. } => {
+            for (service, digest) in plan.build_and_push().await? {
+                stdout
+                    .write_all(format!("{service} {digest}\n").as_bytes())
+                    .await?;
+            }
+        }
         Action::Build { .. } => plan.build().await?,
         Action::Pull { .. } => plan.pull().await?,
         Action::Up {

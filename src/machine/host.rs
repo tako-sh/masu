@@ -118,11 +118,6 @@ fn local_args(cmd: &mut Command) -> io::Result<()> {
             if args.job {
                 return Err(Error::other("--job requires a Linux user service manager"));
             }
-            if args.volume.iter().any(|source| source.starts_with('/')) {
-                return Err(Error::other(
-                    "host bind mounts require Linux. Use a named volume on macOS",
-                ));
-            }
         }
         Command::Build(args) => {
             if args.store.is_some()
@@ -218,16 +213,18 @@ pub(crate) async fn run(mut cmd: Command) -> crate::Result<ExitCode> {
     let mut archive_dir = None;
     let mut archive_out = None;
     match &mut cmd {
-        Command::Load { input, .. } => {
+        Command::Load { input, .. }
+        | Command::Volume(crate::cli::VolumeCommand::Restore { input, .. }) => {
             if !input.is_file() {
-                return Err("expected a local image archive".into());
+                return Err("expected a local archive".into());
             }
             let stage = tempfile::tempdir()?;
             std::fs::copy(&*input, stage.path().join("image.tar"))?;
             *input = stage.path().canonicalize()?;
             archive_dir = Some(stage);
         }
-        Command::Save { output, .. } => {
+        Command::Save { output, .. }
+        | Command::Volume(crate::cli::VolumeCommand::Backup { output, .. }) => {
             archive_out = output.take().map(crate::archive::Output::new).transpose()?;
         }
         _ => {}
@@ -447,24 +444,130 @@ fn project_share(context: &mut PathBuf) -> (String, PathBuf) {
     (key, path)
 }
 
+// Project shares are leased to a single request. Bind shares outlive the CLI
+// for detached tasks. Stable names also keep the Compose request hash stable.
+#[derive(Default)]
+struct Shares(Vec<String>);
+
+impl Shares {
+    fn project(&mut self, root: &mut PathBuf, state: &Path) -> io::Result<()> {
+        *root = root.canonicalize()?;
+        if !root.is_dir()
+            || root.parent().is_none()
+            || state.starts_with(&*root)
+            || root.starts_with(state)
+        {
+            return Err(Error::other("expected a project directory"));
+        }
+        let (key, path) = project_share(root);
+        self.0.extend([
+            "project".into(),
+            key,
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| Error::other("expected UTF-8 share path"))?,
+        ]);
+        Ok(())
+    }
+
+    fn bind(&mut self, source: &mut String, read_only: bool, state: &Path) -> io::Result<()> {
+        let dir = Path::new(source).canonicalize()?;
+        if !dir.is_dir()
+            || dir.parent().is_none()
+            || state.starts_with(&dir)
+            || dir.starts_with(state)
+        {
+            return Err(Error::other(
+                "expected a directory outside the machine state",
+            ));
+        }
+        let path = dir
+            .to_str()
+            .ok_or_else(|| Error::other("expected UTF-8 bind path"))?;
+        let mode = if read_only { "ro" } else { "rw" };
+        let key = format!(
+            "bind-{}",
+            roka_oci::install_scope(&format!("{mode}:{path}"))
+        );
+        *source = format!("/mnt/roka/{key}");
+        if !self
+            .0
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .any(|entry| entry[1] == key)
+        {
+            self.0.extend([mode.into(), key, path.into()]);
+        }
+        Ok(())
+    }
+
+    fn prepare(cmd: &mut Command, state: &Path) -> io::Result<Self> {
+        let mut shares = Shares::default();
+        match cmd {
+            Command::Build(args) => {
+                shares.project(&mut args.context, state)?;
+                for (_, path) in &mut args.build_context {
+                    *path = args.context.join(&*path);
+                }
+            }
+            Command::Load { input, .. }
+            | Command::Volume(crate::cli::VolumeCommand::Restore { input, .. }) => {
+                shares.project(input, state)?;
+                input.push("image.tar");
+            }
+            Command::Run(args) => {
+                for spec in args.volume.iter_mut().filter(|v| v.starts_with('/')) {
+                    let (source, rest) = spec
+                        .split_once(':')
+                        .ok_or_else(|| Error::other("missing volume target"))?;
+                    let mut path = source.to_owned();
+                    let ro = match rest.split_once(':') {
+                        None | Some((_, "rw")) => false,
+                        Some((_, "ro")) => true,
+                        _ => return Err(Error::other("expected ro or rw")),
+                    };
+                    shares.bind(&mut path, ro, state)?;
+                    *spec = format!("{path}:{rest}");
+                }
+            }
+            Command::Compose(args) => {
+                let plan = args
+                    .plan
+                    .as_mut()
+                    .ok_or_else(|| Error::other("missing Compose plan"))?;
+                for s in &mut plan.services {
+                    for mount in &mut s.request.mounts {
+                        if let roka_oci::service::Mount::Bind {
+                            source, read_only, ..
+                        } = mount
+                        {
+                            shares.bind(source, *read_only, state)?;
+                        }
+                    }
+                }
+                for build in plan
+                    .services
+                    .iter_mut()
+                    .filter_map(|s| s.build.as_mut())
+                    .chain(plan.build_inputs.values_mut())
+                {
+                    shares.project(&mut build.context, state)?;
+                    for path in build.additional_contexts.values_mut() {
+                        shares.project(path, state)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(shares)
+    }
+}
+
 async fn submit(client: &mut UnixStream, ports: &Mutex<Ports>) -> io::Result<()> {
     let mut cmd: Command = timeout(Duration::from_secs(5), receive(client)).await??;
-    let share = match &mut cmd {
-        Command::Build(args) => {
-            let share = project_share(&mut args.context);
-            for (_, path) in &mut args.build_context {
-                *path = args.context.join(&*path);
-            }
-            Some(share)
-        }
-        Command::Load { input, .. } => {
-            let share = project_share(input);
-            input.push("image.tar");
-            Some(share)
-        }
-        _ => None,
-    };
-    let mut guest = channel(share).await?;
+    let shares = Shares::prepare(&mut cmd, &directory()?.canonicalize()?)?;
+    let mut guest = channel((!shares.0.is_empty()).then_some(shares.0)).await?;
     if cmd.session().is_some() {
         send(&mut guest.stream, &Request::Execute(Box::new(cmd))).await?;
         return relay_session(client, &mut guest.stream).await;
@@ -842,6 +945,42 @@ mod tests {
         assert_eq!(path, project);
         assert_eq!(project_share(&mut second).1, project);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn binds_are_stable_per_directory_and_access_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().canonicalize().unwrap().join("state");
+        fs::create_dir(&state).unwrap();
+        let project = tmp.path().join("work");
+        fs::create_dir(&project).unwrap();
+        let mut shares = Shares::default();
+        let make = || project.to_str().unwrap().to_owned();
+        let mut ro = make();
+        let mut again = make();
+        let mut rw = make();
+        shares.bind(&mut ro, true, &state).unwrap();
+        shares.bind(&mut again, true, &state).unwrap();
+        shares.bind(&mut rw, false, &state).unwrap();
+        assert!(ro.starts_with("/mnt/roka/bind-"));
+        assert_eq!(ro, again);
+        assert_ne!(ro, rw);
+        assert_eq!(shares.0.len(), 6);
+        for path in [Path::new("/"), tmp.path(), &state] {
+            assert!(
+                shares
+                    .bind(&mut path.display().to_string(), false, &state)
+                    .is_err()
+            );
+        }
+        let spec = format!("{}:/work:ro", project.display());
+        let mut cmd = Cli::try_parse_from(["roka", "run", "-v", &spec, "image"])
+            .unwrap()
+            .command;
+        local_args(&mut cmd).unwrap();
+        Shares::prepare(&mut cmd, &state).unwrap();
+        let Command::Run(args) = cmd else { panic!() };
+        assert_eq!(args.volume, [format!("{ro}:/work:ro")]);
     }
 
     #[tokio::test]

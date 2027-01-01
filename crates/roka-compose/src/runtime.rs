@@ -1,12 +1,13 @@
 //! Project operations use only the local Roka API. Never resolve a container
 //! name a second time during a mutation or replay a lost launch response.
 use crate::{
-    BuildMode, Condition, ImageAction, Plan, PlannedService, Result, Value,
+    BuildMode, Condition, ImageAction, Plan, PlannedService, Result, UpdateOrder, Value,
     model::project_name,
     plan::{OWNER, PROJECT, SERVICE, pinned, scope},
     text,
 };
-use roka_builder::{BuildOptions, ImageRef, NetworkMode, Platform};
+use roka_builder::{ImageRef, Platform};
+mod build;
 use roka_oci::{client, observe::Condition as Ready, service::Service};
 mod readiness;
 use serde::Serialize;
@@ -156,31 +157,6 @@ impl PlannedService {
         Ok(reference.canonical_name())
     }
 
-    async fn build_image(&self) -> Result<String> {
-        let build = self.build.as_ref().ok_or("service has no build context")?;
-        let tag = client::local_tag(&self.reference()?);
-        let mut opts = BuildOptions::new(&build.context);
-        opts.dockerfile = build.dockerfile.clone();
-        opts.target = build.target.clone();
-        opts.build_args = build.args.clone();
-        opts.no_cache = build.no_cache;
-        opts.pull = build.pull;
-        opts.capture_output = true;
-        if let Some(platform) = &self.platform {
-            opts.platform = Platform::parse(platform).map_err(|e| e.to_string())?;
-        }
-        if build.network == "none" {
-            opts.network = NetworkMode::None;
-        }
-        let image = roka_builder::build(opts).await.map_err(|e| e.to_string())?;
-        if !client::reuse_image(&image.config_id, Some(&tag)).await? {
-            let (layout, manifest) = image.runtime_layout().map_err(|e| e.to_string())?;
-            let id = client::import_layout(layout.path(), &manifest, &image.config_id).await?;
-            client::image_tag(&id, &tag).await?;
-        }
-        Ok(image.config_id)
-    }
-
     async fn pull_image(&self) -> Result<String> {
         let reference = self.reference()?;
         let id = client::pull(&reference, self.platform.as_deref()).await?;
@@ -188,9 +164,9 @@ impl PlannedService {
         Ok(id)
     }
 
-    async fn prepare(&self, action: ImageAction) -> Result<String> {
+    async fn prepare(&self, plan: &Plan, action: ImageAction) -> Result<String> {
         match action {
-            ImageAction::Build => return self.build_image().await,
+            ImageAction::Build => return plan.build_local(self).await,
             ImageAction::Pull => return self.pull_image().await,
             ImageAction::Skip => return Err("cannot prepare a scaled-down service".into()),
             _ => {}
@@ -204,7 +180,7 @@ impl PlannedService {
         match client::inspect_image(&alias).await {
             Ok(info) => Ok(format!("sha256:{}", text(&info["Id"])?)),
             Err(e) if e == "image not found" => match action {
-                ImageAction::LocalOrBuild => self.build_image().await,
+                ImageAction::LocalOrBuild => plan.build_local(self).await,
                 ImageAction::LocalOrPull => self.pull_image().await,
                 _ if self.build.is_some() => Err("missing local image with --no-build".into()),
                 _ if self.pull_policy == "never" => {
@@ -233,17 +209,6 @@ impl Plan {
         Ok(file)
     }
 
-    /// Build and locally tag each buildable service.
-    pub async fn build(&self) -> Result<()> {
-        let _lock = self.lock().await?;
-        for s in self.services.iter().filter(|s| s.build.is_some()) {
-            s.build_image()
-                .await
-                .map_err(|e| format!("building {}: {e}", s.name))?;
-        }
-        Ok(())
-    }
-
     pub async fn pull(&self) -> Result<()> {
         let _lock = self.lock().await?;
         for s in self
@@ -262,6 +227,49 @@ impl Plan {
         let mut list = containers(&self.name).await?;
         list.retain(|item| self.services.iter().any(|s| s.name == item.service));
         Ok(list)
+    }
+
+    /// Resolve mutable references once, without changing any running containers.
+    /// Persist these local config IDs together with the corresponding image artifacts.
+    pub async fn prepare_images(&self, mode: BuildMode) -> Result<BTreeMap<String, String>> {
+        let _lock = self.lock().await?;
+        self.resolve_images(mode).await
+    }
+
+    async fn resolve_images(&self, mode: BuildMode) -> Result<BTreeMap<String, String>> {
+        let mut images = BTreeMap::new();
+        for s in &self.services {
+            let action = s.image_action(mode);
+            if action == ImageAction::Skip {
+                continue;
+            }
+            let image = s
+                .prepare(self, action)
+                .await
+                .map_err(|e| format!("preparing {}: {e}", s.name))?;
+            if !pinned(&image) {
+                return Err("supervisor returned an invalid image ID".into());
+            }
+            images.insert(s.name.clone(), image);
+        }
+        Ok(images)
+    }
+
+    /// Produce one validated launch request for an external controller. The
+    /// caller may assign a unique generation name and stage a replacement
+    /// alongside the old task. Routing and retirement remain caller decisions.
+    pub fn replica_request(&self, service: &str, number: u32, image_id: &str) -> Result<Service> {
+        if !self.launch {
+            return Err("operation plan has no launch inputs".into());
+        }
+        let s = self.service(service).ok_or("service is not selected")?;
+        if number == 0 || number > s.replicas || !pinned(image_id) {
+            return Err("expected a configured replica and a local SHA-256 image ID".into());
+        }
+        let mut request = s.replica(&self.name, number);
+        pin_request(&mut request, image_id)?;
+        roka_oci::spec::Spec::try_from(request.clone())?;
+        Ok(request)
     }
 
     /// Reconcile by service and replica, pinning and validating all images
@@ -294,9 +302,7 @@ impl Plan {
             }
             s.reference().map_err(|e| format!("{}: {e}", s.name))?;
             for index in 1..=s.replicas {
-                let mut req = s.request.clone();
-                req.name = Some(s.container_name(&self.name, index));
-                req.labels.push((SLOT.into(), index.to_string()));
+                let req = s.replica(&self.name, index);
                 roka_oci::spec::Spec::try_from(req.clone())
                     .map_err(|e| format!("{}: {e}", s.name))?;
                 if desired.insert((s.name.clone(), index), req).is_some() {
@@ -304,23 +310,9 @@ impl Plan {
                 }
             }
         }
-        for s in &self.services {
-            let action = s.image_action(options.build);
-            if action == ImageAction::Skip {
-                continue;
-            }
-            let image = s
-                .prepare(action)
-                .await
-                .map_err(|e| format!("preparing {}: {e}", s.name))?;
-            for index in 1..=s.replicas {
-                let req = desired.get_mut(&(s.name.clone(), index)).unwrap();
-                req.image.clone_from(&image);
-                let hash = hex::encode(Sha256::digest(
-                    serde_json::to_vec(req).map_err(|e| e.to_string())?,
-                ));
-                req.labels.push((HASH.into(), hash));
-            }
+        let images = self.resolve_images(options.build).await?;
+        for ((name, _), req) in &mut desired {
+            pin_request(req, &images[name])?;
         }
         let deadline = Instant::now()
             .checked_add(options.timeout)
@@ -381,9 +373,15 @@ impl Plan {
             for index in 1..=service.replicas {
                 let key = (service.name.clone(), index);
                 let req = desired.remove(&key).unwrap();
-                let id = reconcile(req, previous.remove(&key), options.force_recreate)
-                    .await
-                    .map_err(|e| format!("starting {}: {e}", service.name))?;
+                let id = reconcile(
+                    service,
+                    req,
+                    previous.remove(&key),
+                    options.force_recreate,
+                    deadline,
+                )
+                .await
+                .map_err(|e| format!("starting {}: {e}", service.name))?;
                 ids.push(id);
             }
             started.insert(&service.name, ids);
@@ -482,20 +480,102 @@ impl Plan {
     }
 }
 
-async fn reconcile(request: Service, previous: Option<Container>, force: bool) -> Result<String> {
-    if let Some(old) = previous {
-        if !force
-            && request
-                .labels
-                .iter()
-                .any(|(k, v)| k == HASH && v == &old.hash)
-        {
-            if !matches!(old.state.as_str(), "running" | "restarting") {
-                client::start(&old.id).await?;
-            }
+impl PlannedService {
+    fn replica(&self, project: &str, number: u32) -> Service {
+        let mut req = self.request.clone();
+        req.name = Some(self.container_name(project, number));
+        req.labels.push((SLOT.into(), number.to_string()));
+        req
+    }
+}
+
+fn pin_request(request: &mut Service, image_id: &str) -> Result<()> {
+    request.image = format!("sha256:{}", image_id.trim_start_matches("sha256:"));
+    let hash = hex::encode(Sha256::digest(
+        serde_json::to_vec(request).map_err(|e| e.to_string())?,
+    ));
+    request.labels.push((HASH.into(), hash));
+    Ok(())
+}
+
+async fn reconcile(
+    service: &PlannedService,
+    request: Service,
+    previous: Option<Container>,
+    force: bool,
+    deadline: Instant,
+) -> Result<String> {
+    let Some(old) = previous else {
+        return Ok(client::run(request).await?);
+    };
+    let running = matches!(old.state.as_str(), "running" | "restarting");
+    if !force
+        && request
+            .labels
+            .iter()
+            .any(|(k, v)| k == HASH && v == &old.hash)
+    {
+        if running || (service.completion_required && old.state == "exited" && old.exit_code == 0) {
             return Ok(old.id);
         }
+        if !service.completion_required {
+            client::start(&old.id).await?;
+            return Ok(old.id);
+        }
+    }
+    let Some(update) = service.update_config else {
+        old.remove(None).await?;
+        return Ok(client::run(request).await?);
+    };
+    // Keep the predecessor by ID until its replacement passes the monitor.
+    // A second name avoids freeing the original slot before a possible rollback.
+    let mut next = request;
+    if next.name.as_ref() == Some(&old.name) {
+        next.name = Some(format!("roka-next-{}", old.id));
+    }
+    let stopped = running && update.order == UpdateOrder::StopFirst;
+    if stopped {
+        old.stop(None).await?;
+    }
+    let id = match client::run_checked(next).await {
+        Ok(id) => id,
+        Err(e) => {
+            // A lost response might still have launched a task. Never overlap
+            // writers or replay a launch with an unknown outcome.
+            if stopped && !matches!(e, client::InstanceError::OutcomeUnknown(_)) {
+                client::start(&old.id).await?;
+            }
+            return Err(e.into());
+        }
+    };
+    let (condition, stable) = if service.completion_required {
+        (Ready::Completed, Duration::ZERO)
+    } else {
+        (Ready::Ready, update.monitor)
+    };
+    if let Err(error) = client::wait_ready(
+        &id,
+        condition,
+        stable,
+        deadline.saturating_duration_since(Instant::now()),
+    )
+    .await
+    {
+        // Only restore a stopped writer after the candidate has been removed.
+        client::remove(&id)
+            .await
+            .map_err(|cleanup| format!("{error}. Could not remove replacement: {cleanup}"))?;
+        if stopped {
+            client::start(&old.id)
+                .await
+                .map_err(|restore| format!("{error}. Could not restore predecessor: {restore}"))?;
+        }
+        return Err(error.into());
+    }
+    if stopped {
+        client::remove_stopped(&old.id).await?;
+    } else {
         old.remove(None).await?;
     }
-    client::run(request).await.map_err(Into::into)
+    Ok(id)
 }

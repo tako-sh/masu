@@ -128,16 +128,32 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
               let fs = vm.directorySharingDevices.first as? VZVirtioFileSystemDevice
         else { close(client); return }
         let observing = request == ["metrics"]
+        var projects: [String] = []
         if let args = request, !observing {
-            guard args.count == 2, args[0].hasPrefix("project-"), !args[0].contains("/"),
-                  shares[args[0]] == nil else { close(client); return }
-            shares[args[0]] = VZSharedDirectory(url: URL(fileURLWithPath: args[1]), readOnly: true)
+            guard args.count % 3 == 0 else { close(client); return }
+            var next = shares
+            for i in stride(from: 0, to: args.count, by: 3) {
+                let mode = args[i], key = args[i + 1], path = args[i + 2]
+                let project = mode == "project"
+                guard (project || mode == "ro" || mode == "rw"),
+                      key.hasPrefix(project ? "project-" : "bind-"), !key.contains("/"),
+                      path.hasPrefix("/"), path != "/" else { close(client); return }
+                let url = URL(fileURLWithPath: path)
+                if let old = next[key] {
+                    guard !project, old.url == url, old.isReadOnly == (mode == "ro")
+                    else { close(client); return }
+                    continue
+                }
+                next[key] = VZSharedDirectory(url: url, readOnly: mode != "rw")
+                if project { projects.append(key) }
+            }
+            shares = next
             fs.share = VZMultipleDirectoryShare(directories: shares)
         }
         let cleanup = {
             close(client)
-            if let args = request, !observing {
-                self.shares.removeValue(forKey: args[0])
+            if !projects.isEmpty {
+                for key in projects { self.shares.removeValue(forKey: key) }
                 fs.share = VZMultipleDirectoryShare(directories: self.shares)
             }
         }

@@ -59,7 +59,7 @@ pub(crate) enum Command {
     /// Manage local runtime images
     #[command(subcommand)]
     Image(ImageCommand),
-    /// List or remove named volumes created by run
+    /// Manage named volumes created by run
     #[command(subcommand)]
     Volume(VolumeCommand),
     /// Create and start a container
@@ -158,6 +158,19 @@ pub(crate) enum VolumeCommand {
     Ls {
         #[arg(long)]
         json: bool,
+    },
+    /// Back up an unused volume to a new tar file or stdout
+    Backup {
+        name: String,
+        #[arg(short, long)]
+        #[serde(skip)]
+        output: Option<PathBuf>,
+    },
+    /// Restore a backup to a new volume
+    Restore {
+        name: String,
+        #[arg(short, long)]
+        input: PathBuf,
     },
     /// Permanently delete a volume after removing every container that uses it
     Rm { name: String },
@@ -331,7 +344,7 @@ pub struct RunArgs {
     #[arg(long, requires = "network")]
     #[serde(default)]
     pub(crate) network_alias: Vec<String>,
-    /// Mount a named volume or a permitted absolute Linux host path
+    /// Mount a named volume or a permitted absolute host directory
     #[arg(short, long, value_name = "SOURCE:/TARGET[:ro|rw]")]
     #[serde(default)]
     pub(crate) volume: Vec<String>,

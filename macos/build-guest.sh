@@ -88,7 +88,12 @@ mkdir -p "$root/etc/roka"
 echo roka >"$root/etc/hostname"
 # Start probing the NIC alongside the host transports so DHCP can begin early.
 printf 'virtio_net\nvirtiofs\nvmw_vsock_virtio_transport\n' >"$root/etc/modules-load.d/roka.conf"
-echo 'roka /mnt/roka virtiofs ro,nodev,nosuid,noexec,nofail 0 0' >>"$root/etc/fstab"
+mkdir -p "$root/etc/systemd/user/roka-runtime.service.d"
+cat >"$root/etc/systemd/user/roka-runtime.service.d/shares.conf" <<'EOF'
+[Service]
+Environment='ROKA_BIND_RULES=[{"source":"/mnt/roka/*","target":"*","writable":true}]'
+EOF
+echo 'roka /mnt/roka virtiofs rw,nodev,nosuid,noexec,nofail 0 0' >>"$root/etc/fstab"
 kernel=$(find "$root/boot" -name 'vmlinuz-*' -print -quit)
 if gzip -t "$kernel" 2>/dev/null; then
     gzip -dc "$kernel" >"$out/kernel"

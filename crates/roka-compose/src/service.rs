@@ -200,7 +200,10 @@ pub(crate) fn create(
     }
     service.user = s.get("user").map(scalar).transpose()?;
     if let Some(deploy) = s.get("deploy") {
-        keys(deploy, &["replicas", "resources"])?;
+        keys(deploy, &["replicas", "resources", "update_config", "mode"])?;
+        if deploy.get("mode").is_some_and(|m| m != "replicated") {
+            return Err("only deploy.mode replicated is supported".into());
+        }
         if let Some(limits) = deploy.pointer("/resources/limits") {
             keys(limits, &["cpus", "memory", "pids"])?;
         }

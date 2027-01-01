@@ -497,6 +497,25 @@ fn normalize(s: &mut Value, dir: &Path, env: &Environment) -> Result<()> {
         if build.get("context").is_some_and(|v| !v.is_string()) {
             return Err("invalid build context".into());
         }
+        for field in ["labels", "additional_contexts"] {
+            if let Some(v) = build.get_mut(field) {
+                *v = properties(v, None)?;
+            }
+        }
+        if let Some(secrets) = build.get_mut("secrets") {
+            for secret in secrets
+                .as_array_mut()
+                .ok_or("expected list of build secrets")?
+            {
+                if secret.is_string() {
+                    *secret = json!({"source":secret});
+                }
+                if secret.get("target").is_none() {
+                    let source = text(&secret["source"])?;
+                    secret["target"] = json!(source);
+                }
+            }
+        }
         if let Some(args) = build.get_mut("args") {
             *args = properties(args, Some(env))?;
         }

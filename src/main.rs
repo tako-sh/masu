@@ -211,6 +211,19 @@ async fn dispatch(
                         }
                     }
                 }
+                cli::VolumeCommand::Backup { name, output } => {
+                    let volume = format!("{prefix}{name}");
+                    if let Some(output) = output {
+                        let mut file = archive::Output::new(output)?;
+                        client::backup_volume(&volume, &mut file.writer).await?;
+                        file.commit().await?;
+                    } else {
+                        client::backup_volume(&volume, &mut stdout).await?;
+                    }
+                }
+                cli::VolumeCommand::Restore { name, input } => {
+                    client::restore_volume(&format!("{prefix}{name}"), &input).await?;
+                }
                 cli::VolumeCommand::Rm { name } => {
                     client::remove_volume(&format!("{prefix}{name}")).await?
                 }

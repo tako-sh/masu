@@ -592,3 +592,146 @@ services:
     );
     Ok(())
 }
+
+#[test]
+fn selected_builds_keep_image_inputs_separate_from_runtime_dependencies() -> Result<()> {
+    let mut options = Options::new("/example");
+    options
+        .environment
+        .insert("TOKEN".into(), "private-value".into());
+    let project = options.resolve(&[ComposeFile::parse(
+        r#"
+services:
+  api:
+    platform: linux/amd64
+    depends_on: [db]
+    build:
+      dockerfile_inline: FROM toolchain
+      additional_contexts: [toolchain=service:base, docs=./docs]
+      secrets: [{source: key, target: token}, local]
+      platforms: [linux/amd64, linux/arm64]
+      labels: [org.example.tag=v1]
+  base: {build: ./base}
+  db: {image: postgres}
+secrets:
+  key: {environment: TOKEN}
+  local: {file: ./key}
+"#,
+    )?])?;
+    let plan = project.plan_for(&["api"], Selection::Exact)?;
+    assert_eq!(plan.build_order(["api"])?, ["base", "api"]);
+    assert!(plan.service("base").is_none());
+    assert_eq!(plan.external_dependencies().next().unwrap().1, "db");
+    let spec = plan.build_spec("api").unwrap();
+    assert_eq!(spec.dockerfile_inline.as_deref(), Some("FROM toolchain"));
+    assert_eq!(
+        spec.additional_contexts["docs"],
+        std::path::Path::new("/example/docs")
+    );
+    assert_eq!(spec.labels["org.example.tag"], "v1");
+    assert_eq!(spec.secrets["token"].read()?, b"private-value");
+    let encoded = serde_json::to_string(&plan).unwrap();
+    assert!(!encoded.contains("private-value"));
+    let decoded: Plan = serde_json::from_str(&encoded).unwrap();
+    assert!(
+        decoded.build_spec("api").unwrap().secrets["token"]
+            .read()
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_build_inputs_and_impossible_replacements_are_rejected() {
+    for spec in [
+        "build: {dockerfile: Dockerfile, dockerfile_inline: FROM scratch}",
+        "build: {additional_contexts: {base: 'service:app'}}",
+        "build: {additional_contexts: {base: 'service:missing'}}",
+        "build: {secrets: [undefined]}",
+        "build: {platforms: [linux/amd64, linux/x86_64]}",
+        "platform: linux/amd64, build: {platforms: [linux/arm64]}",
+        "image: app, deploy: {update_config: {order: invalid}}",
+        "image: app, deploy: {update_config: {monitor: forever}}",
+        "image: app, ports: ['8000:80'], deploy: {update_config: {order: start-first}}",
+    ] {
+        assert!(
+            plan(&format!("services: {{app: {{{spec}}}}}")).is_err(),
+            "{spec}"
+        );
+    }
+}
+
+#[test]
+fn pinned_images_staged_replicas_and_qualified_volume_names() -> Result<()> {
+    use roka_compose::{BuildMode, ImageAction, UpdateOrder};
+    let mut p = plan(
+        "services: {app: {build: ., volumes: ['data:/data'], deploy: {update_config: {order: start-first, monitor: 1.5s}}}}\nvolumes: {data: {}}",
+    )?;
+    assert_eq!(p.volume_name("data"), Some(p.volumes[0].as_str()));
+    assert!(p.volume_name("other").is_none());
+    let app = p.service_mut("app").unwrap();
+    let update = app.update_config.unwrap();
+    assert_eq!(update.order, UpdateOrder::StartFirst);
+    assert_eq!(update.monitor.as_millis(), 1500);
+    assert!(app.pin_image("app:latest").is_err());
+    let id = "1".repeat(64);
+    app.pin_image(&id)?;
+    assert_eq!(app.image_action(BuildMode::Always), ImageAction::LocalOnly);
+    #[cfg(target_os = "linux")]
+    {
+        let request = p.replica_request("app", 1, &id)?;
+        assert_eq!(request.image, format!("sha256:{id}"));
+        assert_eq!(request.name.as_deref(), Some("example-app-1"));
+        assert!(p.replica_request("app", 0, &id).is_err());
+        assert!(p.replica_request("app", 1, "app:latest").is_err());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn builds_inline_multi_platform_images_with_service_and_directory_inputs() -> Result<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("docs")).unwrap();
+    std::fs::write(root.join("docs/greeting"), "hello").unwrap();
+    let project = Options::new(root).resolve(&[ComposeFile::parse(
+        r#"
+name: test
+services:
+  base:
+    build:
+      dockerfile_inline: |
+        FROM scratch
+        ENV BASE=ok
+        COPY docs/greeting /greeting
+  web:
+    build:
+      platforms: [linux/amd64, linux/arm64]
+      additional_contexts: {parent: 'service:base', docs: ./docs}
+      labels: {build: test}
+      dockerfile_inline: |
+        FROM parent
+        COPY --from=docs greeting /docs
+"#,
+    )?])?;
+    let p = project.plan_for(&["web"], Selection::Exact)?;
+    let images = p.build_images("web").await?;
+    assert_eq!(images.len(), 2);
+    assert_ne!(images[0].config_id, images[1].config_id);
+    for (i, image) in images.iter().enumerate() {
+        assert!(
+            image.config["config"]["Env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "BASE=ok")
+        );
+        assert_eq!(image.config["config"]["Labels"]["build"], "test");
+        let output = root.join(format!("result-{i}"));
+        image.materialize_rootfs(&output).unwrap();
+        assert_eq!(std::fs::read(output.join("docs")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(output.join("greeting")).unwrap(), b"hello");
+    }
+    Ok(())
+}

@@ -98,6 +98,8 @@ pub(crate) enum Request {
     Tag(String, String),
     Volumes,
     RemoveVolume(String),
+    BackupVolume(String),
+    RestoreVolume(String, u64),
     Images,
     Image(String),
     Push(String, String),

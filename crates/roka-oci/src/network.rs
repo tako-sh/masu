@@ -2,6 +2,8 @@
 //! listener broker. The runtime and Netavark run inside the owner namespaces.
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
+mod routes;
+pub use routes::{Route, RouteTable};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct NetworkSpec {

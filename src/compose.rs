@@ -38,7 +38,7 @@ pub(crate) struct Compose {
     #[command(subcommand)]
     action: Action,
     #[arg(skip)]
-    plan: Option<Plan>,
+    pub(crate) plan: Option<Plan>,
 }
 
 #[derive(Clone, Subcommand, Serialize, Deserialize)]
@@ -58,6 +58,9 @@ enum Action {
         no_cache: bool,
         #[arg(long)]
         pull: bool,
+        /// Publish each service image including all declared build platforms
+        #[arg(long)]
+        push: bool,
         services: Vec<String>,
     },
     /// Pull registry images
@@ -384,7 +387,12 @@ impl Compose {
             return Ok(true);
         }
         if let Action::Build { no_cache, pull, .. } = self.action {
-            for build in plan.services.iter_mut().filter_map(|s| s.build.as_mut()) {
+            for build in plan
+                .services
+                .iter_mut()
+                .filter_map(|s| s.build.as_mut())
+                .chain(plan.build_inputs.values_mut())
+            {
                 build.no_cache |= no_cache;
                 build.pull |= pull;
             }

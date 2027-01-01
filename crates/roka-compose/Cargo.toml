@@ -8,7 +8,7 @@ description = "Inspect Compose files and run multi-service projects with Roka"
 
 [features]
 default = ["engine"]
-engine = ["dep:roka-oci", "dep:roka-builder", "dep:tokio", "dep:sha2", "dep:hex"]
+engine = ["dep:roka-oci", "dep:roka-builder", "dep:tokio", "dep:sha2", "dep:hex", "dep:tempfile"]
 
 [dependencies]
 serde.workspace = true
@@ -22,6 +22,7 @@ roka-oci = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 roka-builder = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]

@@ -14,6 +14,8 @@
 //!
 //! Use [`ComposeFile::metadata`] to read application-specific structs with Serde.
 //! Disable default features to omit the engine, builder and runtime dependencies.
+#[cfg(feature = "engine")]
+mod build;
 mod environment;
 mod graph;
 mod metadata;
@@ -25,12 +27,14 @@ mod runtime;
 #[cfg(feature = "engine")]
 mod service;
 
+#[cfg(feature = "engine")]
+pub use build::{Build, BuildSecret};
 pub use environment::{Environment, read_env_file};
 pub use graph::{Condition, Dependency, DependencyGraph, Selection};
 pub use metadata::Metadata;
 pub use model::{ComposeFile, Options, Project, extensions};
 #[cfg(feature = "engine")]
-pub use plan::{Build, BuildMode, ImageAction, Plan, PlannedService};
+pub use plan::{BuildMode, ImageAction, Plan, PlannedService, UpdateConfig, UpdateOrder};
 #[cfg(all(feature = "engine", target_os = "linux"))]
 pub use runtime::{Container, DownOptions, UpOptions, containers};
 pub use serde_json::Value;
