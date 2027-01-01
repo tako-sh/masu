@@ -183,16 +183,28 @@ pub async fn run(
         .map_err(|_| format!("container {id} exited, but its outcome is unknown").into())
 }
 
-pub async fn logs(
+async fn logs(
     id: &str,
     finished: watch::Receiver<bool>,
     stdout: impl AsyncWrite + Unpin,
-    stderr: impl AsyncWrite + Unpin,
+    mut stderr: impl AsyncWrite + Unpin,
 ) -> Result<()> {
-    tokio::try_join!(
-        client::copy_log(id, false, stdout, finished.clone()),
-        client::copy_log(id, true, stderr, finished)
+    let (out, err) = tokio::try_join!(
+        client::copy_run_output(id, false, stdout, finished.clone()),
+        client::copy_run_output(id, true, &mut stderr, finished)
     )?;
+    // Keep diagnostics out of stdout and preserve the program's exit status
+    // even if stderr closes before the warning can be delivered.
+    for (stream, skipped) in [("stdout", out), ("stderr", err)] {
+        if skipped > 0 {
+            let unit = if skipped == 1 { "byte" } else { "bytes" };
+            let warning = format!(
+                "warning: roka run skipped {skipped} {unit} of {stream} because the log buffer wrapped\n"
+            );
+            let _ = stderr.write_all(warning.as_bytes()).await;
+            let _ = stderr.flush().await;
+        }
+    }
     Ok(())
 }
 

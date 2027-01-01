@@ -199,18 +199,8 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     assert!(status.unwrap().status.success());
 
     let id = "a".repeat(64);
-    let dir = home.join(".local/share/roka-runtime/logs").join(&id);
-    fs::create_dir_all(&dir).unwrap();
-    for (file, bytes) in [("stdout.log", "hello\n"), ("stderr.log", "warning\n")] {
-        let path = dir.join(file);
-        let mut data = Vec::new();
-        for word in [1024u64, 0, bytes.len() as u64] {
-            data.extend(word.to_le_bytes());
-        }
-        data.extend(bytes.as_bytes());
-        fs::write(&path, data).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    write_log(home, &id, "stdout.log", 1024, b"hello\n");
+    write_log(home, &id, "stderr.log", 1024, b"warning\n");
     let mut run = cli(home);
     run.args([
         "run",
@@ -253,16 +243,71 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     assert_eq!(output.stderr, b"warning\n");
 }
 
-fn empty_logs(home: &Path, id: &str) {
+fn write_log(home: &Path, id: &str, name: &str, capacity: usize, bytes: &[u8]) {
     let logs = home.join(".local/share/roka-runtime/logs").join(id);
     fs::create_dir_all(&logs).unwrap();
-    for name in ["stdout.log", "stderr.log"] {
-        let path = logs.join(name);
-        let mut bytes = [0; 24];
-        bytes[..8].copy_from_slice(&1024u64.to_le_bytes());
-        fs::write(&path, bytes).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    let path = logs.join(name);
+    let first = bytes.len().saturating_sub(capacity);
+    let mut data = Vec::new();
+    for word in [capacity, first, bytes.len()] {
+        data.extend((word as u64).to_le_bytes());
     }
+    data.extend_from_slice(&bytes[first..]);
+    data[24..].rotate_right(first % capacity);
+    fs::write(&path, data).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn empty_logs(home: &Path, id: &str) {
+    write_log(home, id, "stdout.log", 1024, b"");
+    write_log(home, id, "stderr.log", 1024, b"");
+}
+
+#[tokio::test]
+async fn foreground_warns_about_overwritten_bytes_but_retained_logs_stay_quiet() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let runtime = home.join("roka-oci");
+    fs::create_dir(&runtime).unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    let id = "b".repeat(64);
+    write_log(home, &id, "stdout.log", 4, b"missingout\n");
+    write_log(home, &id, "stderr.log", 4, b"!err\n");
+
+    let serve = async {
+        respond(&socket, |msg| {
+            assert!(msg.get("Launch").is_some());
+            json!({"Started":id})
+        })
+        .await;
+        respond(&socket, |msg| {
+            assert_eq!(msg, json!({"Wait":id}));
+            json!(42)
+        })
+        .await;
+    };
+    let mut run = cli(home);
+    run.args(["run", "demo"]);
+    let (output, ()) = tokio::join!(run.output(), serve);
+    let output = output.unwrap();
+    assert_eq!(output.status.code(), Some(42));
+    assert_eq!(output.stdout, b"out\n");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.starts_with("err\nwarning:"));
+    assert!(stderr.contains("skipped 7 bytes of stdout"));
+    assert!(stderr.contains("skipped 1 byte of stderr"));
+
+    let mut logs = cli(home);
+    logs.args(["logs", "demo"]);
+    let resolve = respond(&socket, |msg| {
+        assert_eq!(msg, json!({"ResolveTask":"demo"}));
+        json!(id)
+    });
+    let (output, ()) = tokio::join!(logs.output(), resolve);
+    let output = output.unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"out\n");
+    assert_eq!(output.stderr, b"err\n");
 }
 
 #[tokio::test]

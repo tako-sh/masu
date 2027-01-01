@@ -505,7 +505,21 @@ pub async fn copy_log(
     output: impl tokio::io::AsyncWrite + Unpin,
     done: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    copy_log_tail(id, stderr, output, done, None).await
+    copy_run_output(id, stderr, output, done).await.map(|_| ())
+}
+
+/// Copy one foreground stream from byte zero, returning how many unread
+/// bytes were overwritten before the client could copy them.
+#[doc(hidden)]
+pub async fn copy_run_output(
+    id: &str,
+    stderr: bool,
+    output: impl tokio::io::AsyncWrite + Unpin,
+    done: tokio::sync::watch::Receiver<bool>,
+) -> Result<u64, String> {
+    logs::copy_until(&log_path(id, stderr)?, output, done, None)
+        .await
+        .map_err(error)
 }
 
 /// Copy the last N retained lines of one byte stream and follow until done.
@@ -519,6 +533,7 @@ pub async fn copy_log_tail(
 ) -> Result<(), String> {
     logs::copy_until(&log_path(id, stderr)?, output, done, tail)
         .await
+        .map(|_| ())
         .map_err(error)
 }
 

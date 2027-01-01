@@ -232,13 +232,14 @@ pub(super) async fn copy_until(
     mut output: impl tokio::io::AsyncWrite + Unpin,
     mut done: tokio::sync::watch::Receiver<bool>,
     tail: Option<usize>,
-) -> Result<()> {
+) -> Result<u64> {
     let file = Arc::new(open(path, false)?);
     // Read immediately. A short command often exits during the first read.
     // Closing inotify descriptors can block the guest's single I/O thread,
     // so only subscribe when the command is still running after that burst.
     let subscribe_at = tokio::time::Instant::now() + std::time::Duration::from_millis(3);
     let mut subscription = None;
+    let mut skipped = 0;
     let mut cursor = match tail {
         Some(lines) => {
             let source = file.clone();
@@ -253,6 +254,9 @@ pub(super) async fn copy_until(
         let source = file.clone();
         let (data, end, linked) =
             tokio::task::spawn_blocking(move || read(&source, Some(cursor))).await??;
+        // The ring can retire unread bytes before the first read or while
+        // the destination is blocked. Count only gaps, not bytes delivered.
+        skipped += end - data.len() as u64 - cursor;
         output.write_all(&data).await?;
         cursor = end;
         if data.len() == BATCH as usize {
@@ -260,17 +264,17 @@ pub(super) async fn copy_until(
         }
         output.flush().await?;
         if finished || !linked {
-            return Ok(());
+            return Ok(skipped);
         }
         if let Some(ref events) = subscription {
             tokio::select! {
                 event = change(Option::as_ref(events)) => event?,
-                changed = done.changed() => if changed.is_err() {return Ok(());},
+                changed = done.changed() => if changed.is_err() {return Ok(skipped);},
             }
         } else {
             tokio::select! {
                 biased;
-                changed = done.changed() => if changed.is_err() {return Ok(());},
+                changed = done.changed() => if changed.is_err() {return Ok(skipped);},
                 _ = tokio::time::sleep_until(subscribe_at) => {
                     subscription = Some(watch(path).ok());
                 }
@@ -310,10 +314,33 @@ async fn foreground_copy_streams_before_exit_and_drains_the_final_write() {
     };
     timeout(Duration::from_secs(2), async {
         let (copied, ()) = tokio::join!(copy, app);
-        copied.unwrap();
+        assert_eq!(copied.unwrap(), 0);
     })
     .await
     .unwrap();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn foreground_copy_counts_gaps_before_and_during_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let file = create(&path, 4).unwrap();
+    append(&file, b"123456").unwrap();
+    let (send, done) = tokio::sync::watch::channel(false);
+    let (mut reader, writer) = tokio::io::duplex(1);
+    let copy = copy_until(&path, writer, done, None);
+    let app = async {
+        // The first batch is in memory but still blocked on the one-byte pipe.
+        assert_eq!(reader.read_u8().await.unwrap(), b'3');
+        append(&file, b"abcdefghi").unwrap();
+        send.send_replace(true);
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"456fghi");
+    };
+    let (copied, ()) = tokio::join!(copy, app);
+    assert_eq!(copied.unwrap(), 2 + 5);
 }
 
 #[cfg(all(test, target_os = "linux"))]
