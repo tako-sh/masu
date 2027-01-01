@@ -135,9 +135,27 @@ roka volume ls --json | jq -e 'index("records") == null'
 # publishing the server on a host port.
 mkdir "$work/server"
 cp "$work/client/busybox" "$work/server/"
+# A buffered write can be charged to a kernel writeback worker. Bypass
+# the page cache so the device request originates in this task's cgroup.
+gcc -Os -static -s -Wall -Werror -o "$work/server/write" -x c - <<'C'
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+int main(void) {
+    static char payload[524288] __attribute__((aligned(65536))) = {1};
+    int fd = open("/data/payload", O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
+    if (fd < 0 || write(fd, payload, sizeof(payload)) != sizeof(payload) || close(fd)) {
+        perror("write payload");
+        return 1;
+    }
+    return 0;
+}
+C
 cat > "$work/server/Dockerfile" <<'EOF'
 FROM scratch
 COPY busybox /bin/busybox
+COPY write /write
 HEALTHCHECK --interval=60s CMD ["/bin/busybox", "wget", "-qO-", "http://127.0.0.1:8080/"]
 EOF
 server=$(roka build "$work/server")
@@ -155,21 +173,26 @@ test "$(roka exec greeting /bin/busybox hostname)" = greeting-1
 test "$(roka run --rm --network services "$client" /bin/busybox wget -T 5 -qO- http://hello:8080/)" = welcome
 
 # Exercise real block I/O and make the traffic larger than link setup noise.
-roka exec greeting /bin/busybox dd if=/dev/zero of=/data/payload bs=65536 count=8 conv=fsync
+roka exec greeting /write
 roka run --rm --network services "$client" /bin/busybox wget -T 5 -qO /dev/null http://hello:8080/payload
 for _ in {1..50}; do
     roka stats greeting > "$work/before.json"
     if jq -e '.[] | .write_bytes > 0' "$work/before.json" >/dev/null; then break; fi
     sleep .1
 done
-jq -e '.[] | .write_bytes > 0 and .read_bytes != null and .tx_bytes >= 524288 and .rx_bytes > 0' "$work/before.json"
+cat "$work/before.json"
+anchor=$(systemctl --user show roka-runtime-anchor.service -p ControlGroup --value)
+scope="/sys/fs/cgroup$anchor/roka-$(jq -er 'keys[0]' "$work/before.json").scope"
+cat "/sys/fs/cgroup$anchor"/cgroup.{controllers,subtree_control}
+cat "$scope/io.stat"
+jq -e '.[] | .write_bytes >= 524288 and .read_bytes != null and .tx_bytes >= 524288 and .rx_bytes > 0' "$work/before.json"
 roka stop -t 1 greeting
 roka start greeting
 wait_greeting
 # Adopting a live task must keep its original baseline.
 systemctl --user restart roka-runtime.service
 wait_greeting
-roka stats greeting | jq -e --slurpfile before "$work/before.json" '
+roka stats greeting | tee /dev/stderr | jq -e --slurpfile before "$work/before.json" '
     to_entries[] | $before[0][.key] as $old | .value |
     .restart_count == ($old.restart_count + 1) and
     .tx_bytes != null and .tx_bytes < $old.tx_bytes and .rx_bytes != null'
