@@ -82,6 +82,9 @@ struct Supervisor {
     volumes: BTreeSet<String>,
     events: Vec<String>,
     unhealthy: bool,
+    fail_watch: bool,
+    restart_on_watch: bool,
+    fail_job: bool,
     change: Option<ReplicaChange>,
 }
 
@@ -147,6 +150,11 @@ impl Supervisor {
                         "started_at":10,"restart_count":0
                     }),
                 );
+                if self.fail_job && v["job"] == true {
+                    let task = self.tasks.get_mut(&id).unwrap();
+                    task["state"] = json!("exited");
+                    task["exit_code"] = json!(23);
+                }
                 write_log(
                     home,
                     &id,
@@ -180,7 +188,8 @@ impl Supervisor {
                 } else {
                     task["health"].clone()
                 };
-                json!({"kind":"snapshot","status":{"id":v,"state":task["state"],"health":health,"exit_code":null,"started_at":10,"restart_count":0}})
+                let exit_code = (task["state"] == "exited").then_some(&task["exit_code"]);
+                json!({"kind":"snapshot","status":{"id":v,"state":task["state"],"health":health,"exit_code":exit_code,"started_at":10,"restart_count":0}})
             }
             "Inspect" => {
                 let task = &self.tasks[v.as_str().unwrap()];
@@ -242,13 +251,22 @@ impl Supervisor {
                     request = request(socket) => request,
                 };
                 let watch = msg["Watch"].as_str().map(str::to_owned);
-                let mut result = if let Some(image) = msg["Image"].as_str()
+                let mut result = if watch.is_some() && self.fail_watch {
+                    json!({"Err":"supervisor watch failed"})
+                } else if let Some(image) = msg["Image"].as_str()
                     && !self.tags.contains_key(image)
                 {
                     json!({"Err":"image not found"})
                 } else {
                     json!({"Ok":self.handle(home,msg)})
                 };
+                if watch.is_some() && self.restart_on_watch {
+                    result["Ok"]["status"]["health"] = json!("starting");
+                    reply(&mut stream, result.clone()).await;
+                    result["Ok"]["kind"] = json!("started");
+                    result["Ok"]["status"]["restart_count"] = json!(1);
+                    result["Ok"]["status"]["health"] = json!("unhealthy");
+                }
                 if watch.is_some()
                     && watches.len() == 1
                     && let Some(change) = self.change.take()
@@ -745,4 +763,159 @@ services:
     assert!(!out.status.success());
     assert!(engine.change.is_none());
     assert!(!engine.events.iter().any(|e| e == "run web"));
+}
+
+#[tokio::test]
+async fn optional_dependency_failures_warn_but_watch_errors_and_required_failures_block() {
+    for (kind, required, expected, warning) in [
+        ("healthy", false, true, ""),
+        ("unhealthy", false, true, "unhealthy"),
+        ("unhealthy", true, false, ""),
+        ("zero", false, true, "no replicas"),
+        ("zero", true, false, ""),
+        ("absent", false, true, "absent"),
+        ("job", false, true, "code 23"),
+        ("job", true, false, ""),
+        ("disconnect", false, false, ""),
+        ("restart", false, false, ""),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        fs::create_dir(home.join("roka-oci")).unwrap();
+        let socket = UnixListener::bind(home.join("roka-oci/control.sock")).unwrap();
+        let condition = if kind == "job" {
+            "service_completed_successfully"
+        } else {
+            "service_healthy"
+        };
+        let db = match kind {
+            "absent" => "",
+            "zero" => "  db: {image: 'redis:7', scale: 0}",
+            _ => "  db: {image: 'redis:7', healthcheck: {test: [CMD, check]}}",
+        };
+        let compose = format!(
+            "services:
+{db}
+  web:
+    image: redis:7
+    depends_on:
+      db: {{condition: {condition}, required: {required}}}
+"
+        );
+        fs::write(home.join("compose.yaml"), compose).unwrap();
+        let mut engine = Supervisor {
+            unhealthy: kind == "unhealthy",
+            fail_watch: kind == "disconnect",
+            restart_on_watch: kind == "restart",
+            fail_job: kind == "job",
+            ..Default::default()
+        };
+        let result = engine.output(home, &socket, &["up", "-d", "web"]).await;
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.success(), expected, "{kind}: {err}");
+        assert_eq!(
+            engine.events.iter().any(|v| v == "run web"),
+            expected,
+            "{kind}: {err}"
+        );
+        assert_eq!(
+            err.contains("optional dependency db"),
+            !warning.is_empty(),
+            "{kind}: {err}"
+        );
+        assert!(err.contains(warning), "{kind}: {err}");
+        if kind == "healthy" {
+            assert_eq!(engine.events, ["run db", "watch test-db-1", "run web"]);
+        } else if kind == "disconnect" {
+            assert!(err.contains("supervisor watch failed"), "{err}");
+        } else if kind == "restart" {
+            assert!(err.contains("task restarted"), "{err}");
+        } else if kind == "unhealthy" && !required {
+            // --wait independently requires every selected service to be ready.
+            let all = engine.output(home, &socket, &["up", "--wait"]).await;
+            assert!(!all.status.success());
+            assert!(String::from_utf8_lossy(&all.stderr).contains("unhealthy"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_pull_wins_over_a_build_context_and_scale_zero_skips_preparation() {
+    for args in [
+        vec!["up", "-d"],
+        vec!["up", "-d", "--no-build"],
+        vec!["up", "-d", "--build", "--scale", "web=0"],
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        fs::create_dir(home.join("roka-oci")).unwrap();
+        let socket = UnixListener::bind(home.join("roka-oci/control.sock")).unwrap();
+        fs::write(
+            home.join("compose.yaml"),
+            "services: {web: {image: 'redis:7', build: ./missing, pull_policy: always}}",
+        )
+        .unwrap();
+        let mut engine = Supervisor::default();
+        engine.run(home, &socket, &args).await;
+        let expected = usize::from(!args.contains(&"web=0"));
+        assert_eq!(engine.tags.len(), expected);
+        assert_eq!(engine.tasks.len(), expected);
+    }
+}
+
+#[tokio::test]
+async fn dockerfile_compose_and_supervisor_agree_on_duration_syntax_and_nanos() {
+    use roka_compose::{ComposeFile, Options};
+    use roka_oci::service::parse_duration;
+    let temp = tempfile::tempdir().unwrap();
+    let context = temp.path().join("ctx");
+    fs::create_dir(&context).unwrap();
+    for (value, nanos) in [
+        ("1.5s", Some(1_500_000_000u64)),
+        ("500µs", Some(500_000)),
+        ("500us", Some(500_000)),
+        ("2m1.25s", Some(121_250_000_000)),
+        ("1ns", Some(1)),
+        ("0", Some(0)),
+        ("1.5", None),
+        ("-1s", None),
+        ("1sXYZ", None),
+        ("9223372036854775808ns", None),
+    ] {
+        let file = ComposeFile::parse(format!(
+            "services:
+  web:
+    image: web
+    healthcheck: {{test: [CMD, check], interval: '{value}'}}"
+        ))
+        .unwrap();
+        let plan = Options::new(&context).resolve(&[file]).unwrap().plan();
+        fs::write(
+            context.join("Dockerfile"),
+            format!("FROM scratch\nHEALTHCHECK --interval={value} CMD [\"check\"]\n"),
+        )
+        .unwrap();
+        let mut build = roka_builder::BuildOptions::new(&context);
+        build.store = Some(temp.path().join("store"));
+        let image = roka_builder::build(build).await;
+        assert_eq!(
+            parse_duration(value),
+            nanos.map(Duration::from_nanos),
+            "{value}"
+        );
+        if let Some(nanos) = nanos {
+            let mut req = plan.unwrap().services.remove(0).request;
+            req.name = Some("web".into());
+            let spec = roka_oci::spec::Spec::try_from(req).unwrap();
+            let actual = parse_duration(&spec.options["health-interval"]).unwrap();
+            assert_eq!(actual, Duration::from_nanos(nanos), "{value}");
+            assert_eq!(
+                image.unwrap().config["config"]["Healthcheck"]["Interval"],
+                nanos,
+                "{value}"
+            );
+        } else {
+            assert!(plan.is_err() && image.is_err(), "{value}");
+        }
+    }
 }

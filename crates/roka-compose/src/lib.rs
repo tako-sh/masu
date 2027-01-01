@@ -30,9 +30,9 @@ pub use graph::{Condition, Dependency, DependencyGraph};
 pub use metadata::Metadata;
 pub use model::{ComposeFile, Options, Project, extensions};
 #[cfg(feature = "engine")]
-pub use plan::{Build, Plan, PlannedService};
+pub use plan::{Build, BuildMode, ImageAction, Plan, PlannedService};
 #[cfg(all(feature = "engine", target_os = "linux"))]
-pub use runtime::{BuildMode, Container, UpOptions, containers};
+pub use runtime::{Container, UpOptions, containers};
 pub use serde_json::Value;
 
 pub type Result<T> = std::result::Result<T, String>;

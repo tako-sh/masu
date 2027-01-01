@@ -1,6 +1,7 @@
 //! No per-container wait or log processes. The task observer uses the launch
 //! generation to prevent an old health result from restarting a stopped task.
 use super::*;
+use crate::service::parse_duration;
 use tokio::time::{Instant, sleep};
 
 #[derive(Default)]
@@ -20,31 +21,6 @@ struct Check {
     start: Duration,
     start_interval: Option<Duration>,
     retries: u64,
-}
-
-fn duration(mut input: &str) -> Option<Duration> {
-    if input == "0" {
-        return Some(Duration::ZERO);
-    }
-    let mut total = 0f64;
-    while !input.is_empty() {
-        let end = input.find(|c: char| !c.is_ascii_digit() && c != '.')?;
-        let n = input[..end].parse::<f64>().ok()?;
-        let (unit, scale) = [
-            ("ms", 0.001),
-            ("us", 1e-6),
-            ("µs", 1e-6),
-            ("ns", 1e-9),
-            ("s", 1.),
-            ("m", 60.),
-            ("h", 3600.),
-        ]
-        .into_iter()
-        .find(|(u, _)| input[end..].starts_with(u))?;
-        total += n * scale;
-        input = &input[end + unit.len()..];
-    }
-    Duration::try_from_secs_f64(total).ok()
 }
 
 impl Check {
@@ -68,7 +44,7 @@ impl Check {
         let time = |key: &str, field: &str, default: u64| {
             options
                 .get(key)
-                .and_then(|v| duration(v))
+                .and_then(|v| parse_duration(v))
                 .or_else(|| {
                     defaults[field]
                         .as_u64()
@@ -503,6 +479,9 @@ mod tests {
         assert!(should_restart("on-failure:2", 1, 1));
         assert!(!should_restart("on-failure:2", 1, 2));
         assert!(should_restart("unless-stopped", 0, 10));
-        assert_eq!(duration("2m1.5s"), Some(Duration::from_millis(121500)));
+        assert_eq!(
+            parse_duration("2m1.5s"),
+            Some(Duration::from_millis(121500))
+        );
     }
 }

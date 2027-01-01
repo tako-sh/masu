@@ -3,6 +3,17 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// Docker/Compose durations use Go time units. Bare zero is also valid.
+pub fn parse_duration(raw: &str) -> Option<std::time::Duration> {
+    if raw == "0" {
+        return Some(std::time::Duration::ZERO);
+    }
+    let value = go_duration::parse_go_duration(raw).ok()?;
+    Some(std::time::Duration::from_nanos(
+        value.nanoseconds().try_into().ok()?,
+    ))
+}
+
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Program {

@@ -11,6 +11,19 @@ fn request() -> Service {
 }
 
 #[test]
+fn validate_health_durations_before_launch() {
+    let mut app = request();
+    app.health.interval = Some("1.5s".into());
+    app.health.timeout = Some("500µs".into());
+    app.health.start_period = Some("1m0.5s".into());
+    assert!(Spec::try_from(app.clone()).is_ok());
+    for invalid in ["-1s", "30", "1s bad", "9223372036854775808ns"] {
+        app.health.timeout = Some(invalid.into());
+        assert!(Spec::try_from(app.clone()).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn service_boundaries_and_limits() {
     let mut app = request();
     let mut private = service::Network::named("private".into());

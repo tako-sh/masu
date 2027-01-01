@@ -163,6 +163,17 @@ enum Action {
     Attach,
 }
 
+impl Action {
+    fn build_mode(&self) -> roka_compose::BuildMode {
+        use roka_compose::BuildMode;
+        match self {
+            Action::Up { build: true, .. } => BuildMode::Always,
+            Action::Up { no_build: true, .. } => BuildMode::Never,
+            _ => BuildMode::Missing,
+        }
+    }
+}
+
 fn discover(dir: &Path) -> Result<Vec<PathBuf>> {
     for base in dir.ancestors() {
         for name in [
@@ -310,7 +321,11 @@ impl Compose {
             }
         }
         let mut plan = if !matches!(self.action, Action::Up { .. }) {
-            project.operation_plan(services)?
+            if services.is_empty() {
+                project.full_operation_plan()?
+            } else {
+                project.operation_plan(services)?
+            }
         } else if services.is_empty() {
             project.plan()?
         } else {

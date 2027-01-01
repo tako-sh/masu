@@ -11,6 +11,7 @@ name = "embedded_host"
 harness = false
 
 [dependencies]
+go-duration.workspace = true
 tokio.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 percent-encoding = "2"

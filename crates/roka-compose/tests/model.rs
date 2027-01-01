@@ -181,7 +181,10 @@ networks: {backend: {internal: true}}
     assert!(p.services[1].completion_required);
     assert_eq!(p.services[1].request.job, cfg!(target_os = "linux"));
     let api = &p.services[2];
-    assert_eq!(api.dependencies["db"], Condition::Healthy);
+    assert_eq!(
+        p.dependency_graph().dependencies("api").unwrap()["db"].condition,
+        Condition::Healthy
+    );
     assert_eq!(api.replicas, 2);
     assert_eq!(api.request.limits.cpus.as_deref(), Some("0.5"));
     assert_eq!(api.request.ports[0].host, None);
@@ -282,10 +285,13 @@ services:
     assert_eq!(plan.dependency_graph(), &graph);
     assert_eq!(plan.services.len(), 2);
     assert_eq!(
-        plan.services[1].dependencies["migrate"],
+        plan.dependency_graph().dependencies("api").unwrap()["migrate"].condition,
         Condition::Completed
     );
-    assert_eq!(plan.services[1].dependencies["cache"], Condition::Healthy);
+    assert_eq!(
+        plan.dependency_graph().dependencies("api").unwrap()["cache"].condition,
+        Condition::Healthy
+    );
     assert_eq!(
         plan.dependency_graph().dependencies("migrate").unwrap()["db"].condition,
         Condition::Healthy
@@ -380,7 +386,7 @@ services:
     assert!(project.plan().is_err());
     assert!(
         project
-            .operation_plan(&[])?
+            .full_operation_plan()?
             .services
             .iter()
             .all(|s| s.request.env.is_empty())
@@ -395,7 +401,7 @@ async fn a_serialized_operation_plan_cannot_bypass_missing_launch_inputs() -> Re
         "services: {web: {image: demo, secrets: [token]}}\nsecrets: {token: {environment: TOKEN}}",
     )?])?;
     assert!(project.plan().is_err());
-    let wire = serde_json::to_vec(&project.operation_plan(&[])?).unwrap();
+    let wire = serde_json::to_vec(&project.full_operation_plan()?).unwrap();
     let plan: Plan = serde_json::from_slice(&wire).unwrap();
     assert!(plan.services[0].request.secrets.is_empty());
     let error = plan.up(Default::default()).await.unwrap_err();
@@ -464,5 +470,71 @@ async fn partial_teardown_rejects_project_volume_deletion_before_contacting_the_
         let error = plan.down(true, false, None).await.unwrap_err();
         assert!(error.contains("full Compose plan"), "{error}");
     }
+    Ok(())
+}
+
+#[test]
+fn empty_assignments_cannot_target_the_whole_project() -> Result<()> {
+    let project = Options::new("/example").resolve(&[ComposeFile::parse(
+        "services: {web: {image: demo}, db: {image: postgres}}",
+    )?])?;
+    for deps in [false, true] {
+        assert!(project.plan_for(&[], deps).is_err());
+        assert!(project.plan()?.select(&[], deps).is_err());
+    }
+    assert!(project.operation_plan(&[]).is_err());
+    assert_eq!(project.full_operation_plan()?.services.len(), 2);
+    assert_eq!(project.operation_plan(&["web".into()])?.services.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn optional_edges_have_one_source_after_round_trip_and_selection() -> Result<()> {
+    let source = r#"
+services:
+  web:
+    image: web
+    depends_on:
+      cache: {condition: service_healthy, required: false}
+  cache: {image: cache, scale: 0}
+"#;
+    let full = plan(source)?;
+    let wire = serde_json::to_value(&full).unwrap();
+    assert!(wire["services"][1].get("dependencies").is_none());
+    let mut selected: Plan = serde_json::from_value(wire).unwrap();
+    selected.select(&["web".into()], false)?;
+    let (_, name, edge) = selected.external_dependencies().next().unwrap();
+    assert_eq!(name, "cache");
+    assert!(!edge.required);
+    assert_eq!(edge.condition, Condition::Healthy);
+    assert!(plan(&source.replace("required: false", "required: true")).is_err());
+    Ok(())
+}
+
+#[test]
+fn image_preparation_respects_scale_build_flags_and_explicit_policies() -> Result<()> {
+    use roka_compose::{BuildMode::*, ImageAction::*};
+    let mut p = plan("services: {web: {image: web, build: .}}")?;
+    let web = &mut p.services[0];
+    assert_eq!(web.image_action(Missing), LocalOrBuild);
+    assert_eq!(web.image_action(Never), LocalOnly);
+    web.pull_policy = "always".into();
+    assert_eq!(web.image_action(Missing), Pull);
+    assert_eq!(web.image_action(Never), Pull);
+    assert_eq!(web.image_action(Always), Build);
+    web.replicas = 0;
+    assert_eq!(web.image_action(Always), Skip);
+    web.replicas = 1;
+    web.pull_policy = "build".into();
+    assert_eq!(web.image_action(Missing), Build);
+    assert_eq!(web.image_action(Never), LocalOnly);
+    web.build = None;
+    web.pull_policy = "missing".into();
+    assert_eq!(web.image_action(Always), LocalOrPull);
+    web.pull_policy = "never".into();
+    assert_eq!(web.image_action(Missing), LocalOnly);
+    web.pull_policy = "always".into();
+    web.request.image = format!("sha256:{}", "f".repeat(64));
+    assert_eq!(web.image_action(Missing), LocalOnly);
     Ok(())
 }

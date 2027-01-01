@@ -346,6 +346,12 @@ impl TryFrom<service::Service> for Spec {
             spec.options.insert(option.into(), key);
         }
         let health = service.health;
+        for duration in [&health.interval, &health.timeout, &health.start_period]
+            .into_iter()
+            .flatten()
+        {
+            service::parse_duration(duration).ok_or("Invalid healthcheck duration")?;
+        }
         // Check launch settings while Compose can still reject the whole plan
         // before stopping any of its current services.
         if service.umask.is_some_and(|v| v > 0o777)

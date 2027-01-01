@@ -969,55 +969,15 @@ fn take_onbuild(config: &mut Map<String, Value>) -> Result<Vec<Instruction>> {
     Ok(triggers)
 }
 
+// Docker encodes healthcheck durations in signed nanoseconds.
 fn parse_health_duration(raw: &str) -> Result<u64> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Err(BuildError::new("empty HEALTHCHECK duration"));
+    if raw == "0" {
+        return Ok(0);
     }
-    let bytes = raw.as_bytes();
-    let mut at = 0usize;
-    let mut total = 0u64;
-    while at < bytes.len() {
-        let start = at;
-        while at < bytes.len() && bytes[at].is_ascii_digit() {
-            at += 1;
-        }
-        if at == start {
-            return Err(BuildError::new(format!(
-                "invalid HEALTHCHECK duration '{raw}'"
-            )));
-        }
-        let value: u64 = std::str::from_utf8(&bytes[start..at])
-            .ok()
-            .and_then(|text| text.parse().ok())
-            .ok_or_else(|| BuildError::new(format!("invalid HEALTHCHECK duration '{raw}'")))?;
-        let unit_start = at;
-        while at < bytes.len() && bytes[at].is_ascii_alphabetic() {
-            at += 1;
-        }
-        let unit = std::str::from_utf8(&bytes[unit_start..at]).unwrap_or("");
-        let multiplier = match unit {
-            "ns" => 1u64,
-            "us" | "µs" => 1_000,
-            "ms" => 1_000_000,
-            "s" => 1_000_000_000,
-            "m" => 60 * 1_000_000_000,
-            "h" => 3600 * 1_000_000_000,
-            _ => {
-                return Err(BuildError::new(format!(
-                    "invalid HEALTHCHECK duration unit in '{raw}'"
-                )));
-            }
-        };
-        total = total
-            .checked_add(
-                value
-                    .checked_mul(multiplier)
-                    .ok_or_else(|| BuildError::new("HEALTHCHECK duration overflow"))?,
-            )
-            .ok_or_else(|| BuildError::new("HEALTHCHECK duration overflow"))?;
-    }
-    Ok(total)
+    go_duration::parse_go_duration(raw)
+        .ok()
+        .and_then(|d| u64::try_from(d.nanoseconds()).ok())
+        .ok_or_else(|| BuildError::new(format!("invalid HEALTHCHECK duration '{raw}'")))
 }
 
 fn finish_image(

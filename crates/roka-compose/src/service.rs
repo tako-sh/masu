@@ -330,37 +330,10 @@ fn target(path: &str) -> Result<()> {
 }
 
 fn parse_duration(value: &Value, field: &str) -> Result<Duration> {
-    let invalid = || format!("Invalid Compose {field} duration");
-    let mut rest = value
+    value
         .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(invalid)?;
-    if rest == "0" {
-        return Ok(Duration::ZERO);
-    }
-    let mut seconds = 0.0f64;
-    while !rest.is_empty() {
-        let end = rest
-            .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .ok_or_else(invalid)?;
-        let count: f64 = rest[..end].parse().map_err(|_| invalid())?;
-        rest = &rest[end..];
-        let (unit, multiplier) = [
-            ("ms", 0.001),
-            ("us", 0.000001),
-            ("µs", 0.000001),
-            ("ns", 0.000000001),
-            ("h", 3600.0),
-            ("m", 60.0),
-            ("s", 1.0),
-        ]
-        .into_iter()
-        .find(|(unit, _)| rest.starts_with(unit))
-        .ok_or_else(invalid)?;
-        seconds += count * multiplier;
-        rest = &rest[unit.len()..];
-    }
-    Duration::try_from_secs_f64(seconds).map_err(|_| invalid())
+        .and_then(roka_oci::service::parse_duration)
+        .ok_or_else(|| format!("Invalid Compose {field} duration"))
 }
 
 // YAML has already decoded numeric modes. Quoted modes are still octal text.

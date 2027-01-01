@@ -1,9 +1,9 @@
 //! Project operations use only the local Roka API. Never resolve a container
 //! name a second time during a mutation or replay a lost launch response.
 use crate::{
-    Condition, Plan, PlannedService, Result, Value,
+    BuildMode, Condition, ImageAction, Plan, PlannedService, Result, Value,
     model::project_name,
-    plan::{OWNER, PROJECT, SERVICE, scope},
+    plan::{OWNER, PROJECT, SERVICE, pinned, scope},
     text,
 };
 use roka_builder::{BuildOptions, ImageRef, NetworkMode, Platform};
@@ -20,14 +20,6 @@ use tokio::time::Instant;
 
 const SLOT: &str = "com.docker.compose.container-number";
 const HASH: &str = "com.docker.compose.config-hash";
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub enum BuildMode {
-    #[default]
-    Missing,
-    Always,
-    Never,
-}
 
 pub struct UpOptions {
     pub build: BuildMode,
@@ -138,11 +130,6 @@ pub async fn containers(project: &str) -> Result<Vec<Container>> {
     Ok(list)
 }
 
-fn pinned(image: &str) -> bool {
-    let digest = image.strip_prefix("sha256:").unwrap_or(image);
-    digest.len() == 64 && digest.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
-}
-
 impl PlannedService {
     fn reference(&self) -> Result<String> {
         let image = &self.request.image;
@@ -188,36 +175,31 @@ impl PlannedService {
         Ok(id)
     }
 
-    async fn prepare(&self, build: BuildMode) -> Result<String> {
-        if self.build.is_some()
-            && build != BuildMode::Never
-            && (build == BuildMode::Always || self.pull_policy == "build")
-        {
-            return self.build_image().await;
+    async fn prepare(&self, action: ImageAction) -> Result<String> {
+        match action {
+            ImageAction::Build => return self.build_image().await,
+            ImageAction::Pull => return self.pull_image().await,
+            ImageAction::Skip => return Err("cannot prepare a scaled-down service".into()),
+            _ => {}
         }
         let reference = self.reference()?;
-        let immutable = pinned(&reference);
-        if immutable || self.pull_policy != "always" {
-            let alias = if immutable {
-                reference
-            } else {
-                client::local_tag(&reference)
-            };
-            match client::inspect_image(&alias).await {
-                Ok(info) => return Ok(format!("sha256:{}", text(&info["Id"])?)),
-                Err(e) if e == "image not found" && !immutable => {}
-                Err(e) => return Err(e),
-            }
-        }
-        if self.build.is_some() && self.pull_policy != "always" {
-            if build == BuildMode::Never {
-                return Err("missing local image with --no-build".into());
-            }
-            self.build_image().await
-        } else if self.pull_policy == "never" {
-            Err("missing local image with pull_policy: never".into())
+        let alias = if pinned(&reference) {
+            reference
         } else {
-            self.pull_image().await
+            client::local_tag(&reference)
+        };
+        match client::inspect_image(&alias).await {
+            Ok(info) => Ok(format!("sha256:{}", text(&info["Id"])?)),
+            Err(e) if e == "image not found" => match action {
+                ImageAction::LocalOrBuild => self.build_image().await,
+                ImageAction::LocalOrPull => self.pull_image().await,
+                _ if self.build.is_some() => Err("missing local image with --no-build".into()),
+                _ if self.pull_policy == "never" => {
+                    Err("missing local image with pull_policy: never".into())
+                }
+                _ => Err(e),
+            },
+            Err(e) => Err(e),
         }
     }
 }
@@ -272,29 +254,24 @@ impl Plan {
     /// Reconcile by service and replica, pinning and validating all images
     /// before replacing any container. A matching running task is left intact.
     pub async fn up(&self, options: UpOptions) -> Result<Vec<Container>> {
+        self.up_with_warnings(options, |_| {}).await
+    }
+
+    /// Like up, reporting skipped optional prerequisites to the caller.
+    pub async fn up_with_warnings(
+        &self,
+        options: UpOptions,
+        mut warn: impl FnMut(String),
+    ) -> Result<Vec<Container>> {
         if !self.launch {
             return Err("cannot start containers with an operation plan".into());
         }
+        self.validate_dependencies()?;
         let _lock = self.lock().await?;
         let mut desired = BTreeMap::new();
-        let external: BTreeSet<_> = self
-            .external_dependencies()
-            .map(|(service, target, _)| (service, target))
-            .collect();
-        let mut available = BTreeSet::new();
         for s in &self.services {
             if s.replicas > 128 {
                 return Err("too many replicas".into());
-            }
-            if s.replicas > 0 {
-                for dep in s.dependencies.keys() {
-                    if !available.contains(dep)
-                        && !external.contains(&(s.name.as_str(), dep.as_str()))
-                    {
-                        return Err(format!("dependency {dep} has no ready slot"));
-                    }
-                }
-                available.insert(s.name.clone());
             }
             if let Some(platform) = &s.platform
                 && Platform::parse(platform).map_err(|e| e.to_string())?.arch
@@ -318,11 +295,12 @@ impl Plan {
             }
         }
         for s in &self.services {
-            if s.replicas == 0 {
+            let action = s.image_action(options.build);
+            if action == ImageAction::Skip {
                 continue;
             }
             let image = s
-                .prepare(options.build)
+                .prepare(action)
                 .await
                 .map_err(|e| format!("preparing {}: {e}", s.name))?;
             for index in 1..=s.replicas {
@@ -353,22 +331,38 @@ impl Plan {
         let mut started: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for service in &self.services {
             if service.replicas == 0 {
+                started.insert(&service.name, vec![]);
                 continue;
             }
             let mut dependencies = BTreeMap::new();
-            for (dep, condition) in &service.dependencies {
-                if external.contains(&(service.name.as_str(), dep.as_str())) {
+            let graph = self.dependency_graph();
+            for (dep, edge) in graph.dependencies(&service.name).unwrap() {
+                let Some(ids) = started.get(dep.as_str()) else {
+                    // A declared but unselected service belongs to another host.
+                    if graph.dependencies(dep).is_none() {
+                        warn(format!(
+                            "{}: optional dependency {dep} is absent",
+                            service.name
+                        ));
+                    }
                     continue;
-                }
-                let ids = started
-                    .get(dep.as_str())
-                    .ok_or_else(|| format!("dependency {dep} has no replicas"))?;
-                let expected = match condition {
+                };
+                let expected = match edge.condition {
                     Condition::Started => Ready::Started,
                     Condition::Healthy => Ready::Healthy,
                     Condition::Completed => Ready::Completed,
                 };
-                dependencies.insert(dep.as_str(), (ids.as_slice(), expected));
+                if edge.required {
+                    dependencies.insert(dep.as_str(), (ids.as_slice(), expected));
+                } else if let Some(reason) = readiness::optional_failure(ids, expected, deadline)
+                    .await
+                    .map_err(|e| format!("{dep}: {e}"))?
+                {
+                    warn(format!(
+                        "{}: optional dependency {dep}: {reason}",
+                        service.name
+                    ));
+                }
             }
             if !dependencies.is_empty() {
                 self.wait_group(&dependencies, deadline).await?;
@@ -387,7 +381,7 @@ impl Plan {
         if options.wait {
             let mut targets = BTreeMap::new();
             for s in &self.services {
-                if let Some(ids) = started.get(s.name.as_str()) {
+                if let Some(ids) = started.get(s.name.as_str()).filter(|ids| !ids.is_empty()) {
                     let expected = if s.completion_required {
                         Ready::Completed
                     } else {

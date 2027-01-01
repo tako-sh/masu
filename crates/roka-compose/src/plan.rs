@@ -73,6 +73,25 @@ impl Build {
     }
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildMode {
+    #[default]
+    Missing,
+    Always,
+    Never,
+}
+
+/// Image preparation for one service during up, before platform-specific I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageAction {
+    Skip,
+    Build,
+    Pull,
+    LocalOnly,
+    LocalOrBuild,
+    LocalOrPull,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PlannedService {
     pub name: String,
@@ -80,8 +99,6 @@ pub struct PlannedService {
     /// assigns each replica its own name immediately before launch.
     pub request: Service,
     pub replicas: u32,
-    /// Direct active dependencies, including those outside the selected services.
-    pub dependencies: BTreeMap<String, Condition>,
     /// Another service requires this one to exit successfully.
     pub completion_required: bool,
     pub build: Option<Build>,
@@ -116,6 +133,9 @@ impl Plan {
         selection: Option<(&[String], bool)>,
         launch: bool,
     ) -> Result<Self> {
+        if selection.is_some_and(|(names, _)| names.is_empty()) {
+            return Err("no services selected".into());
+        }
         let name = project.name()?;
         project_name(name)?;
         let model = &project.model;
@@ -171,16 +191,9 @@ impl Plan {
         let mut services = Vec::with_capacity(selected.len());
         let mut names = BTreeSet::new();
         let mut published = BTreeSet::new();
-        let mut replicas = BTreeMap::new();
         for key in selected {
-            let mut entry = PlannedService::new(
-                project,
-                key,
-                &definitions[key],
-                graph.dependencies(key).unwrap(),
-                launch,
-            )
-            .map_err(|e| format!("services.{key}: {e}"))?;
+            let mut entry = PlannedService::new(project, key, &definitions[key], launch)
+                .map_err(|e| format!("services.{key}: {e}"))?;
             entry.completion_required = jobs.contains(key);
             // Only native Linux offers a user manager for durable job records.
             // In the Mac VM observe the exit of an ordinary non-restarting task.
@@ -188,14 +201,6 @@ impl Plan {
             if entry.completion_required && entry.request.restart.is_some() {
                 return Err(format!("job {key} cannot restart"));
             }
-            if entry.replicas > 0 {
-                for dep in entry.dependencies.keys() {
-                    if replicas.get(dep.as_str()) == Some(&0) {
-                        return Err(format!("dependency {dep} has no replicas"));
-                    }
-                }
-            }
-            replicas.insert(key, entry.replicas);
             for index in 1..=entry.replicas {
                 if !names.insert(entry.container_name(name, index)) {
                     return Err(format!("duplicate container name for {key}"));
@@ -208,7 +213,7 @@ impl Plan {
             }
             services.push(entry);
         }
-        Ok(Self {
+        let plan = Self {
             name: name.into(),
             services,
             volumes,
@@ -219,7 +224,42 @@ impl Plan {
                 .chain(&project.inactive_services)
                 .cloned()
                 .collect(),
-        })
+        };
+        plan.validate_dependencies()?;
+        Ok(plan)
+    }
+
+    // Check again before launch because a plan can cross the VM boundary.
+    // Only local edges participate in ordering and replica checks.
+    pub(crate) fn validate_dependencies(&self) -> Result<()> {
+        let replicas: BTreeMap<_, _> = self
+            .services
+            .iter()
+            .map(|s| (&s.name, s.replicas))
+            .collect();
+        if !self
+            .graph
+            .order()
+            .iter()
+            .filter(|name| replicas.contains_key(name))
+            .eq(self.services.iter().map(|s| &s.name))
+        {
+            return Err("service selection does not match dependency order".into());
+        }
+        for service in &self.services {
+            for (dep, settings) in self.graph.dependencies(&service.name).unwrap() {
+                if settings.restart {
+                    return Err(format!(
+                        "services.{}: depends_on.restart is unsupported",
+                        service.name
+                    ));
+                }
+                if settings.required && service.replicas > 0 && replicas.get(dep) == Some(&0) {
+                    return Err(format!("dependency {dep} has no replicas"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Add a DNS name to one project network. Multi-network services must
@@ -274,11 +314,11 @@ impl Plan {
     }
 
     /// Narrow the executable services without changing the project graph.
-    /// Empty names leave this plan unchanged. Use Project::plan_for to compile
+    /// Empty selections are rejected. Use Project::plan_for to compile
     /// independent assignments without reading unselected secrets and configs.
     pub fn select(&mut self, names: &[String], dependencies: bool) -> Result<()> {
         if names.is_empty() {
-            return Ok(());
+            return Err("no services selected".into());
         }
         let selected: BTreeSet<_> = self
             .graph
@@ -294,7 +334,36 @@ impl Plan {
     }
 }
 
+pub(crate) fn pinned(image: &str) -> bool {
+    let digest = image.strip_prefix("sha256:").unwrap_or(image);
+    digest.len() == 64 && digest.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+}
+
 impl PlannedService {
+    /// Explicit --build wins over the service policy. --no-build still permits
+    /// an explicit registry pull. A local image ID never needs a registry.
+    pub fn image_action(&self, mode: BuildMode) -> ImageAction {
+        let build = self.build.is_some();
+        if self.replicas == 0 {
+            ImageAction::Skip
+        } else if build
+            && mode != BuildMode::Never
+            && (mode == BuildMode::Always || self.pull_policy == "build")
+        {
+            ImageAction::Build
+        } else if !build && pinned(&self.request.image) {
+            ImageAction::LocalOnly
+        } else if self.pull_policy == "always" {
+            ImageAction::Pull
+        } else if build && mode != BuildMode::Never {
+            ImageAction::LocalOrBuild
+        } else if build || self.pull_policy == "never" {
+            ImageAction::LocalOnly
+        } else {
+            ImageAction::LocalOrPull
+        }
+    }
+
     pub(crate) fn container_name(&self, project: &str, index: u32) -> String {
         self.request
             .name
@@ -302,13 +371,7 @@ impl PlannedService {
             .unwrap_or_else(|| format!("{project}-{}-{index}", self.name))
     }
 
-    fn new(
-        project: &Project,
-        name: &str,
-        s: &Value,
-        edges: &BTreeMap<String, Dependency>,
-        launch: bool,
-    ) -> Result<Self> {
+    fn new(project: &Project, name: &str, s: &Value, launch: bool) -> Result<Self> {
         let mut resolved;
         let s = if s.get("env_file").is_some() {
             resolved = s.clone();
@@ -352,15 +415,6 @@ impl PlannedService {
         if replicas > 1 && request.name.is_some() {
             return Err("cannot scale container_name".into());
         }
-        let mut dependencies = BTreeMap::new();
-        for (dep, settings) in edges {
-            if settings.restart {
-                return Err("depends_on.restart is unsupported".into());
-            }
-            if project.service(dep).is_some() {
-                dependencies.insert(dep.clone(), settings.condition);
-            }
-        }
         let pull_policy = s
             .get("pull_policy")
             .map(text)
@@ -377,7 +431,6 @@ impl PlannedService {
             name: name.into(),
             request,
             replicas,
-            dependencies,
             completion_required: false,
             build,
             pull_policy: pull_policy.into(),

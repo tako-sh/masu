@@ -90,7 +90,7 @@ printf 'FROM alpine:latest\nRUN apk add --no-cache ca-certificates >/dev/null\nC
 echo 'hello from the Mac' >share/alpine/hello
 gcc -Os -static -s -o share/project/probe ../benchmarks/probe.c
 cp "$(command -v busybox)" share/project/busybox
-printf 'FROM scratch\nCOPY probe /probe\nCOPY busybox /busybox\nHEALTHCHECK --interval=60s CMD ["/busybox", "true"]\nCMD ["/probe"]\n' >share/project/Dockerfile
+printf 'FROM scratch\nCOPY probe /probe\nCOPY busybox /busybox\nHEALTHCHECK --interval=60.0s --start-interval=500µs CMD ["/busybox", "true"]\nCMD ["/probe"]\n' >share/project/Dockerfile
 vsock=()
 if sudo modprobe vhost_vsock && test -e /dev/vhost-vsock; then
     # Only on a dedicated, disposable GitHub runner.

@@ -162,18 +162,22 @@ impl Project {
     /// Empty assignments are rejected so they can never start the whole project.
     #[cfg(feature = "engine")]
     pub fn plan_for(&self, names: &[String], include_dependencies: bool) -> Result<crate::Plan> {
-        if names.is_empty() {
-            return Err("no services selected".into());
-        }
         crate::Plan::new(self, Some((names, include_dependencies)), true)
     }
 
     /// Validate the model for configuration, image and existing-container
     /// operations without loading mounted secrets, configs or deferred env files.
-    /// Empty names select the project. This plan cannot be used with up.
+    /// Reject empty assignments. Use full_operation_plan for the entire project.
+    /// This plan cannot be used with up.
     #[cfg(feature = "engine")]
     pub fn operation_plan(&self, names: &[String]) -> Result<crate::Plan> {
-        crate::Plan::new(self, (!names.is_empty()).then_some((names, false)), false)
+        crate::Plan::new(self, Some((names, false)), false)
+    }
+
+    /// Explicitly target every active service for non-launch operations.
+    #[cfg(feature = "engine")]
+    pub fn full_operation_plan(&self) -> Result<crate::Plan> {
+        crate::Plan::new(self, None, false)
     }
 
     pub fn yaml(&self) -> Result<String> {

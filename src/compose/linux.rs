@@ -1,5 +1,5 @@
 use super::{Action, Compose, Result};
-use roka_compose::{BuildMode, Container, Plan, UpOptions};
+use roka_compose::{Container, Plan, UpOptions};
 use roka_oci::client;
 use std::time::Duration;
 use tokio::{
@@ -15,36 +15,38 @@ pub(crate) async fn run(
     interrupt: impl Future<Output = std::io::Result<()>>,
 ) -> Result<u8> {
     let foreground = args.foreground();
+    let build = args.action.build_mode();
     let plan = args.plan.ok_or("missing Compose plan")?;
     match args.action {
         Action::Config { .. } => return Err("config requires a local file".into()),
         Action::Build { .. } => plan.build().await?,
         Action::Pull { .. } => plan.pull().await?,
         Action::Up {
-            build,
-            no_build,
             wait,
             wait_timeout,
             force_recreate,
             remove_orphans,
             ..
         } => {
-            let build = if build {
-                BuildMode::Always
-            } else if no_build {
-                BuildMode::Never
-            } else {
-                BuildMode::Missing
-            };
-            let tasks = plan
-                .up(UpOptions {
-                    build,
-                    wait,
-                    force_recreate,
-                    remove_orphans,
-                    timeout: Duration::from_secs(wait_timeout),
-                })
-                .await?;
+            let mut warnings = Vec::new();
+            let result = plan
+                .up_with_warnings(
+                    UpOptions {
+                        build,
+                        wait,
+                        force_recreate,
+                        remove_orphans,
+                        timeout: Duration::from_secs(wait_timeout),
+                    },
+                    |warning| warnings.push(warning),
+                )
+                .await;
+            for warning in warnings {
+                stderr
+                    .write_all(format!("warning: {warning}\n").as_bytes())
+                    .await?;
+            }
+            let tasks = result?;
             for task in &tasks {
                 stderr
                     .write_all(

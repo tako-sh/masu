@@ -1,9 +1,41 @@
 //! A group is ready only while every selected replica meets its condition.
 //! Keep all subscriptions open through the inventory read used for handoff.
 use super::{Container, Plan, Result, client};
-use roka_oci::observe::{Condition, EventKind, TaskHealth};
+use roka_oci::observe::{Condition, EventKind, TaskHealth, TaskState};
 use std::collections::BTreeMap;
 use tokio::{sync::mpsc, task::JoinSet, time::Instant};
+
+// Optional prerequisites get a chance to become ready before the required
+// group is checked. Only a known task failure can be skipped. A broken
+// watch, changed process or expired startup deadline still fails the launch.
+pub(super) async fn optional_failure(
+    ids: &[String],
+    condition: Condition,
+    deadline: Instant,
+) -> Result<Option<String>> {
+    if ids.is_empty() {
+        return Ok(Some("no replicas".into()));
+    }
+    tokio::time::timeout_at(deadline, async {
+        for id in ids {
+            let mut watch = client::watch(id).await?;
+            let initial = watch.current().clone();
+            if let Err(error) = watch.wait_until(condition, std::time::Duration::ZERO).await {
+                let status = watch.current();
+                if initial.same_process(status)
+                    && matches!(status.state, TaskState::Running | TaskState::Exited)
+                    && let Err(reason) = condition.satisfied(status)
+                {
+                    return Ok(Some(reason));
+                }
+                return Err(error);
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|_| "timed out waiting for readiness")?
+}
 
 async fn observe(id: &str, condition: Condition, ready: mpsc::Sender<TaskHealth>) -> Result<()> {
     let mut watch = client::watch(id).await?;

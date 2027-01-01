@@ -156,7 +156,7 @@ cat > "$work/server/Dockerfile" <<'EOF'
 FROM scratch
 COPY busybox /bin/busybox
 COPY write /write
-HEALTHCHECK --interval=60s CMD ["/bin/busybox", "wget", "-qO-", "http://127.0.0.1:8080/"]
+HEALTHCHECK --interval=60.0s --start-interval=500µs CMD ["/bin/busybox", "wget", "-qO-", "http://127.0.0.1:8080/"]
 EOF
 server=$(roka build "$work/server")
 wait_greeting() {

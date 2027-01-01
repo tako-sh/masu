@@ -65,7 +65,8 @@ roka compose ps -a --format json
 - The first file's directory is the base for relative paths. Override it with `--project-directory`. Set a unique `-p` for separate checkouts. Otherwise the project name comes from `COMPOSE_PROJECT_NAME`, top-level `name` or the directory name.
 - The CLI loads the project `.env` or explicit `--env-file` files. Shell variables take precedence. Interpolation applies to values before merging. Use `$$` for a literal dollar. Service `env_file` entries are read in order so later files can reference earlier entries. Service `environment` overrides `env_file`. Treat `config` output as sensitive because it can include expanded values.
 - `up` follows logs until exit or Ctrl+C. `-d` detaches. `--wait` implies detach and waits for running or healthy services and successful completion of required jobs. Roka watches the whole group until it can confirm the same replicas are ready together. A lost watch, removal or restart during this check fails the wait. Naming a service includes its dependencies unless you use `--no-deps`. Use `--profile` or `COMPOSE_PROFILES` for optional services.
-- `build` builds local contexts. `pull` refreshes registry-only services. On Linux, `up` reuses available images by default. On macOS it submits local builds through the VM's build cache. Use `--build` to rebuild or `--no-build` to require an existing local build.
+- With `depends_on` and `required: false`, Roka warns and starts the consumer if its dependency is missing, scaled to zero, unhealthy or exits unsuccessfully. Losing contact with the supervisor still fails startup. An explicit `--wait` independently checks every selected service.
+- `build` builds local contexts. `pull` refreshes registry-only services. On Linux, `up` reuses available images by default. On macOS it submits local builds through the VM's build cache. For services with both `image` and `build`, `pull_policy: always` pulls even with `--no-build`. Use `--build` to override the policy and rebuild. Without an explicit pull, `--no-build` requires an existing local build. Both platforms skip image preparation during `up` for services scaled to zero.
 - Repeating `up` preserves matching containers and replaces changed services. Use `--force-recreate` to replace all selected containers. `--remove-orphans` on `up` or `down` removes services deleted from the file. Failed startup can leave containers available for inspection. Use `ps -a` and `logs` to diagnose them.
 - `stop`, `start` and `restart` operate on existing containers. `exec` runs a noninteractive command. Use `roka exec -it NAME sh` for a terminal.
 
@@ -97,6 +98,8 @@ These names are private to the container networks. They do not register a domain
 ## Compatibility
 
 This is a subset of the Compose specification. Roka supports local Dockerfile contexts, build args and targets, image references, environment files, short and long port and mount forms, service DNS and aliases, bridge networks, named volumes, tmpfs, secrets and configs, health checks, dependency conditions, replica counts, restart policies and common resource limits. YAML anchors, mapping merges, command replacement, mount replacement by target, `!override` and list resets are supported.
+
+Compose health checks, Dockerfile `HEALTHCHECK` and the supervisor accept the same nonnegative duration syntax, including `1.5s`, `500µs` and `2m1.25s`.
 
 Published ports use TCP on IPv4 loopback. Linux bind mounts require existing directories and [runtime grants](https://github.com/tako-sh/roka/blob/master/systemd/README.md#host-access-for-embedded-services). The Mac VM shares local build contexts read-only and supports named volumes. Host bind mounts are unavailable there. The VM runs native ARM64 images.
 
@@ -182,9 +185,9 @@ let migration_inputs = graph.dependencies("migrate").unwrap();
 
 This also works without the engine. Use `DependencyGraph::from_model(&model)` if your application already has a JSON model. That method reads the supplied services directly, before any further interpolation or profile filtering.
 
-With the engine enabled, `project.plan_for(&["web".into()], false)?` compiles just the assigned services. It skips mounted secrets and configs for other services. An empty assignment returns an error. Pass `true` to include transitive dependencies. Use `project.plan()?` for the entire project.
+With the engine enabled, `project.plan_for(&["web".into()], false)?` compiles just the assigned services. It skips mounted secrets and configs for other services. Pass `true` to include transitive dependencies. The scoped methods `plan_for`, `Plan::select` and `operation_plan` reject empty assignments. Use `project.plan()?` to launch the entire project.
 
-Both `plan_for` and `Plan::select` retain the original graph in `plan.dependency_graph()`. The caller must satisfy `plan.external_dependencies()` before calling `up`. Roka enforces dependency order and readiness between selected services. The CLI equivalent for an exact assignment is `roka compose up -d --no-deps web`.
+Both `plan_for` and `Plan::select` retain the original graph. Read each service's dependency conditions and flags from `plan.dependency_graph().dependencies("web")`. The caller handles `plan.external_dependencies()` before calling `up`. Roka enforces dependency order and readiness between selected services. The CLI equivalent for an exact assignment is `roka compose up -d --no-deps web`.
 
 For cross-machine connections the embedding application supplies a reachable endpoint and a route. A Linux controller with a running DNS and traffic relay can attach `roka_oci::service::Network::native(name, id)` to each selected service's `request.networks` alongside its project bridge. Roka forwards DNS through the gateway and keeps local aliases on the project bridge. The controller manages remote service discovery, access policy and forwarding. A dependency declaration alone does not create a network route.
 
@@ -206,7 +209,9 @@ async fn start(plan: &Plan) -> roka_compose::Result<()> {
 }
 ```
 
-For inspection, image operations and existing containers, `project.operation_plan(&[])?` validates the project without reading mounted secret or config contents. Pass service names to restrict it. An operation plan rejects `up`. The CLI uses this mode for `config`, `ps`, `stop` and `down`. It still needs the Compose files and project-level interpolation inputs.
+Use `plan.up_with_warnings(options, |warning| eprintln!("{warning}")).await?` to report skipped optional dependencies.
+
+For inspection, image operations and existing containers, `project.full_operation_plan()?` validates the entire project without reading mounted secret or config contents. Use `project.operation_plan(&["web".into()])?` for a specific service. An operation plan rejects `up`. The CLI uses this mode for `config`, `ps`, `stop` and `down`. It still needs the Compose files and project-level interpolation inputs.
 
 On a partial plan, call `down(false, false, None)` to remove the selected containers. Volume deletion applies to the whole project and requires a full plan.
 
