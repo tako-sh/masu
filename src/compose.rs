@@ -149,6 +149,8 @@ enum Action {
         index: u32,
         service: String,
         private_port: u16,
+        #[arg(long, default_value="tcp", value_parser=["tcp","udp"])]
+        protocol: String,
     },
     /// Run a noninteractive command in a service
     Exec {

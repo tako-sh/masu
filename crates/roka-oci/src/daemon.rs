@@ -85,7 +85,7 @@ impl Inventory {
 
     fn register(&mut self, item: Arc<Instance>) {
         for port in &item.ports {
-            if port.peer_address.is_none() && port.host >= 1024 {
+            if port.protocol.is_tcp() && port.peer_address.is_none() && port.host >= 1024 {
                 self.published
                     .insert(port.host, (item.id.clone(), port.target));
             }
@@ -95,10 +95,11 @@ impl Inventory {
 
     fn unpublish(&mut self, item: &Instance) {
         for port in &item.ports {
-            if self
-                .published
-                .get(&port.host)
-                .is_some_and(|(owner, _)| owner == &item.id)
+            if port.protocol.is_tcp()
+                && self
+                    .published
+                    .get(&port.host)
+                    .is_some_and(|(owner, _)| owner == &item.id)
             {
                 self.published.remove(&port.host);
             }
@@ -179,7 +180,16 @@ impl Record {
                 .get("sh.roka.image")
                 .unwrap_or(&self.image_id)
                 .clone(),
-            ports: ports.iter().map(|port| (port.host, port.target)).collect(),
+            ports: ports
+                .iter()
+                .filter(|p| p.protocol.is_tcp())
+                .map(|port| (port.host, port.target))
+                .collect(),
+            udp_ports: ports
+                .iter()
+                .filter(|p| !p.protocol.is_tcp())
+                .map(|port| (port.host, port.target))
+                .collect(),
         })
     }
 }
@@ -206,7 +216,10 @@ async fn probe_published_port(
     ports: &[PublishedPort],
     host_port: u16,
 ) -> bool {
-    let Some(port) = ports.iter().find(|p| p.host == host_port && host_port != 0) else {
+    let Some(port) = ports
+        .iter()
+        .find(|p| p.protocol.is_tcp() && p.host == host_port && host_port != 0)
+    else {
         return false;
     };
     matches!(
@@ -847,7 +860,7 @@ impl Runtime {
                 let Some(port) = item
                     .ports
                     .iter()
-                    .find(|p| p.host == host_port && host_port != 0)
+                    .find(|p| p.protocol.is_tcp() && p.host == host_port && host_port != 0)
                 else {
                     return Ok(Value::Bool(false));
                 };
@@ -1287,6 +1300,7 @@ mod tests {
             .labels
             .insert("unrelated".into(), "x".repeat(8192));
         let ports = [PublishedPort {
+            protocol: Default::default(),
             host: 8080,
             target: 80,
             peer_address: None,
@@ -1392,6 +1406,7 @@ mod tests {
         let host = forwarder.local_addr().unwrap().port();
         let target = task.local_addr().unwrap().port();
         let ports = [PublishedPort {
+            protocol: Default::default(),
             host,
             target,
             peer_address: None,

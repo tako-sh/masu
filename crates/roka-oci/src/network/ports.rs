@@ -1,5 +1,6 @@
 //! Ordinary ports are confined to IPv4 loopback. Both services must explicitly
 //! allow a port before binding a private IPv6 address.
+use super::PortProtocol;
 use rustix::io::retry_on_intr;
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
@@ -9,7 +10,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::{self, IoSlice, IoSliceMut, Read, Write},
     mem::MaybeUninit,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, TcpListener},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket},
     os::{fd::AsFd, unix::net::UnixStream},
     path::Path,
     sync::{Arc, OnceLock},
@@ -17,7 +18,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::Semaphore,
+    sync::{Semaphore, mpsc},
     task::JoinSet,
 };
 
@@ -25,7 +26,33 @@ pub(super) const SOCKET: &str = "listeners.sock";
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FORWARDS: usize = 1024;
 
-type Reservations = HashMap<[u8; 32], HashMap<u16, TcpListener>>;
+const MAX_UDP_PEERS: usize = 256;
+const UDP_IDLE: Duration = Duration::from_secs(30);
+const MAX_DATAGRAM: usize = 65507;
+
+type Reservations = HashMap<[u8; 32], HashMap<u16, Listener>>;
+
+pub(super) enum Listener {
+    Tcp(TcpListener),
+    Udp(UdpSocket),
+}
+
+impl Listener {
+    pub(super) fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Tcp(socket) => socket.local_addr(),
+            Self::Udp(socket) => socket.local_addr(),
+        }
+    }
+}
+impl AsFd for Listener {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        match self {
+            Self::Tcp(socket) => socket.as_fd(),
+            Self::Udp(socket) => socket.as_fd(),
+        }
+    }
+}
 
 pub(crate) struct PeerPorts(HashSet<u16>);
 
@@ -86,7 +113,8 @@ fn listener_ip(peer: Option<Ipv6Addr>, port: u16) -> io::Result<IpAddr> {
 
 fn send(
     stream: &impl AsFd,
-    reserved: &mut HashMap<u16, TcpListener>,
+    reserved: &mut HashMap<u16, Listener>,
+    protocol: PortProtocol,
     slot: u16,
     port: u16,
     peer: Option<Ipv6Addr>,
@@ -97,19 +125,27 @@ fn send(
     }
     let socket = match reserved.entry(slot) {
         std::collections::hash_map::Entry::Vacant(entry) => {
-            let socket = TcpListener::bind((ip, port))?;
-            // The proxy can release an entire cold-start queue at once.
-            // Linux lets listen() resize a bound listener. The standard
-            // 128-entry backlog otherwise forces TCP retransmission even
-            // when the forwarder still has capacity. Keep admission bounded
-            // separately by the existing per-task semaphore.
-            rustix::net::listen(&socket, MAX_FORWARDS as i32)?;
-            socket.set_nonblocking(true)?;
-            entry.insert(socket)
+            if protocol == PortProtocol::Udp {
+                let socket = UdpSocket::bind((ip, port))?;
+                socket.set_nonblocking(true)?;
+                entry.insert(Listener::Udp(socket))
+            } else {
+                let socket = TcpListener::bind((ip, port))?;
+                // The proxy can release an entire cold-start queue at once.
+                // Linux lets listen() resize a bound listener. The standard
+                // 128-entry backlog otherwise forces TCP retransmission even
+                // when the forwarder still has capacity. Keep admission bounded
+                // separately by the existing per-task semaphore.
+                rustix::net::listen(&socket, MAX_FORWARDS as i32)?;
+                socket.set_nonblocking(true)?;
+                entry.insert(Listener::Tcp(socket))
+            }
         }
         std::collections::hash_map::Entry::Occupied(entry) => {
             let socket = entry.into_mut();
-            if socket.local_addr()?.ip() != ip || (port != 0 && socket.local_addr()?.port() != port)
+            if matches!(socket, Listener::Tcp(_)) != protocol.is_tcp()
+                || socket.local_addr()?.ip() != ip
+                || (port != 0 && socket.local_addr()?.port() != port)
             {
                 return Err(io::Error::other("Conflicting listener lease"));
             }
@@ -156,12 +192,24 @@ pub(super) async fn broker(listener: tokio::net::UnixListener) -> io::Result<()>
         let mut id = [0; 32];
         id.copy_from_slice(&frame[2..34]);
         match frame[1] {
-            b'B' | b'P' => {
+            b'B' | b'P' | b'U' => {
                 let peer = (frame[1] == b'P')
                     .then(|| Ipv6Addr::from(<[u8; 16]>::try_from(&frame[38..]).unwrap()));
                 let port = u16::from_be_bytes([frame[36], frame[37]]);
                 let slot = u16::from_be_bytes([frame[34], frame[35]]);
-                if let Err(e) = send(&request, bank.entry(id).or_default(), slot, port, peer) {
+                let protocol = if frame[1] == b'U' {
+                    PortProtocol::Udp
+                } else {
+                    PortProtocol::Tcp
+                };
+                if let Err(e) = send(
+                    &request,
+                    bank.entry(id).or_default(),
+                    protocol,
+                    slot,
+                    port,
+                    peer,
+                ) {
                     tracing::warn!(port, error = %e, "Cannot reserve listener");
                 }
             }
@@ -208,7 +256,10 @@ pub(super) fn release(path: &Path, id: &str) -> io::Result<()> {
 
 #[cfg(test)]
 fn reserve(path: &Path, id: &str, slot: u16, port: u16) -> io::Result<TcpListener> {
-    reserve_at(path, id, slot, port, None)
+    match reserve_at(path, id, slot, port, None, PortProtocol::Tcp)? {
+        Listener::Tcp(socket) => Ok(socket),
+        Listener::Udp(_) => unreachable!(),
+    }
 }
 
 pub(super) fn reserve_at(
@@ -217,16 +268,16 @@ pub(super) fn reserve_at(
     slot: u16,
     port: u16,
     peer: Option<Ipv6Addr>,
-) -> io::Result<TcpListener> {
+    protocol: PortProtocol,
+) -> io::Result<Listener> {
     let ip = listener_ip(peer, port)?;
-    let stream = request(
-        path,
-        id,
-        if peer.is_some() { b'P' } else { b'B' },
-        slot,
-        port,
-        peer,
-    )?;
+    let op = match (protocol, peer) {
+        (PortProtocol::Tcp, None) => b'B',
+        (PortProtocol::Tcp, Some(_)) => b'P',
+        (PortProtocol::Udp, None) => b'U',
+        (PortProtocol::Udp, Some(_)) => return Err(io::Error::other("UDP requires loopback")),
+    };
+    let stream = request(path, id, op, slot, port, peer)?;
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut buffer = RecvAncillaryBuffer::new(&mut space);
     let mut reply = [0];
@@ -247,7 +298,12 @@ pub(super) fn reserve_at(
             _ => None,
         })
         .ok_or_else(|| io::Error::other(format!("listener {port} unavailable")))?;
-    let socket = TcpListener::from(fd);
+    use rustix::net::{SocketType, sockopt::socket_type};
+    let socket = match (protocol, socket_type(&fd)?) {
+        (PortProtocol::Tcp, SocketType::STREAM) => Listener::Tcp(TcpListener::from(fd)),
+        (PortProtocol::Udp, SocketType::DGRAM) => Listener::Udp(UdpSocket::from(fd)),
+        _ => return Err(io::Error::other("unexpected listener protocol")),
+    };
     let addr = socket.local_addr()?;
     if reply != *b"L" || addr.ip() != ip || (port != 0 && port != addr.port()) {
         return Err(io::Error::other("unexpected listener address"));
@@ -255,15 +311,91 @@ pub(super) fn reserve_at(
     Ok(socket)
 }
 
-pub(super) type Route = (TcpListener, SocketAddrV4);
+pub(super) type Route = (Listener, SocketAddrV4);
+
+// Each source address gets a connected upstream socket. Keep datagram
+// boundaries and never send a reply to a different local client.
+async fn udp_peer(
+    listener: Arc<tokio::net::UdpSocket>,
+    client: SocketAddr,
+    target: SocketAddrV4,
+    mut incoming: mpsc::Receiver<Vec<u8>>,
+) -> io::Result<()> {
+    let upstream = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+    upstream.connect(target).await?;
+    let mut packet = vec![0; MAX_DATAGRAM];
+    loop {
+        tokio::select! {
+            data = incoming.recv() => {
+                let Some(data) = data else {return Ok(())};
+                upstream.send(&data).await?;
+            }
+            received = upstream.recv(&mut packet) => {
+                listener.send_to(&packet[..received?],client).await?;
+            }
+            _ = tokio::time::sleep(UDP_IDLE) => return Ok(()),
+        }
+    }
+}
+
+async fn forward_udp(
+    listener: tokio::net::UdpSocket,
+    target: SocketAddrV4,
+    permits: Arc<Semaphore>,
+) {
+    let listener = Arc::new(listener);
+    let mut packet = vec![0; MAX_DATAGRAM];
+    let mut active = JoinSet::new();
+    let mut clients = HashMap::new();
+    loop {
+        tokio::select! {
+            Some(Ok(client)) = active.join_next(), if !active.is_empty() => {
+                clients.remove(&client);
+            }
+            received = listener.recv_from(&mut packet) => {
+                let Ok((len,client)) = received else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let sender = match clients.entry(client) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let Ok(permit) = permits.clone().try_acquire_owned() else {continue};
+                        let (tx,rx) = mpsc::channel(2);
+                        let socket = listener.clone();
+                        active.spawn(async move {
+                            let _permit = permit;
+                            let _ = udp_peer(socket, client, target, rx).await;
+                            client
+                        });
+                        entry.insert(tx)
+                    }
+                };
+                // A saturated flow drops packets rather than blocking other senders.
+                let _ = sender.try_send(packet[..len].to_vec());
+            }
+        }
+    }
+}
 
 /// Dropping the task's JoinSet cancels the listener and all copies before an
 /// address can be reused. Existing requests drain at the proxy before removal.
 pub(super) fn forward(routes: Vec<Route>) -> io::Result<JoinSet<()>> {
     let mut listeners = JoinSet::new();
     let permits = Arc::new(Semaphore::new(MAX_FORWARDS));
+    let datagrams = Arc::new(Semaphore::new(MAX_UDP_PEERS));
     for (listener, target) in routes {
-        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let listener = match listener {
+            Listener::Udp(socket) => {
+                listeners.spawn(forward_udp(
+                    tokio::net::UdpSocket::from_std(socket)?,
+                    target,
+                    datagrams.clone(),
+                ));
+                continue;
+            }
+            Listener::Tcp(socket) => tokio::net::TcpListener::from_std(socket)?,
+        };
         let permits = permits.clone();
         listeners.spawn(async move {
             let mut active = JoinSet::new();
@@ -316,7 +448,7 @@ mod tests {
         assert!(reserve(directory.path(), &task, 1, 80).is_err());
         let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, peer.local_addr().unwrap().port());
-        let mut listeners = forward(vec![(client, target)]).unwrap();
+        let mut listeners = forward(vec![(Listener::Tcp(client), target)]).unwrap();
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .await
             .unwrap();
@@ -331,6 +463,51 @@ mod tests {
         stream.read_exact(&mut response).await.unwrap();
         assert_eq!(&response, b"world");
         listeners.shutdown().await;
+        job.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn udp_leases_and_client_flows_are_independent_and_loopback_only() {
+        let _fds = crate::TEST_FDS.read().await;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let server = tokio::net::UnixListener::bind(root.join(SOCKET)).unwrap();
+        let job = tokio::spawn(broker(server));
+        let task = "f".repeat(64);
+        let udp = |slot, port| reserve_at(root, &task, slot, port, None, PortProtocol::Udp);
+        let original = udp(0, 0).unwrap();
+        let addr = original.local_addr().unwrap();
+        assert!(addr.ip().is_loopback());
+        assert!(udp(1, addr.port()).is_err());
+        assert!(udp(2, 53).is_err());
+        assert!(reserve(root, &task, 0, addr.port()).is_err());
+        drop(original);
+        let listener = udp(0, addr.port()).unwrap();
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, upstream.local_addr().unwrap().port());
+        let mut forwarders = forward(vec![(listener, target)]).unwrap();
+        tokio::time::timeout(TIMEOUT, async {
+            let mut senders = Vec::new();
+            for payload in [b"a".as_slice(), b"two", b""] {
+                let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                client.send_to(payload, addr).await.unwrap();
+                let mut buf = [0; 8];
+                let (len, source) = upstream.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..len], payload);
+                senders.push((client, source, payload));
+            }
+            for (client, source, payload) in senders.into_iter().rev() {
+                upstream.send_to(payload, source).await.unwrap();
+                let mut buf = [0; 8];
+                let (len, reply) = client.recv_from(&mut buf).await.unwrap();
+                assert_eq!(reply, addr);
+                assert_eq!(&buf[..len], payload);
+            }
+        })
+        .await
+        .unwrap();
+        forwarders.shutdown().await;
+        release(root, &task).unwrap();
         job.abort();
     }
 

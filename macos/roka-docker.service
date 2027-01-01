@@ -1,0 +1,7 @@
+[Unit]
+Description=Optional Roka Docker API for the macOS VM
+Requires=roka-runtime.service
+After=roka-runtime.service
+
+[Service]
+ExecStart=/usr/local/bin/roka-docker serve

@@ -1,4 +1,4 @@
-//! Install all three executables and user units through a single stable link.
+//! Install the packaged executables and user units through a single stable link.
 use crate::Result;
 use std::env;
 use std::fs::{self, File};
@@ -145,7 +145,13 @@ pub(crate) fn install() -> Result<()> {
         .prefix("release-")
         .tempdir_in(&base)?;
     let mut links = Vec::new();
-    for name in BINARIES {
+    // The Docker API is optional. Installing its executable never starts a
+    // listener or changes the user's Docker context.
+    let adapter = source
+        .join("roka-docker")
+        .is_file()
+        .then_some("roka-docker");
+    for name in BINARIES.into_iter().chain(adapter) {
         let src = source.join(name);
         let dest = stage.path().join(name);
         fs::copy(&src, &dest).map_err(|e| {

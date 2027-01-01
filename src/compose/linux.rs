@@ -129,11 +129,16 @@ pub(crate) async fn run(
         Action::Port {
             index,
             private_port,
+            protocol,
             ..
         } => {
             let task = replica(&plan, index).await?;
-            let (port, _) = task
-                .ports
+            let ports = if protocol == "udp" {
+                &task.udp_ports
+            } else {
+                &task.ports
+            };
+            let (port, _) = ports
                 .iter()
                 .find(|(_, target)| *target == private_port)
                 .ok_or("port is not published")?;
@@ -173,6 +178,11 @@ fn ports(task: &Container) -> String {
     task.ports
         .iter()
         .map(|(host, target)| format!("127.0.0.1:{host}->{target}/tcp"))
+        .chain(
+            task.udp_ports
+                .iter()
+                .map(|(host, target)| format!("127.0.0.1:{host}->{target}/udp")),
+        )
         .collect::<Vec<_>>()
         .join(", ")
 }

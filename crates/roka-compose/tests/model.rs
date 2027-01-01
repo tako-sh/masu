@@ -238,7 +238,7 @@ fn invalid_or_unsafe_definitions_fail_closed() {
         "privileged: true",
         "network_mode: host",
         "labels: {com.docker.compose.project: another}",
-        "ports: ['8123:53/udp']",
+        "ports: ['8123:53/sctp']",
         "ports: ['0.0.0.0:80:80']",
         "volumes: [missing:/data]",
         "depends_on: [missing]",
@@ -733,5 +733,22 @@ services:
         assert_eq!(std::fs::read(output.join("docs")).unwrap(), b"hello");
         assert_eq!(std::fs::read(output.join("greeting")).unwrap(), b"hello");
     }
+    Ok(())
+}
+
+#[test]
+fn udp_ports_are_distinct_from_tcp_and_participate_in_replacement_checks() -> Result<()> {
+    let p = plan(
+        "services: {dns: {image: dns, ports: ['5353:53', '5353:53/udp', {target: 80, protocol: udp}]}}",
+    )?;
+    let req = &p.service("dns").unwrap().request;
+    assert_eq!(req.ports.len(), 1);
+    assert_eq!(req.udp_ports.len(), 2);
+    assert_eq!(req.udp_ports[0].host, Some(5353));
+    assert_eq!(req.udp_ports[0].target, 53);
+    assert_eq!(req.udp_ports[1].host, None);
+    assert!(plan("services: {a: {image: dns, ports: ['5353:53/udp']}, b: {image: x, ports: ['5353:35/udp']}}").is_err());
+    assert!(plan("services: {a: {image: dns, ports: ['5353:53/udp'], deploy: {update_config: {order: start-first}}}}").is_err());
+    assert!(plan("services: {a: {image: dns, ports: ['0.0.0.0:5353:53/udp']}}").is_err());
     Ok(())
 }

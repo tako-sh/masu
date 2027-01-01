@@ -32,8 +32,11 @@ pub struct TaskSummary {
     pub name: String,
     pub state: String,
     pub image: String,
-    /// Published (host, target) port pairs.
+    /// Published TCP (host, target) port pairs.
     pub ports: Vec<(u16, u16)>,
+    /// Published UDP (host, target) port pairs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub udp_ports: Vec<(u16, u16)>,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]

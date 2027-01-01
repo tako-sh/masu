@@ -191,9 +191,16 @@ impl Plan {
                 if !names.insert(entry.container_name(name, index)) {
                     return Err(format!("duplicate container name for {key}").into());
                 }
-                for host in entry.request.ports.iter().filter_map(|p| p.host) {
-                    if !published.insert(host) {
-                        return Err(format!("duplicate published port {host}").into());
+                for (protocol, ports) in [
+                    ("tcp", &entry.request.ports),
+                    ("udp", &entry.request.udp_ports),
+                ] {
+                    for host in ports.iter().filter_map(|p| p.host) {
+                        if !published.insert((protocol, host)) {
+                            return Err(
+                                format!("duplicate published port {host}/{protocol}").into()
+                            );
+                        }
                     }
                 }
             }
@@ -438,7 +445,11 @@ impl PlannedService {
                 return Err("update_config requires generated container names".into());
             }
             if update.order == UpdateOrder::StartFirst
-                && request.ports.iter().any(|p| p.host.is_some())
+                && request
+                    .ports
+                    .iter()
+                    .chain(&request.udp_ports)
+                    .any(|p| p.host.is_some())
             {
                 return Err("start-first requires dynamic host ports".into());
             }

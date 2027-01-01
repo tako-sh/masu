@@ -425,7 +425,14 @@ impl Store {
         pin: &str,
         expected: Option<&str>,
     ) -> io::Result<String> {
-        self.publish_with(stage, layout, pin, expected, incremental::Import::default())
+        self.publish_with(
+            stage,
+            layout,
+            pin,
+            expected,
+            None,
+            incremental::Import::default(),
+        )
     }
 
     fn publish_build(&self, layout: &Path, pin: &str, id: &str) -> io::Result<String> {
@@ -438,6 +445,7 @@ impl Store {
             layout,
             pin,
             Some(id),
+            None,
             incremental::Import::local(self),
         )
     }
@@ -448,11 +456,20 @@ impl Store {
         layout: &Path,
         pin: &str,
         expected: Option<&str>,
+        expected_arch: Option<&str>,
         mut import: incremental::Import<'_>,
     ) -> io::Result<String> {
         let synthetic = stage.join("local");
         let (bytes, transport) =
             admission::prepare(layout, &synthetic, pin, &self.map, &mut import)?;
+        if let Some(arch) = expected_arch {
+            // A single-manifest registry response can ignore --override-arch.
+            // Check the verified config before publishing or reusing an image.
+            check(
+                serde_json::from_slice::<Value>(&bytes)?["architecture"] == arch,
+                "pulled image does not match the requested platform",
+            )?;
+        }
         let hex = sha(&bytes);
         if let Some(id) = expected {
             check(parse_id(id)? == hex, "imported config ID mismatch")?;
@@ -477,6 +494,7 @@ impl Store {
                     layout,
                     pin,
                     expected,
+                    expected_arch,
                     incremental::Import::refresh(self),
                 );
             }
@@ -571,6 +589,40 @@ impl Image {
         value["Size"] = json!(self.allocated_bytes);
         value
     }
+}
+
+/// Validate an explicit runtime platform before pulling or launching. Native
+/// Linux keeps native-only admission. The managed Apple Silicon guest also
+/// admits amd64 when its pinned binfmt interpreter is available.
+pub fn runtime_architecture(platform: Option<&str>) -> Api<&'static str> {
+    let host = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        _ => return Err("unsupported server image architecture".into()),
+    };
+    let Some(platform) = platform else {
+        return Ok(host);
+    };
+    let arch = match platform {
+        "linux/amd64" | "linux/x86_64" | "linux/amd64/v1" => "amd64",
+        "linux/arm64" | "linux/aarch64" | "linux/arm64/v8" => "arm64",
+        _ => return Err(format!("unsupported image platform {platform}")),
+    };
+    if arch == host || (host == "arm64" && arch == "amd64" && amd64_guest()) {
+        Ok(arch)
+    } else {
+        Err(format!("image platform must be linux/{host}"))
+    }
+}
+
+fn amd64_guest() -> bool {
+    cfg!(target_arch = "aarch64")
+        && roka_dns::enabled()
+        && fs::read_to_string("/proc/sys/fs/binfmt_misc/qemu-x86_64").is_ok_and(|s| {
+            s.starts_with("enabled\n")
+                && s.lines()
+                    .any(|l| l.strip_prefix("flags: ").is_some_and(|f| f.contains('F')))
+        })
 }
 
 pub fn resolve(reference: &str) -> Api<Image> {
@@ -708,7 +760,17 @@ pub async fn pull(reference: &str, platform: Option<&str>) -> Api<String> {
     pull.get_or_init(|| async move {
         let layout = stage.path().join("registry");
         let pin = registry::copy(&source, arch, &layout).await?;
-        blocking(move || store.publish(stage.path(), &layout, &pin, None)).await
+        blocking(move || {
+            store.publish_with(
+                stage.path(),
+                &layout,
+                &pin,
+                None,
+                Some(arch),
+                incremental::Import::default(),
+            )
+        })
+        .await
     })
     .await
     .clone()

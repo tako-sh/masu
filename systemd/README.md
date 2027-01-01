@@ -24,7 +24,7 @@ Install umoci separately. Confirm `systemctl --user list-units` works; missing c
 
 ## Install
 
-Run the [install script](../README.md#install); it verifies checksum and runs `roka system install`. The installer copies `roka`, `roka-runtime` and `roka-run` to `~/.local/lib/roka`, links them into `~/.local/bin`, writes three embedded user units, enables/starts the supervisor and runs `roka doctor` without sudo. It preserves unrelated files/drop-ins and does not install host packages. Source build: `cargo build --workspace --release --locked` then `target/release/roka system install`. Add `~/.local/bin` to `PATH`.
+Run the [install script](../README.md#install); it verifies checksum and runs `roka system install`. The installer copies `roka`, `roka-runtime`, `roka-run` and the optional [Docker adapter](../crates/roka-docker) to `~/.local/lib/roka`, links them into `~/.local/bin`, writes three embedded user units, enables/starts the supervisor and runs `roka doctor` without sudo. It preserves unrelated files/drop-ins and does not install host packages. Source build: `cargo build --workspace --release --locked` then `target/release/roka system install`. Add `~/.local/bin` to `PATH`.
 
 ### Upgrade and rollback
 
@@ -32,10 +32,10 @@ Keep the previous verified archive. Newer/older install scripts upgrade/roll bac
 
 ## Start the services
 
-For an existing `/usr/local/bin` or Packslip system-wide install, do not mix with the user installer. Install all three binaries together from the release, source `target/release/`, or `sudo packslip install github.com/tako-sh/roka`, then run as the service owner:
+For an existing `/usr/local/bin` or Packslip system-wide install, do not mix with the user installer. Install the binaries together from the release, source `target/release/`, or `sudo packslip install github.com/tako-sh/roka`, then run as the service owner:
 
 ```sh
-sudo install -m 755 roka roka-runtime roka-run /usr/local/bin/
+sudo install -m 755 roka roka-runtime roka-run roka-docker /usr/local/bin/
 mkdir -p ~/.config/systemd/user
 install -m 644 systemd/*.service ~/.config/systemd/user/
 systemctl --user daemon-reload
@@ -45,6 +45,19 @@ roka doctor
 ```
 
 `roka doctor` checks host helpers, TUN, umoci, live anchor ID maps/controllers and supervisor protocol; supervisor-only check: `roka-runtime runtime-ctl check`. Use `loginctl enable-linger "$USER"` for workloads after logout. Restart only `roka-runtime.service` for supervisor recovery; stopping the anchor disrupts containers. Published ports bind loopback; standalone containers are isolated on their own network namespace. `--rm` containers are removed after exit, including a 60-second grace period after client disconnect. Unknown command outcomes exit 1; check effects before retrying. Quarantined tasks: preserve records and use [Troubleshooting](#troubleshooting).
+
+## Published ports and host access
+
+Linux binds published ports to `127.0.0.1`. Use `roka run -p 5353:53/udp` for UDP and `-p 5353:53` for TCP. A service can publish both. In Rust, use `Service::udp_ports` alongside `Service::ports`. The broker keeps UDP sockets reserved across supervisor restarts. Each task supports up to 256 simultaneous UDP clients across its published ports. Idle client mappings expire after 30 seconds.
+
+Host loopback access stays disabled. To expose a hostname for an already reachable host interface, put a numeric, non-loopback IPv4 address in the supervisor's systemd drop-in, replacing the example with the address of the host.
+
+```ini
+[Service]
+Environment=ROKA_HOST_GATEWAY=192.0.2.10
+```
+
+Reload the user manager and restart `roka-runtime.service`. Newly created containers with an external route get `host.docker.internal` in `/etc/hosts`. An explicit address in `extra_hosts` takes precedence. Containers on internal-only networks receive no automatic entry. This setting does not change routing, firewall rules or which interfaces a host service listens on.
 
 ## Host access for embedded services
 

@@ -119,8 +119,13 @@ pub(crate) fn create(
                 "protocol",
             ],
         )?;
-        if port["protocol"] != "tcp" || !matches!(text(&port["mode"])?, "host" | "ingress") {
-            return Err("only TCP publishing is supported".into());
+        let ports = match text(&port["protocol"])? {
+            "tcp" => &mut service.ports,
+            "udp" => &mut service.udp_ports,
+            _ => return Err("expected TCP or UDP port protocol".into()),
+        };
+        if !matches!(text(&port["mode"])?, "host" | "ingress") {
+            return Err("unsupported port publication mode".into());
         }
         if let Some(ip) = port.get("host_ip")
             && ip != "127.0.0.1"
@@ -135,7 +140,7 @@ pub(crate) fn create(
             .map(parse)
             .transpose()?
             .filter(|n| *n != 0);
-        service.ports.push(PublishedPort {
+        ports.push(PublishedPort {
             host,
             target: parse(&port["target"])?,
         });

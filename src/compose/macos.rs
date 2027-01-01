@@ -9,6 +9,14 @@ use std::process::ExitCode;
 // down or registry-only service may still supply a service: image to a build.
 fn select_inputs(plan: &mut Plan, action: &Action) -> Result<()> {
     let up = matches!(action, Action::Up { .. });
+    if up
+        && plan
+            .services
+            .iter()
+            .any(|s| s.replicas > 0 && !s.request.udp_ports.is_empty())
+    {
+        return Err("UDP publishing requires Linux".into());
+    }
     let targets: Vec<_> = plan
         .services
         .iter()

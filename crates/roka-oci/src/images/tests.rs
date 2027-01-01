@@ -640,3 +640,23 @@ async fn pulls_share_only_a_live_pinned_transfer() {
     drop((first, second));
     assert!(in_flight(key.into()).get().is_none());
 }
+
+#[test]
+fn runtime_platforms_are_strict_and_foreign_images_require_guest_support() {
+    let host = runtime_architecture(None).unwrap();
+    assert_eq!(
+        runtime_architecture(Some(&format!("linux/{host}"))).unwrap(),
+        host
+    );
+    for unknown in ["linux/amd64/v9", "linux/arm", "darwin/arm64", "x86_64"] {
+        assert!(runtime_architecture(Some(unknown)).is_err());
+    }
+    if !roka_dns::enabled() {
+        let other = if host == "amd64" {
+            "linux/arm64"
+        } else {
+            "linux/amd64"
+        };
+        assert!(runtime_architecture(Some(other)).is_err());
+    }
+}

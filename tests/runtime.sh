@@ -244,6 +244,58 @@ wait "$watcher"
 jq -se 'map(.kind) == ["snapshot","stopping","exited","removed"] and
     (map(.status.id) | unique | length) == 1' "$work/events.jsonl"
 
+# Dynamic UDP publication must survive a supervisor restart and preserve datagrams.
+mkdir "$work/udp"
+gcc -Os -static -s -x c -o "$work/udp/echo" - <<'C'
+#include <arpa/inet.h>
+#include <sys/socket.h>
+int main(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(9000)};
+    if (bind(fd, (void *)&addr, sizeof addr) < 0) return 1;
+    for (;;) {
+        char data[512];
+        socklen_t len = sizeof addr;
+        ssize_t n = recvfrom(fd, data, sizeof data, 0, (void *)&addr, &len);
+        if (n < 0 || sendto(fd, data, n, 0, (void *)&addr, len) != n) return 2;
+    }
+}
+C
+printf 'FROM scratch\nCOPY echo /echo\nCMD ["/echo"]\n' >"$work/udp/Dockerfile"
+cat > "$work/udp.yaml" <<'COMPOSE'
+services:
+  echo:
+    build: ./udp
+    ports: ["9000/udp"]
+COMPOSE
+udp=(roka compose -f "$work/udp.yaml" -p datagrams)
+"${udp[@]}" up -d --build
+endpoint=$("${udp[@]}" port --protocol udp echo 9000)
+if "${udp[@]}" port echo 9000; then exit 1; fi
+udp_echo() {
+    python3 - "$endpoint" <<'PY'
+import socket, sys
+ip, port = sys.argv[1].split(":")
+assert ip == "127.0.0.1"
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+    client.settimeout(0.25)
+    for _ in range(40):
+        client.sendto(b"test", (ip, int(port)))
+        try:
+            assert client.recvfrom(128) == (b"test", (ip, int(port)))
+            break
+        except TimeoutError:
+            pass
+    else:
+        raise RuntimeError("no UDP echo")
+PY
+}
+udp_echo
+systemctl --user restart roka-runtime.service
+test "$("${udp[@]}" port --protocol udp echo 9000)" = "$endpoint"
+udp_echo
+"${udp[@]}" down
+
 # An ordinary Compose file, three local builds, DNS, readiness,
 # published TCP and persistent data. No registry or Docker daemon required.
 cat > "$work/compose.yaml" <<'COMPOSE'

@@ -13,9 +13,9 @@ pub(crate) fn is_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
 }
 
-pub async fn pull(image: &str) -> Result<String> {
+pub async fn pull(image: &str, platform: Option<&str>) -> Result<String> {
     let reference = ImageRef::parse(image)?.canonical_name();
-    let id = client::pull(&reference, None).await?;
+    let id = client::pull(&reference, platform).await?;
     client::image_tag(&id, &client::local_tag(&reference)).await?;
     Ok(id)
 }
@@ -23,12 +23,39 @@ pub async fn pull(image: &str) -> Result<String> {
 async fn launch(
     mut service: Service,
     image: &str,
+    platform: Option<&str>,
     auto_remove: bool,
     interrupt: impl Future<Output = std::io::Result<()>>,
 ) -> Result<Option<String>> {
     use client::LaunchResult;
     let raw = image.strip_prefix("sha256:").unwrap_or(image);
-    if is_id(raw) {
+    if let Some(platform) = platform {
+        // Tags can name an image from a previous build for another platform.
+        // Pin the inspected ID to prevent a concurrent retag changing the launch.
+        let arch = roka_oci::images::runtime_architecture(Some(platform))?;
+        let alias = crate::image::source(image)?;
+        let local = match client::inspect_image(&alias).await {
+            Ok(info) if info["Architecture"] == arch => Some(format!(
+                "sha256:{}",
+                info["Id"]
+                    .as_str()
+                    .filter(|id| is_id(id))
+                    .ok_or("invalid image ID")?
+            )),
+            Ok(_) if is_id(raw) => return Err(format!("image ID does not match {platform}").into()),
+            Ok(_) => None,
+            Err(e) if e == "image not found" && !is_id(raw) => None,
+            Err(e) => return Err(e.into()),
+        };
+        service.image = match local {
+            Some(id) => id,
+            None => tokio::select! {
+                biased;
+                signal = interrupt => { signal?; return Ok(None); }
+                id = pull(image, Some(platform)) => id?,
+            },
+        };
+    } else if is_id(raw) {
         service.image = format!("sha256:{raw}");
     } else {
         let reference = ImageRef::parse(image)?.canonical_name();
@@ -45,7 +72,7 @@ async fn launch(
                         signal?;
                         return Ok(None);
                     }
-                    digest = pull(&reference) => digest?,
+                    digest = pull(&reference, None) => digest?,
                 }
             }
         }
@@ -101,14 +128,17 @@ pub async fn run(
         None => default_name()?,
     };
     let mut service = Service::new(&args.image, Some(&name));
-    service.ports = args
-        .publish
-        .into_iter()
-        .map(|(host, target)| PublishedPort {
+    for crate::cli::Publication(host, target, protocol) in args.publish {
+        let ports = if protocol.is_tcp() {
+            &mut service.ports
+        } else {
+            &mut service.udp_ports
+        };
+        ports.push(PublishedPort {
             host: Some(host),
             target,
-        })
-        .collect();
+        });
+    }
     if let Some(hostname) = args.hostname {
         service.set_hostname(hostname)?;
     }
@@ -154,7 +184,15 @@ pub async fn run(
         .labels
         .push(("sh.roka.image".into(), args.image.clone()));
     tokio::pin!(interrupt);
-    let Some(id) = launch(service, &args.image, args.rm, &mut interrupt).await? else {
+    let Some(id) = launch(
+        service,
+        &args.image,
+        args.platform.as_deref(),
+        args.rm,
+        &mut interrupt,
+    )
+    .await?
+    else {
         return Ok(130);
     };
     if args.detach {
@@ -232,6 +270,11 @@ pub async fn list(all: bool, json: bool) -> Result<String> {
             .ports
             .into_iter()
             .map(|(host, target)| format!("{host}->{target}"))
+            .chain(
+                task.udp_ports
+                    .into_iter()
+                    .map(|(host, target)| format!("{host}->{target}/udp")),
+            )
             .collect::<Vec<_>>()
             .join(", ");
         writeln!(

@@ -165,7 +165,11 @@ pub struct Service {
     pub dns_search: Vec<String>,
     pub extra_hosts: Vec<String>,
     pub hostname: Option<String>,
+    /// TCP host-to-container publications.
     pub ports: Vec<PublishedPort>,
+    /// UDP host-to-container publications on Linux, restricted to IPv4 loopback.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub udp_ports: Vec<PublishedPort>,
     /// Bind a private IPv6 address on ports authorized by both runtime services.
     /// Host and target ports must match. Omit for ordinary loopback forwarding.
     pub peer_address: Option<std::net::Ipv6Addr>,

@@ -190,6 +190,24 @@ async fn execute(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
     Ok(())
 }
 
+// Only the systemd unit can issue FITRIM. The caller supplies no path,
+// executable or arguments to the privileged side of the guest boundary.
+async fn trim() -> io::Result<String> {
+    let socket = UnixStream::connect("/run/roka-trim.sock").await?;
+    let mut message = String::new();
+    timeout(
+        Duration::from_secs(60),
+        socket.take(4096).read_to_string(&mut message),
+    )
+    .await??;
+    if !message.starts_with("/home:") {
+        return Err(Error::other(
+            "guest data disk trim failed or discard is unavailable",
+        ));
+    }
+    Ok(message.trim().to_owned())
+}
+
 fn memory() -> io::Result<GuestMemory> {
     let info = std::fs::read_to_string("/proc/meminfo")?;
     let kib = |key: &str| -> io::Result<u64> {
@@ -204,11 +222,57 @@ fn memory() -> io::Result<GuestMemory> {
     })
 }
 
+async fn docker_socket() -> io::Result<UnixStream> {
+    let path = roka_oci::run_dir().join("docker.sock");
+    if let Ok(socket) = UnixStream::connect(&path).await {
+        return Ok(socket);
+    }
+    let status = tokio::process::Command::new("/usr/bin/systemctl")
+        .args(["--user", "start", "roka-docker.service"])
+        .status()
+        .await?;
+    if !status.success() {
+        return Err(Error::other("failed to start guest Docker adapter"));
+    }
+    loop {
+        match UnixStream::connect(&path).await {
+            Ok(socket) => return Ok(socket),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 async fn handle(mut stream: UnixStream) -> io::Result<()> {
     match timeout(Duration::from_secs(15), receive(&mut stream)).await?? {
         Request::Execute(command) => execute(stream, *command).await,
         Request::State => send(&mut stream, &state().await?).await,
         Request::Memory => send(&mut stream, &(memory()?, state().await?.containers)).await,
+        Request::Docker => {
+            let adapter = timeout(Duration::from_secs(15), docker_socket())
+                .await
+                .map_err(Error::from)
+                .and_then(|s| s);
+            send(
+                &mut stream,
+                &adapter.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+            )
+            .await?;
+            let mut socket = adapter?;
+            tokio::io::copy_bidirectional(&mut stream, &mut socket).await?;
+            Ok(())
+        }
+        Request::Reclaim => {
+            let result = trim().await.map_err(|e| e.to_string());
+            send(&mut stream, &result).await
+        }
         Request::Forward(port) => {
             let mut proxy = roka_oci::client::forward_port(port)
                 .await
@@ -308,6 +372,7 @@ mod tests {
         let (server, mut host) = UnixStream::pair().unwrap();
         let request = Command::Pull {
             image: "INVALID IMAGE".into(),
+            platform: None,
         };
         let read = async {
             assert_eq!(host.read_u8().await.unwrap(), STDERR);

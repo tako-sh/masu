@@ -1,0 +1,12 @@
+[Unit]
+Description=Roka guest free space reclamation
+
+[Socket]
+ListenStream=/run/roka-trim.sock
+SocketUser=roka
+SocketMode=0600
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target

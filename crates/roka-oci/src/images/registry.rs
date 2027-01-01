@@ -351,17 +351,7 @@ pub(super) async fn resolve(
     platform: Option<&str>,
     stage: &Path,
 ) -> Result<(String, &'static str), String> {
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        _ => return Err("unsupported server image architecture".into()),
-    };
-    if let Some(p) = platform
-        && p != format!("linux/{arch}")
-        && !(arch == "arm64" && p == "linux/arm64/v8")
-    {
-        return Err(format!("image platform must be linux/{arch}"));
-    }
+    let arch = super::runtime_architecture(platform)?;
     let (name, requested) = reference(source)?;
     checked_skopeo()?;
     let pin = match requested {

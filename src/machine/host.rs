@@ -1,3 +1,4 @@
+mod docker;
 use super::*;
 use std::{
     collections::HashMap,
@@ -28,6 +29,8 @@ const BOOT: Duration = Duration::from_secs(90);
 const SUBMIT: u8 = 1;
 const STOP: u8 = 2;
 const MEMORY: u8 = 3;
+const RECLAIM: u8 = 4;
+const DOCKER: u8 = 5;
 
 fn directory() -> io::Result<PathBuf> {
     let home = PathBuf::from(env::var_os("HOME").ok_or_else(|| Error::other("missing HOME"))?);
@@ -115,6 +118,9 @@ fn local_args(cmd: &mut Command) -> io::Result<()> {
     match cmd {
         Command::Run(args) => {
             args.resolve_env()?;
+            if args.publish.iter().any(|port| !port.2.is_tcp()) {
+                return Err(Error::other("UDP publishing requires Linux"));
+            }
             if args.job {
                 return Err(Error::other("--job requires a Linux user service manager"));
             }
@@ -181,6 +187,29 @@ pub(crate) async fn run(mut cmd: Command) -> crate::Result<ExitCode> {
             Action::Start => {
                 connect(&dir).await?;
                 println!("running");
+            }
+            Action::Docker => {
+                let mut stream = connect(&dir).await?;
+                stream.write_u8(DOCKER).await?;
+                let message: String =
+                    timeout(Duration::from_secs(30), receive(&mut stream)).await??;
+                if !message.is_empty() {
+                    return Err(message.into());
+                }
+                println!("Listening on unix://{}", dir.join("docker.sock").display());
+                loop {
+                    tokio::select! {
+                        signal = tokio::signal::ctrl_c() => {signal?;break;}
+                        warning = receive::<String>(&mut stream) => eprintln!("roka: {}",warning?),
+                    }
+                }
+            }
+            Action::Reclaim => {
+                let mut stream = connect(&dir).await?;
+                stream.write_u8(RECLAIM).await?;
+                let reply: Result<String, String> =
+                    timeout(Duration::from_secs(90), receive(&mut stream)).await??;
+                println!("{}", reply?);
             }
             Action::Status | Action::Stop => {
                 let Ok(mut stream) = UnixStream::connect(dir.join("control.sock")).await else {
@@ -706,6 +735,20 @@ async fn control(helper_pid: u32) -> io::Result<Option<UnixStream>> {
                             return Ok(Some(client));
                         }
                         let _ = send(&mut client,&"machine in use, finish commands and remove containers first").await;
+                    }
+                    DOCKER => {
+                        clients.spawn(docker::serve(client, ports.clone()));
+                    }
+                    RECLAIM => {
+                        clients.spawn(async move {
+                            let result = timeout(Duration::from_secs(75), async {
+                                let mut transport = channel(()).await?;
+                                send(&mut transport.stream, &Request::Reclaim).await?;
+                                receive::<Result<String,String>>(&mut transport.stream).await
+                            }).await.map_err(Error::from).and_then(|r|r)
+                                .unwrap_or_else(|e| Err(e.to_string()));
+                            let _ = send(&mut client, &result).await;
+                        });
                     }
                     MEMORY => {
                         // Memory snapshots do not extend the VM lifetime.

@@ -510,10 +510,11 @@ pub(super) fn prepare(
     check(
         config.size() == bytes.len() as u64
             && metadata.os() == &Os::Linux
-            && matches!(
-                (std::env::consts::ARCH, metadata.architecture()),
-                ("x86_64", Arch::Amd64) | ("aarch64", Arch::ARM64)
-            )
+            && match metadata.architecture() {
+                Arch::Amd64 => super::runtime_architecture(Some("linux/amd64")).is_ok(),
+                Arch::ARM64 => super::runtime_architecture(Some("linux/arm64")).is_ok(),
+                _ => false,
+            }
             && metadata.rootfs().typ() == "layers"
             && diffs.len() == image_manifest.layers().len(),
         "invalid image platform, config or diff ID count",

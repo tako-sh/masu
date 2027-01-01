@@ -26,6 +26,10 @@ roka run --rm -p 8080:80 app
 
 For a project with a Compose file, run `roka compose up -d --build --wait`. See the [Compose guide and Rust API](crates/roka-compose/README.md) for supported settings and examples.
 
+You can [import images and volumes](docs/import.md) from Docker or OrbStack, or [point the Docker CLI at Roka](crates/roka-docker/README.md). Run `roka desktop` to manage containers in a window with Python 3 and Tk.
+
+On [Linux](systemd/README.md#published-ports-and-host-access), publish UDP ports with `-p 5353:53/udp` and configure `host.docker.internal` with `ROKA_HOST_GATEWAY`. On [Apple Silicon](macos/README.md), use `--platform linux/amd64` for emulation and `roka machine reclaim` to trim unused disk blocks.
+
 ## Embed in Rust
 
 Use [roka-compose](https://docs.rs/roka-compose) to read Compose files, [roka-builder](https://docs.rs/roka-builder) to build images, and [roka-oci](https://docs.rs/roka-oci) to run and monitor containers. The libraries work without the Roka CLI.
@@ -58,9 +62,10 @@ async fn main() -> roka_compose::Result<()> {
 | Dockerfile builds            |     ✅     |         ✅          |     ✅     |     ✅      |
 | Multi-platform images        | Push only  |         ✅          |     ✅     |     ✅      |
 | Compose                      |  [Partial](crates/roka-compose/README.md#compatibility)  |         ✅          |     ✅     |     ✅      |
+| Docker Engine API            | [Partial](crates/roka-docker/README.md) | ✅ | Partial | ✅ |
 | Kubernetes                   |     ❌     |       Desktop       |  Partial   |     ✅      |
-| GUI                          |     ❌     |       Desktop       |  Desktop   |     ✅      |
-| Bind mounts                  | Linux only |         ✅          |     ✅     |     ✅      |
+| GUI                          |  Optional  |       Desktop       |  Desktop   |     ✅      |
+| Bind mounts                  | Directories |        ✅          |     ✅     |     ✅      |
 | Named networks and volumes   |     ✅     |         ✅          |     ✅     |     ✅      |
 | OCI export and registry push |     ✅     |         ✅          |     ✅     |     ✅      |
 | License                      |    MIT     | Apache-2.0 (Engine) | Apache-2.0 | Proprietary |

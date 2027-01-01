@@ -294,7 +294,7 @@ fn reserve(root: &Path, id: &str, state: &mut NetworkState) -> Result<Vec<ports:
     let mut routes = Vec::new();
     for (slot, port) in state.ports.iter_mut().enumerate() {
         if port.target == 0 {
-            return Err("Invalid task HTTP port".into());
+            return Err("Invalid task port".into());
         }
         if let Some(ip) = port.peer_address
             && !ports::PeerPorts::configured()?.allows(ip, port.host, port.target)
@@ -307,6 +307,7 @@ fn reserve(root: &Path, id: &str, state: &mut NetworkState) -> Result<Vec<ports:
             slot.try_into().map_err(|_| "Too many published ports")?,
             port.host,
             port.peer_address,
+            port.protocol,
         )
         .map_err(err)?;
         port.host = socket.local_addr().map_err(err)?.port();

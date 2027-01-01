@@ -18,6 +18,8 @@ on:
       - benchmarks/probe.c
       - benchmarks/network.sh
       - tests/embedded.rs
+      - tests/docker.sh
+      - tests/import.sh
       - tests/runtime.sh
       - tests/rollout.sh
       - tests/disk-pressure.sh
@@ -78,7 +80,7 @@ jobs:
           test "$(target/release/roka --version)" = "roka $version"
           name="roka-v$version-linux-$ARCH"
           mkdir -p "dist/$name/systemd"
-          install -m 755 target/release/{roka,roka-runtime,roka-run} "dist/$name/"
+          install -m 755 target/release/{roka,roka-runtime,roka-run,roka-docker} "dist/$name/"
           install -m 644 LICENSE systemd/README.md "dist/$name/"
           install -m 644 systemd/{*.service,install-network-helpers.sh} "dist/$name/systemd/"
           cd dist
@@ -92,6 +94,11 @@ jobs:
           bash benchmarks/setup.sh --runtime-only
       - name: Exercise lifecycle, output and supervisor recovery
         run: bash tests/runtime.sh
+      - name: Import an image and an offline volume from Docker
+        if: matrix.arch == 'amd64'
+        run: timeout 120 bash tests/import.sh
+      - name: Verify the optional Docker socket with Docker CLI, Compose and Testcontainers
+        run: timeout 180 bash tests/docker.sh
       - name: Recover a failed migration and roll back a live service
         run: bash tests/rollout.sh
       - name: Build and run a job through the public Rust API

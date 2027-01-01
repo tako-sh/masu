@@ -1,6 +1,7 @@
 #[cfg(target_os = "macos")]
 use crate::machine;
 use clap::{Args, Parser, Subcommand};
+use roka_oci::network::PortProtocol;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -29,7 +30,12 @@ pub(crate) enum Command {
     /// Build an image from a Dockerfile
     Build(BuildArgs),
     /// Download an image into the local runtime
-    Pull { image: String },
+    Pull {
+        image: String,
+        /// Select a Linux image platform (macOS also supports linux/amd64)
+        #[arg(long)]
+        platform: Option<String>,
+    },
     /// List local images and tags
     Images {
         #[arg(long)]
@@ -49,6 +55,12 @@ pub(crate) enum Command {
         #[serde(skip)]
         output: Option<PathBuf>,
     },
+    /// Manage local containers in a desktop window (requires Python 3 with Tk)
+    #[serde(skip)]
+    Desktop,
+    /// Import from a local Docker Desktop or OrbStack context using the Docker CLI
+    #[serde(skip)]
+    Import(crate::import::Import),
     /// Load a single-image OCI or Docker archive and optionally tag it
     Load {
         #[arg(short, long)]
@@ -305,6 +317,9 @@ pub struct BuildArgs {
 
 #[derive(Args, serde::Serialize, serde::Deserialize)]
 pub struct RunArgs {
+    /// Select a Linux image platform (macOS also supports linux/amd64)
+    #[arg(long)]
+    pub(crate) platform: Option<String>,
     /// Leave the container running in the background
     #[arg(short, long)]
     pub(crate) detach: bool,
@@ -326,9 +341,9 @@ pub struct RunArgs {
     #[arg(long)]
     #[serde(default)]
     pub(crate) hostname: Option<String>,
-    /// Forward a loopback TCP port (repeatable)
-    #[arg(short,long,value_name="HOST:CONTAINER",value_parser=port)]
-    pub(crate) publish: Vec<(u16, u16)>,
+    /// Forward a loopback port, TCP by default or UDP on Linux (repeatable)
+    #[arg(short,long,value_name="HOST:CONTAINER[/tcp|udp]",value_parser=port)]
+    pub(crate) publish: Vec<Publication>,
     /// Set an environment variable or inherit it by name
     #[arg(short, long, value_name = "KEY[=VALUE]")]
     pub(crate) env: Vec<String>,
@@ -527,22 +542,69 @@ impl RunArgs {
     }
 }
 
-fn port(value: &str) -> std::result::Result<(u16, u16), String> {
+// TCP stays a two-element pair on the VM wire for existing guest clients.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Publication(
+    pub u16,
+    pub u16,
+    #[serde(default, skip_serializing_if = "PortProtocol::is_tcp")] pub PortProtocol,
+);
+
+fn port(value: &str) -> std::result::Result<Publication, String> {
+    let (value, protocol) = match value.split_once('/') {
+        None => (value, PortProtocol::Tcp),
+        Some((value, "tcp")) => (value, PortProtocol::Tcp),
+        Some((value, "udp")) => (value, PortProtocol::Udp),
+        _ => return Err("expected /tcp or /udp".into()),
+    };
     let parse = |s: &str| {
         s.parse::<u16>()
             .ok()
             .filter(|n| *n != 0)
-            .ok_or("expected TCP port 1-65535")
+            .ok_or("expected port 1-65535")
     };
     let (host, target) = value.split_once(':').ok_or("expected HOST:CONTAINER")?;
-    Ok((parse(host)?, parse(target)?))
+    Ok(Publication(parse(host)?, parse(target)?, protocol))
 }
 
 #[test]
-fn publish_requires_two_nonzero_tcp_ports() {
-    assert_eq!(port("8080:80").unwrap(), (8080, 80));
-    for bad in ["0:80", "80:65536", "-1:40", "9000", "1:2:3"] {
+fn publish_requires_two_nonzero_ports_and_a_known_protocol() {
+    assert_eq!(
+        port("8080:80").unwrap(),
+        Publication(8080, 80, PortProtocol::Tcp)
+    );
+    assert_eq!(
+        port("8080:80/tcp").unwrap(),
+        Publication(8080, 80, PortProtocol::Tcp)
+    );
+    assert_eq!(
+        port("5353:53/udp").unwrap(),
+        Publication(5353, 53, PortProtocol::Udp)
+    );
+    for bad in [
+        "0:80",
+        "80:65536",
+        "-1:40",
+        "9000",
+        "1:2:3",
+        "8080:80/sctp",
+        "8080:80/udp/tcp",
+    ] {
         assert!(port(bad).is_err())
+    }
+}
+
+#[test]
+fn vm_wire_keeps_tcp_pairs_and_distinguishes_udp() {
+    for (value, spec) in [
+        (r#"[18081,8080]"#, "18081:8080"),
+        (r#"[18081,8080,"udp"]"#, "18081:8080/udp"),
+    ] {
+        assert_eq!(
+            serde_json::from_str::<Publication>(value).unwrap(),
+            port(spec).unwrap()
+        );
+        assert_eq!(serde_json::to_string(&port(spec).unwrap()).unwrap(), value);
     }
 }
 

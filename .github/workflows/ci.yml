@@ -34,12 +34,14 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libseccomp-dev z3
+          sudo apt-get install -y libseccomp-dev z3 xvfb xauth python3-tk
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
       - run: cargo fmt --all --check
       - name: Run macOS benchmark tests
         run: python3 -B macos/test-benchmark.py
+      - name: Exercise desktop controls on a virtual display
+        run: xvfb-run -a /usr/bin/python3 -B tests/desktop.py
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
       - run: cargo test -p roka-compose --no-default-features --locked

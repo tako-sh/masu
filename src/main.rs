@@ -3,6 +3,7 @@ mod cli;
 mod compose;
 #[cfg(target_os = "linux")]
 mod image;
+mod import;
 use cli::{Cli, Command};
 #[cfg(target_os = "linux")]
 mod build;
@@ -35,7 +36,22 @@ fn main() -> ExitCode {
         return finish(result);
     }
     let cli = Cli::parse();
-    finish(execute(cli.command))
+    finish(match cli.command {
+        Command::Desktop => desktop(),
+        Command::Import(args) => args
+            .prepare()
+            .and_then(|(command, _archive)| execute(command)),
+        command => execute(command),
+    })
+}
+
+fn desktop() -> Result<ExitCode> {
+    use std::os::unix::process::CommandExt;
+    let error = std::process::Command::new("python3")
+        .args(["-I", "-c", include_str!("desktop.py")])
+        .arg(std::env::current_exe()?)
+        .exec();
+    Err(format!("Roka Desktop requires Python 3 with Tk. {error}").into())
 }
 
 fn execute(mut command: Command) -> Result<ExitCode> {
@@ -154,9 +170,11 @@ async fn dispatch(
         }
         Command::Compose(args) => return compose::run(*args, stdout, stderr, interrupt).await,
         Command::Build(args) => build::run(args).await?,
-        Command::Pull { image } => {
+        Command::Pull { image, platform } => {
             stdout
-                .write_all(format!("{}\n", container::pull(&image).await?).as_bytes())
+                .write_all(
+                    format!("{}\n", container::pull(&image, platform.as_deref()).await?).as_bytes(),
+                )
                 .await?
         }
         Command::Images { json } => {
@@ -186,6 +204,8 @@ async fn dispatch(
                 client::save_image(&reference, &mut stdout).await?;
             }
         }
+        Command::Desktop => return Err("desktop requires a local invocation".into()),
+        Command::Import(_) => return Err("import requires a local invocation".into()),
         Command::Load { input, tag } => {
             let tag = tag.as_deref().map(image::tag).transpose()?;
             let id = client::load_archive(&input).await?;

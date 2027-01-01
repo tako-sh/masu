@@ -28,10 +28,26 @@ pub struct Network {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PublishedPort {
+    #[serde(default, skip_serializing_if = "PortProtocol::is_tcp")]
+    pub protocol: PortProtocol,
     pub peer_address: Option<std::net::Ipv6Addr>,
     /// Zero requests an ephemeral host port.
     pub host: u16,
     pub target: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PortProtocol {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+impl PortProtocol {
+    pub fn is_tcp(&self) -> bool {
+        *self == Self::Tcp
+    }
 }
 
 fn validate_native_id(id: &str) -> Result<(), String> {

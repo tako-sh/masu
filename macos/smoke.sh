@@ -167,6 +167,31 @@ test "$("${stack[@]}" port web 8080)" = "$addr"
 test "$("${stack[@]}" exec -T web printenv MESSAGE)" = from-host
 "${stack[@]}" down
 
+# A Docker API client can start a guest container with a forwarded port.
+# No Docker installation or change to the user's current context is needed.
+sock="$root/.roka/docker.sock"
+test ! -e "$sock"
+"$roka" machine docker &
+client=$!
+api=(curl --noproxy '*' --unix-socket "$sock" --max-time 30 -fsS)
+test "$("${api[@]}" --retry 10 --retry-all-errors --retry-delay 1 http://localhost/_ping)" = OK
+"${api[@]}" -H 'Content-Type: application/json' -d '{
+    "Image":"smoke","Cmd":["busybox","nc","-lk","-p","8080","-e","/serve"],
+    "HostConfig":{"PortBindings":{"8080/tcp":[{"HostPort":"18081"}]}}
+}' "http://localhost/containers/create?name=$name"
+"${api[@]}" -X POST "http://localhost/containers/$name/start"
+test "$(curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:18081/hello)" = "hello from the Mac"
+"${api[@]}" -X POST "http://localhost/containers/$name/stop?t=1"
+"${api[@]}" -X DELETE "http://localhost/containers/$name"
+kill "$client"
+wait "$client" 2>/dev/null || true
+client=
+for _ in {1..100}; do
+    [[ ! -e "$sock" ]] && break
+    sleep 0.1
+done
+test ! -e "$sock"
+
 # Lose the local client while guest cleanup is deliberately slow. The next
 # run must be able to reuse its port without an explicit rm or VM restart.
 "$roka" run --rm --name "$name" -p 18081:8080 smoke sh -c \

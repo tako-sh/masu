@@ -28,10 +28,12 @@ cleanup() {
 trap cleanup EXIT
 cat >"$file" <<EOF
 [Service]
+Environment=ROKA_HOST_GATEWAY=192.0.2.10
 Environment='ROKA_BIND_RULES=[{"source":"$work/src","target":"/data"}]'
 EOF
 systemctl --user daemon-reload
 systemctl --user restart roka-runtime.service
+roka run --rm "$image" /bin/busybox cat /etc/hosts | grep -Fx '192.0.2.10 host.docker.internal'
 refused "$bind:rw"
 refused "$work/src:/other:ro"
 test "$(roka run --rm -v "$bind:ro" "$image" /bin/busybox cat /data/message)" = hello

@@ -17,6 +17,10 @@ pub(crate) enum Action {
     Start,
     Status,
     Stop,
+    /// Return unused data disk blocks to the host when discard is supported
+    Reclaim,
+    /// Serve the optional Docker API at ~/.roka/docker.sock until Ctrl+C
+    Docker,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -24,6 +28,8 @@ enum Request {
     Execute(Box<Command>),
     State,
     Memory,
+    Reclaim,
+    Docker,
     Forward(u16),
 }
 

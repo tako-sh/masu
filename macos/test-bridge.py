@@ -48,6 +48,30 @@ def command(args, expected_ports=None):
 
 with connect("State") as sock, sock.makefile("rb") as reader:
     assert json.loads(payload(reader)) == {"containers": 0, "ports": []}
+# The first Docker request starts the guest adapter, then switches from
+# framed messages to raw HTTP. Closing a connection must allow a new one.
+for _ in range(2):
+    with connect("Docker") as sock, sock.makefile("rb") as reader:
+        assert json.loads(payload(reader)) == {"Ok": None}
+        sock.sendall(b"GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        response = reader.read()
+        assert response.startswith(b"HTTP/1.1 200 ") and response.endswith(b"OK"), response
+for host_config in (
+    {"Binds": ["/tmp:/data"]},
+    {"Mounts": [{"Type": "bind", "Source": "/tmp", "Target": "/data"}]},
+    {"PortBindings": {"53/udp": [{"HostPort": "18081"}]}},
+    {"PortBindings": {"80/tcp": [{"HostPort": "80"}]}},
+):
+    with connect("Docker") as sock, sock.makefile("rb") as reader:
+        assert json.loads(payload(reader)) == {"Ok": None}
+        body = json.dumps({"Image": "probe", "HostConfig": host_config}).encode()
+        sock.sendall(b"POST /containers/create HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                     b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        response = reader.read()
+        assert response.startswith(b"HTTP/1.1 501 "), response
+with connect("Reclaim") as sock, sock.makefile("rb") as reader:
+    reclaimed = json.loads(payload(reader))
+    assert reclaimed.get("Ok", "").startswith("/home:"), reclaimed
 with connect("Memory") as sock, sock.makefile("rb") as reader:
     mem, count = json.loads(payload(reader))
     assert count == 0

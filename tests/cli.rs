@@ -1044,3 +1044,216 @@ async fn health_stats_and_events_resolve_once_and_use_the_exact_id() {
         assert_eq!(actual.iter().collect::<Vec<_>>(), lines);
     }
 }
+
+#[tokio::test]
+async fn explicit_platform_replaces_wrong_architecture_tags_and_pins_the_result() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("roka-oci");
+    fs::create_dir(&runtime).unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    let tag = "tag:docker.io/library/demo:latest";
+    let platform = roka_builder::Platform::host();
+    let wanted = platform.to_string();
+    let other = if platform.arch == "amd64" {
+        "arm64"
+    } else {
+        "amd64"
+    };
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let id = "b".repeat(64);
+    for cached in [false, true] {
+        let mut cmd = cli(temp.path());
+        cmd.args(["run", "-d", "--platform", &wanted, "demo"]);
+        let serve = async {
+            respond(&socket, |msg| {
+                assert_eq!(msg, json!({"Image": tag}));
+                json!({"Id":"a".repeat(64),"Architecture":if cached {platform.arch.as_str()} else {other}})
+            }).await;
+            if !cached {
+                respond(&socket, |msg| {
+                    assert_eq!(
+                        msg,
+                        json!({"Pull":["docker.io/library/demo:latest",wanted]})
+                    );
+                    json!(digest)
+                })
+                .await;
+                respond(&socket, |msg| {
+                    assert_eq!(msg, json!({"Tag":[digest, tag]}));
+                    Value::Null
+                })
+                .await;
+            }
+            respond(&socket, |msg| {
+                assert_eq!(msg["Launch"]["service"]["image"], digest);
+                json!({"Started": id})
+            })
+            .await;
+        };
+        let (status, ()) = tokio::join!(cmd.output(), serve);
+        assert_eq!(status.unwrap().stdout, format!("{id}\n").as_bytes());
+    }
+    let mut cmd = cli(temp.path());
+    cmd.args(["run", "--platform", &wanted, &digest]);
+    let mismatch = respond(&socket, |msg| {
+        assert_eq!(msg, json!({"Image":digest}));
+        json!({"Id":"a".repeat(64),"Architecture":other})
+    });
+    let (out, ()) = tokio::join!(cmd.output(), mismatch);
+    assert!(String::from_utf8_lossy(&out.unwrap().stderr).contains("image ID does not match"));
+}
+
+fn import_transport(root: &Path) -> UnixListener {
+    let docker = root.join("docker");
+    fs::write(
+        &docker,
+        r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+test "$1 $2" = "--context orbstack"
+shift 2
+echo "$*" >> calls
+case "$1 $2" in
+    "context inspect") if test -f remote; then echo ssh://example; else echo unix:///tmp/test.sock; fi ;;
+    "image save") cat archive.tar ;;
+    "image inspect") printf 'sha256:%064d\n' 1 ;;
+    "volume inspect") echo 'db created' ;;
+    "ps --quiet") if test -f busy; then echo in-use; fi ;;
+    "run --rm") echo test-volume ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime = root.join("roka-oci");
+    fs::create_dir(&runtime).unwrap();
+    UnixListener::bind(runtime.join("control.sock")).unwrap()
+}
+
+fn import_command(home: &Path, args: &[&str]) -> Command {
+    let mut cmd = cli(home);
+    cmd.env("PATH", format!("{}:/bin:/usr/bin", home.display()))
+        .args(["import", "--context", "orbstack"])
+        .args(args);
+    cmd
+}
+
+#[tokio::test]
+async fn docker_save_normalizes_only_referenced_files_and_uses_explicit_tag() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = import_transport(root.path());
+    let mut archive = tar::Builder::new(fs::File::create(root.path().join("archive.tar")).unwrap());
+    let config = format!("blobs/sha256/{}", "a".repeat(64));
+    let layer = format!("blobs/sha256/{}", "b".repeat(64));
+    let manifest = serde_json::to_vec(&json!([{
+        "Config": config, "RepoTags": ["x:old"], "Layers": [layer], "LayerSources": {}
+    }]))
+    .unwrap();
+    for (path, data) in [
+        ("index.json", b"{}".as_slice()),
+        (layer.as_str(), b"layer"),
+        (config.as_str(), b"config"),
+        ("manifest.json", manifest.as_slice()),
+    ] {
+        let mut h = tar::Header::new_ustar();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        archive.append_data(&mut h, path, data).unwrap();
+    }
+    archive.finish().unwrap();
+    let mut cmd = import_command(root.path(), &["image", "x:old", "-t", "x:new"]);
+    let check = async {
+        use std::io::Read;
+        let (mut stream, msg) = request(&socket).await;
+        let input = Path::new(msg["Load"].as_str().unwrap());
+        let mut output = tar::Archive::new(fs::File::open(input).unwrap());
+        let files: Vec<_> = output
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let mut entry = entry.unwrap();
+                let path = entry.path().unwrap().into_owned();
+                let mut contents = String::new();
+                entry.read_to_string(&mut contents).unwrap();
+                (path, contents)
+            })
+            .collect();
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].0, std::path::Path::new("manifest.json"));
+        assert!(!files[0].1.contains("x:old"));
+        assert_eq!(files[1], ("config.json".into(), "config".into()));
+        assert_eq!(files[2], ("layers/0.tar".into(), "layer".into()));
+        reply(&mut stream, json!({"Ok":"sha256:1234"})).await;
+        respond(&socket, |msg| {
+            assert_eq!(
+                msg,
+                json!({"Tag":["sha256:1234","tag:docker.io/library/x:new"]})
+            );
+            Value::Null
+        })
+        .await;
+        input.to_owned()
+    };
+    let (result, input) = tokio::join!(cmd.output(), check);
+    let result = result.unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(!input.exists());
+    fs::write(root.path().join("archive.tar"), b"partial").unwrap();
+    assert!(!cmd.output().await.unwrap().status.success());
+    let calls = root.path().join("calls");
+    fs::write(&calls, "").unwrap();
+    fs::write(root.path().join("remote"), "").unwrap();
+    let rejected = cmd.output().await.unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("local Unix socket"));
+    assert!(!fs::read_to_string(calls).unwrap().contains("image save"));
+}
+
+#[tokio::test]
+async fn volume_import_requires_a_quiescent_source_and_pinned_read_only_helper() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = import_transport(root.path());
+    let args = [
+        "volume",
+        "db",
+        "--as",
+        "copy",
+        "--helper-image",
+        "busybox:local",
+    ];
+    let mut cmd = import_command(root.path(), &args);
+    let check = async {
+        let (mut stream, msg) = request(&socket).await;
+        assert_eq!(msg, json!({"RestoreVolume":["local_copy",12]}));
+        reply(&mut stream, json!({"Ok":null})).await;
+        let mut bytes = [0; 12];
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"test-volume\n");
+        reply(&mut stream, json!({"Ok":null})).await;
+    };
+    let (result, ()) = tokio::join!(cmd.output(), check);
+    let result = result.unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let calls = root.path().join("calls");
+    let log = fs::read_to_string(&calls).unwrap();
+    assert_eq!(log.matches("ps --quiet --filter volume=db").count(), 2);
+    assert!(log.contains("--pull=never --network=none --read-only"));
+    assert!(log.contains("--mount type=volume,src=db,dst=/_data,readonly,volume-nocopy"));
+    assert!(log.contains("--entrypoint=/bin/tar sha256:"));
+    fs::write(&calls, "").unwrap();
+    fs::write(root.path().join("busy"), "").unwrap();
+    assert!(!cmd.output().await.unwrap().status.success());
+    assert!(
+        !import_command(
+            root.path(),
+            &["volume", "db,src=other", "--helper-image", "local"]
+        )
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success()
+    );
+    assert!(!fs::read_to_string(&calls).unwrap().contains("run --rm"));
+}

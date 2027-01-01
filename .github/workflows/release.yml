@@ -163,7 +163,7 @@ jobs:
         if: github.event_name == 'push'
         with:
           artifacts: dist/*.tar.gz
-          bin: roka roka-runtime roka-run
+          bin: roka roka-runtime roka-run roka-docker
           manifest: packslip.toml
           out: dist
           upload: false

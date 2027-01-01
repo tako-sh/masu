@@ -15,7 +15,7 @@ root=$temp/guest
 export DEBIAN_FRONTEND=noninteractive
 packages=(
     linux-image-arm64 initramfs-tools zstd systemd-sysv systemd-resolved systemd-timesyncd
-    dbus-user-session libpam-systemd kmod e2fsprogs ca-certificates uidmap
+    dbus-user-session libpam-systemd kmod e2fsprogs ca-certificates uidmap qemu-user
     netavark aardvark-dns slirp4netns iproute2 nftables bubblewrap skopeo libseccomp2
 )
 debootstrap --arch=arm64 --variant=minbase --include=ca-certificates \
@@ -25,6 +25,16 @@ debootstrap --arch=arm64 --variant=minbase --include=ca-certificates \
     }
 printf '#!/bin/sh\nexit 101\n' >"$root/usr/sbin/policy-rc.d"
 chmod +x "$root/usr/sbin/policy-rc.d"
+# Trixie packages static user-mode emulators together. Install only the
+# x86-64 interpreter, its argv[0] wrapper and matching binfmt definition.
+cat >"$root/etc/dpkg/dpkg.cfg.d/roka-emulation" <<'DPKG'
+path-exclude=/usr/bin/qemu-*
+path-include=/usr/bin/qemu-x86_64
+path-exclude=/usr/libexec/qemu-binfmt/*
+path-include=/usr/libexec/qemu-binfmt/x86_64-binfmt-P
+path-exclude=/usr/share/qemu/binfmt.d/*
+path-include=/usr/share/qemu/binfmt.d/qemu-x86_64.conf
+DPKG
 # Let apt resolve pre-dependencies and run the kernel postinst in a private
 # mount namespace. The resulting initramfs must work on a different machine.
 unshare --mount --propagation private bash -ec '
@@ -41,11 +51,17 @@ unshare --mount --propagation private bash -ec '
     chroot "$root" update-initramfs -u -k all
 ' guest "$root" "${packages[@]}"
 rm "$root/usr/sbin/policy-rc.d"
+# F pins the interpreter before containers change root. No per-image mounts.
+test -x "$root/usr/libexec/qemu-binfmt/x86_64-binfmt-P"
+grep -q '^:qemu-x86_64:.*:.*F' "$root/usr/share/qemu/binfmt.d/qemu-x86_64.conf"
+install -Dm644 "$root/usr/share/qemu/binfmt.d/qemu-x86_64.conf" "$root/etc/binfmt.d/qemu-x86_64.conf"
+install -m644 macos/roka-trim.socket macos/roka-trim@.service "$root/etc/systemd/system/"
+systemctl --root="$root" enable roka-trim.socket
 curl -fLSs --retry 3 https://github.com/opencontainers/umoci/releases/download/v0.6.0/umoci.linux.arm64 -o "$temp/umoci"
 echo "5cfd17f2e7a4bcf9ed67ea1b955ca893d200349b9ce6a3d3707dba415f458a1f  $temp/umoci" | sha256sum -c -
 install -Dm755 "$temp/umoci" "$root/usr/local/libexec/roka/umoci"
-install -m755 "$bin"/{roka,roka-runtime,roka-run} "$root/usr/local/bin/"
-install -Dm644 systemd/*.service macos/roka-bridge* -t "$root/etc/systemd/user"
+install -m755 "$bin"/{roka,roka-runtime,roka-run,roka-docker} "$root/usr/local/bin/"
+install -Dm644 systemd/*.service macos/roka-bridge* macos/roka-docker.service -t "$root/etc/systemd/user"
 chroot "$root" useradd -u 1000 -U -s /bin/bash -M roka
 for range in subuid subgid; do
     grep -q '^roka:' "$root/etc/$range" || echo 'roka:100000:65536' >>"$root/etc/$range"

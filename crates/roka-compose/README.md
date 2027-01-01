@@ -130,9 +130,11 @@ This is a subset of the Compose specification. Roka supports local Dockerfile co
 
 Compose health checks, Dockerfile `HEALTHCHECK` and the supervisor accept the same nonnegative duration syntax, including `1.5s`, `500µs` and `2m1.25s`.
 
-Published ports use TCP on IPv4 loopback. Linux bind mounts require existing directories and [runtime grants](https://github.com/tako-sh/roka/blob/master/systemd/README.md#host-access-for-embedded-services). The Mac VM shares local build contexts read-only and supports named volumes. On macOS, existing host directories can be mounted read-only or read-write through VirtioFS and stay shared until the VM stops. The VM runs native ARM64 images.
+Published ports bind IPv4 loopback. Linux supports TCP and UDP, including the same host port number on both protocols. For UDP, use `ports: ["5353:53/udp"]` or `ports: ["53/udp"]` for a dynamically assigned host port. Find the address with `roka compose port --protocol udp dns 53`. The macOS VM forwards TCP only.
 
-Unsupported settings include privileged containers, host networking, external resources, anonymous volumes, UDP publication, remote build contexts, `include`, `extends`, Swarm placement and cluster rollout policies and interactive service settings. Unknown runtime fields fail validation. Extension fields are available to callers and carry no engine behavior.
+Linux bind mounts require existing directories and [runtime grants](https://github.com/tako-sh/roka/blob/master/systemd/README.md#host-access-for-embedded-services). The Mac VM shares local build contexts read-only and supports named volumes. On macOS, existing host directories can be mounted read-only or read-write through VirtioFS and stay shared until the VM stops. The VM runs ARM64 images natively and emulates x86-64 Linux programs with `platform: linux/amd64`.
+
+Unsupported settings include privileged containers, host networking, external resources, anonymous volumes, remote build contexts, `include`, `extends`, Swarm placement and cluster rollout policies and interactive service settings. Unknown runtime fields fail validation. Extension fields are available to callers and carry no engine behavior.
 
 ## Rust API
 

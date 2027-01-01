@@ -6,7 +6,7 @@ use crate::{
     plan::{OWNER, PROJECT, SERVICE, pinned, scope},
     text,
 };
-use roka_builder::{ImageRef, Platform};
+use roka_builder::ImageRef;
 mod build;
 use roka_oci::{client, observe::Condition as Ready, service::Service};
 mod readiness;
@@ -65,8 +65,11 @@ pub struct Container {
     pub state: String,
     pub health: String,
     pub exit_code: i32,
-    /// (Published loopback port, service port).
+    /// Published TCP (loopback port, service port).
     pub ports: Vec<(u16, u16)>,
+    /// Published UDP (loopback port, service port).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub udp_ports: Vec<(u16, u16)>,
     #[serde(skip)]
     hash: String,
     #[serde(skip)]
@@ -83,17 +86,21 @@ impl Container {
         if labels[OWNER] != "true" || labels[PROJECT] != project {
             return Err("unexpected Compose project in runtime response".into());
         }
-        let ports = crate::array(&v["ports"])?
-            .iter()
-            .map(|v| {
-                let port = |k: &str| {
-                    v[k].as_u64()
-                        .and_then(|n| u16::try_from(n).ok())
-                        .ok_or("invalid port")
-                };
-                Ok((port("host")?, port("target")?))
-            })
-            .collect::<Result<_>>()?;
+        let mut ports = vec![];
+        let mut udp_ports = vec![];
+        for v in crate::array(&v["ports"])? {
+            let port = |k: &str| {
+                v[k].as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .ok_or("invalid port")
+            };
+            let pair = (port("host")?, port("target")?);
+            match v.get("protocol").map(text).transpose()? {
+                None | Some("tcp") => ports.push(pair),
+                Some("udp") => udp_ports.push(pair),
+                _ => return Err("invalid published port protocol".into()),
+            }
+        }
         Ok(Self {
             id: text(&v["id"])?.into(),
             name: text(&v["name"])?.into(),
@@ -111,6 +118,7 @@ impl Container {
             started_at: v["started_at"].as_i64(),
             restart_count: v["restart_count"].as_u64(),
             ports,
+            udp_ports,
             hash: text(&labels[HASH])?.into(),
             grace: v["stop_timeout"].as_u64().unwrap_or(10),
         })
@@ -177,7 +185,18 @@ impl PlannedService {
         } else {
             client::local_tag(&reference)
         };
-        match client::inspect_image(&alias).await {
+        let local = client::inspect_image(&alias).await;
+        let platform = self
+            .platform
+            .as_deref()
+            .map(|p| roka_oci::images::runtime_architecture(Some(p)))
+            .transpose()?;
+        match local {
+            Ok(info) if platform.is_some_and(|arch| info["Architecture"] != arch) => match action {
+                ImageAction::LocalOrBuild => plan.build_local(self).await,
+                ImageAction::LocalOrPull => self.pull_image().await,
+                _ => Err("local image does not match requested platform".into()),
+            },
             Ok(info) => Ok(format!("sha256:{}", text(&info["Id"])?)),
             Err(e) if e == "image not found" => match action {
                 ImageAction::LocalOrBuild => plan.build_local(self).await,
@@ -294,11 +313,9 @@ impl Plan {
             if s.replicas > 128 {
                 return Err("too many replicas".into());
             }
-            if let Some(platform) = &s.platform
-                && Platform::parse(platform).map_err(|e| e.to_string())?.arch
-                    != Platform::host().arch
-            {
-                return Err(format!("{} requires non-native platform {platform}", s.name).into());
+            if s.replicas > 0 {
+                roka_oci::images::runtime_architecture(s.platform.as_deref())
+                    .map_err(|e| format!("{}: {e}", s.name))?;
             }
             s.reference().map_err(|e| format!("{}: {e}", s.name))?;
             for index in 1..=s.replicas {

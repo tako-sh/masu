@@ -1,0 +1,14 @@
+[Unit]
+Description=Discard free Roka guest data blocks
+RequiresMountsFor=/home
+ConditionPathIsMountPoint=/home
+
+[Service]
+ExecStart=/usr/sbin/fstrim --verbose /home
+Environment=LC_ALL=C
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN
+RuntimeMaxSec=60

@@ -14,13 +14,13 @@ check_live() {
     roka doctor
 }
 
-# All three commands and embedded units move together on reinstall.
+# All packaged commands and embedded units move together on reinstall.
 prior=$(readlink -f "$HOME/.local/bin/roka")
 # A regular Debian login omits /usr/sbin, where nftables installs nft.
 PATH=/usr/bin:/bin engine/roka system install
 next=$(readlink -f "$HOME/.local/bin/roka")
 test "$prior" != "$next"
-for name in roka roka-run roka-runtime; do
+for name in roka roka-run roka-runtime roka-docker; do
     cmp "engine/$name" "$HOME/.local/bin/$name"
 done
 check_live

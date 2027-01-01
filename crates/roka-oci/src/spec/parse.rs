@@ -1,5 +1,5 @@
 use super::{Mount, Secret, Spec, limits};
-use crate::network::{Network, PublishedPort};
+use crate::network::{Network, PortProtocol, PublishedPort};
 use crate::service;
 use std::{collections::HashSet, path::Path};
 
@@ -187,7 +187,7 @@ impl TryFrom<service::Service> for Spec {
         {
             return Err("Too many container mounts".into());
         }
-        if service.ports.len() > MAX_PORTS {
+        if service.ports.len() + service.udp_ports.len() > MAX_PORTS {
             return Err("Too many published ports".into());
         }
         let name = service
@@ -259,6 +259,7 @@ impl TryFrom<service::Service> for Spec {
         if let Some(ip) = service.peer_address {
             let policy = crate::network::PeerPorts::configured()?;
             if service.ports.is_empty()
+                || !service.udp_ports.is_empty()
                 || !service.ports.iter().all(|port| {
                     port.host
                         .is_some_and(|host| policy.allows(ip, host, port.target))
@@ -267,19 +268,25 @@ impl TryFrom<service::Service> for Spec {
                 return Err("Invalid private listener mapping".into());
             }
         }
-        let mut host_ports = HashSet::new();
-        for port in service.ports {
-            if port.host == Some(0)
-                || port.target == 0
-                || port.host.is_some_and(|host| !host_ports.insert(host))
-            {
-                return Err("Invalid or duplicate published port".into());
+        for (protocol, ports) in [
+            (PortProtocol::Tcp, service.ports),
+            (PortProtocol::Udp, service.udp_ports),
+        ] {
+            let mut host_ports = HashSet::new();
+            for port in ports {
+                if port.host == Some(0)
+                    || port.target == 0
+                    || port.host.is_some_and(|host| !host_ports.insert(host))
+                {
+                    return Err("Invalid or duplicate published port".into());
+                }
+                spec.network.ports.push(PublishedPort {
+                    protocol,
+                    peer_address: service.peer_address,
+                    host: port.host.unwrap_or(0),
+                    target: port.target,
+                });
             }
-            spec.network.ports.push(PublishedPort {
-                peer_address: service.peer_address,
-                host: port.host.unwrap_or(0),
-                target: port.target,
-            });
         }
         if service.hostname.as_ref().is_some_and(|s| !identifier(s))
             || service

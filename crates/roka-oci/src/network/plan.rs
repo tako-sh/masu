@@ -373,6 +373,46 @@ fn hosts(
     ip: Ipv4Addr,
     gateway: Ipv4Addr,
 ) -> Result<String, String> {
+    let configured = std::env::var_os("ROKA_HOST_GATEWAY");
+    let address = configured
+        .as_ref()
+        .map(|value| value.to_str().ok_or("Invalid ROKA_HOST_GATEWAY"))
+        .transpose()?;
+    hosts_with_gateway(spec, name, ip, gateway, address)
+}
+
+// slirp deliberately disables host loopback. The optional address is a
+// routable host interface supplied by the supervisor, never an access grant.
+fn hosts_with_gateway(
+    spec: &NetworkSpec,
+    name: &str,
+    ip: Ipv4Addr,
+    gateway: Ipv4Addr,
+    configured: Option<&str>,
+) -> Result<String, String> {
+    const DOCKER_HOST: &str = "host.docker.internal";
+    let eligible = spec.networks.is_empty()
+        || spec
+            .networks
+            .iter()
+            .any(|n| !n.internal && n.native_id.is_none());
+    let host_ip = configured
+        .filter(|_| eligible)
+        .map(|value| {
+            value
+                .parse::<Ipv4Addr>()
+                .ok()
+                .filter(|ip| {
+                    !ip.is_loopback()
+                        && !ip.is_unspecified()
+                        && !ip.is_broadcast()
+                        && !ip.is_multicast()
+                        && !ip.is_link_local()
+                })
+                .ok_or("ROKA_HOST_GATEWAY requires a routable host IPv4 address")
+        })
+        .transpose()?;
+    let mut explicit = name.eq_ignore_ascii_case(DOCKER_HOST);
     let mut out = format!(
         "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n{} {name}\n",
         ip
@@ -384,8 +424,14 @@ fn hosts(
         if !token(host) {
             return Err("Invalid extra_hosts name".into());
         }
+        let docker_host = host.trim_end_matches('.').eq_ignore_ascii_case(DOCKER_HOST);
+        explicit |= docker_host;
         let ip = if value == "host-gateway" {
-            IpAddr::V4(gateway)
+            IpAddr::V4(if docker_host {
+                host_ip.unwrap_or(gateway)
+            } else {
+                gateway
+            })
         } else {
             value
                 .trim_matches(['[', ']'])
@@ -394,12 +440,75 @@ fn hosts(
         };
         out += &format!("{ip} {host}\n");
     }
+    if !explicit && let Some(host_ip) = host_ip {
+        out += &format!("{host_ip} {DOCKER_HOST}\n");
+    }
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_host_requires_egress_and_preserves_explicit_etc_hosts() {
+        let mut spec = NetworkSpec::default();
+        let render = |spec: &NetworkSpec, configured| {
+            hosts_with_gateway(
+                spec,
+                "app",
+                "10.96.0.2".parse().unwrap(),
+                "10.96.0.1".parse().unwrap(),
+                configured,
+            )
+        };
+        let host = Some("192.168.5.6");
+        assert!(
+            !render(&spec, None)
+                .unwrap()
+                .contains("host.docker.internal")
+        );
+        assert!(
+            render(&spec, host)
+                .unwrap()
+                .contains("192.168.5.6 host.docker.internal")
+        );
+        for invalid in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "169.254.0.1",
+            "::1",
+            "foo",
+            "239.1.0.1",
+        ] {
+            assert!(render(&spec, Some(invalid)).is_err());
+        }
+        let mut private = project("internal");
+        private.internal = true;
+        spec.networks.push(private);
+        assert!(
+            !render(&spec, host)
+                .unwrap()
+                .contains("host.docker.internal")
+        );
+        spec.networks.push(project("external"));
+        assert!(
+            render(&spec, host)
+                .unwrap()
+                .contains("192.168.5.6 host.docker.internal")
+        );
+        spec.extra_hosts
+            .push("host.docker.internal:192.168.9.9".into());
+        let hosts = render(&spec, host).unwrap();
+        assert!(!hosts.contains("192.168.5.6"));
+        assert!(hosts.contains("192.168.9.9 host.docker.internal"));
+        spec.extra_hosts[0] = "host.docker.internal:host-gateway".into();
+        assert!(
+            render(&spec, host)
+                .unwrap()
+                .contains("192.168.5.6 host.docker.internal")
+        );
+    }
 
     fn project(name: &str) -> Network {
         Network {
