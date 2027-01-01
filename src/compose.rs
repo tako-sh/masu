@@ -1,0 +1,330 @@
+//! Resolve on the user's machine. Never send a full environment, source file
+//! or extension map to the Linux VM.
+use crate::Result;
+use clap::{Args, Subcommand};
+use roka_compose::{ComposeFile, Environment, Options, Plan, read_env_file};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::run;
+
+#[derive(Clone, Args, Serialize, Deserialize)]
+pub(crate) struct Compose {
+    /// Compose file (repeatable, '-' for stdin)
+    #[arg(short = 'f', long = "file")]
+    #[serde(skip)]
+    files: Vec<PathBuf>,
+    /// Override the project name
+    #[arg(short = 'p', long)]
+    #[serde(skip)]
+    project_name: Option<String>,
+    /// Base for relative paths and file discovery
+    #[arg(long)]
+    #[serde(skip)]
+    project_directory: Option<PathBuf>,
+    /// Read substitution variables from this file (repeatable)
+    #[arg(long)]
+    #[serde(skip)]
+    env_file: Vec<PathBuf>,
+    /// Enable services in a profile (repeatable)
+    #[arg(long)]
+    #[serde(skip)]
+    profile: Vec<String>,
+    #[command(subcommand)]
+    action: Action,
+    #[arg(skip)]
+    plan: Option<Plan>,
+}
+
+#[derive(Clone, Subcommand, Serialize, Deserialize)]
+enum Action {
+    /// Validate and print the resolved Compose file
+    Config {
+        #[arg(long, default_value="yaml", value_parser=["yaml","json"])]
+        format: String,
+        #[arg(long)]
+        services: bool,
+        #[arg(short, long)]
+        quiet: bool,
+    },
+    /// Build and tag local service images
+    Build {
+        #[arg(long)]
+        no_cache: bool,
+        #[arg(long)]
+        pull: bool,
+        services: Vec<String>,
+    },
+    /// Pull registry images
+    Pull { services: Vec<String> },
+    /// Create or reconcile services, then follow their output
+    Up {
+        #[arg(short = 'd', long)]
+        detach: bool,
+        /// Build images before starting
+        #[arg(long, conflicts_with = "no_build")]
+        build: bool,
+        #[arg(long)]
+        no_build: bool,
+        /// Wait until running or healthy (implies --detach)
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 120)]
+        wait_timeout: u64,
+        #[arg(long)]
+        force_recreate: bool,
+        /// Start only the selected services
+        #[arg(long)]
+        no_deps: bool,
+        /// Override replica counts (repeatable)
+        #[arg(long, value_name = "SERVICE=N")]
+        scale: Vec<String>,
+        #[arg(long, conflicts_with = "services")]
+        remove_orphans: bool,
+        services: Vec<String>,
+    },
+    /// Stop and remove project containers, preserving volumes by default
+    Down {
+        /// Permanently remove declared named volumes
+        #[arg(short = 'v', long)]
+        volumes: bool,
+        #[arg(long)]
+        remove_orphans: bool,
+        #[arg(short, long)]
+        timeout: Option<u64>,
+    },
+    /// Show project containers
+    Ps {
+        #[arg(short, long)]
+        all: bool,
+        #[arg(short, long)]
+        quiet: bool,
+        #[arg(long,default_value="table", value_parser=["table","json"])]
+        format: String,
+        services: Vec<String>,
+    },
+    /// Show project logs
+    Logs {
+        #[arg(short, long)]
+        follow: bool,
+        #[arg(long)]
+        tail: Option<usize>,
+        #[arg(long)]
+        no_log_prefix: bool,
+        services: Vec<String>,
+    },
+    /// Start existing containers
+    Start { services: Vec<String> },
+    /// Stop containers without removing them
+    Stop {
+        #[arg(short, long)]
+        timeout: Option<u64>,
+        services: Vec<String>,
+    },
+    /// Restart existing containers
+    Restart {
+        #[arg(short, long)]
+        timeout: Option<u64>,
+        services: Vec<String>,
+    },
+    /// Show the loopback address of a published port
+    Port {
+        #[arg(long, default_value_t = 1)]
+        index: u32,
+        service: String,
+        private_port: u16,
+    },
+    /// Run a noninteractive command in a service
+    Exec {
+        #[arg(short = 'T', long)]
+        no_tty: bool,
+        #[arg(long, default_value_t = 1)]
+        index: u32,
+        service: String,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    // The VM controller publishes loopback ports when the up request finishes.
+    // Follow with a second request for attached output.
+    #[command(skip)]
+    Attach,
+}
+
+fn discover(dir: &Path) -> Result<Vec<PathBuf>> {
+    for base in dir.ancestors() {
+        for name in [
+            "compose.yaml",
+            "compose.yml",
+            "docker-compose.yaml",
+            "docker-compose.yml",
+        ] {
+            let path = base.join(name);
+            if path.is_file() {
+                let mut paths = vec![path];
+                if let Some(override_file) = [
+                    "compose.override.yaml",
+                    "compose.override.yml",
+                    "docker-compose.override.yaml",
+                    "docker-compose.override.yml",
+                ]
+                .into_iter()
+                .map(|p| base.join(p))
+                .find(|p| p.is_file())
+                {
+                    paths.push(override_file);
+                }
+                return Ok(paths);
+            }
+        }
+    }
+    Err("no Compose file found in this directory or its parents (use -f FILE)".into())
+}
+
+impl Compose {
+    /// Config is completely local, including when the VM isn't installed.
+    pub fn prepare(&mut self) -> Result<bool> {
+        let cwd = std::env::current_dir()?;
+        let inherited: Environment = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
+        if self.files.is_empty()
+            && let Some(paths) = inherited.get("COMPOSE_FILE")
+        {
+            self.files = std::env::split_paths(paths).collect();
+        }
+        if self.files.is_empty() {
+            self.files = discover(&std::path::absolute(
+                self.project_directory.as_ref().unwrap_or(&cwd),
+            )?)?;
+        }
+        let mut files = vec![];
+        for path in &self.files {
+            files.push(if path == Path::new("-") {
+                ComposeFile::parse(std::io::read_to_string(std::io::stdin())?)?
+            } else {
+                ComposeFile::read(path)?
+            });
+        }
+        let dir = self
+            .project_directory
+            .take()
+            .unwrap_or_else(|| cwd.join(self.files[0].parent().unwrap_or(Path::new("."))));
+        let mut options = Options::new(dir.canonicalize()?);
+        if self.env_file.is_empty() {
+            let path = options.directory.join(".env");
+            if path.try_exists()? {
+                self.env_file.push(path);
+            }
+        }
+        for path in &self.env_file {
+            let mut scope = options.environment.clone();
+            scope.extend(inherited.clone());
+            options.environment.extend(read_env_file(path, &scope)?);
+        }
+        options.environment.extend(inherited);
+        options.name = self.project_name.take();
+        options.profiles = std::mem::take(&mut self.profile);
+        if let Some(profiles) = options.environment.get("COMPOSE_PROFILES") {
+            options
+                .profiles
+                .extend(profiles.split(',').map(|s| s.trim().to_owned()));
+        }
+        let (services, deps) = match &self.action {
+            Action::Up {
+                services, no_deps, ..
+            } => (services.as_slice(), !no_deps),
+            Action::Build { services, .. }
+            | Action::Pull { services }
+            | Action::Ps { services, .. }
+            | Action::Logs { services, .. }
+            | Action::Start { services }
+            | Action::Stop { services, .. }
+            | Action::Restart { services, .. } => (services.as_slice(), false),
+            Action::Exec { service, .. } | Action::Port { service, .. } => {
+                (std::slice::from_ref(service), false)
+            }
+            _ => (&[][..], false),
+        };
+        // Explicit service selection activates its profile.
+        for file in &files {
+            for name in services {
+                if let Some(service) = file.service(name)
+                    && let Some(profiles) = service["profiles"].as_array()
+                {
+                    options
+                        .profiles
+                        .extend(profiles.iter().filter_map(|p| p.as_str().map(String::from)));
+                }
+            }
+        }
+        let mut project = options.resolve(&files)?;
+        if let Action::Up { scale, .. } = &self.action {
+            for setting in scale {
+                let (service, count) =
+                    setting.split_once('=').ok_or("--scale expects SERVICE=N")?;
+                let s = project.model["services"]
+                    .get_mut(service)
+                    .ok_or_else(|| format!("unknown service '{service}'"))?;
+                s["scale"] =
+                    serde_json::json!(count.parse::<u32>().map_err(|_| "invalid replica count")?);
+            }
+        }
+        let mut plan = project.plan()?;
+        plan.select(services, deps)?;
+        if let Action::Config {
+            format,
+            services,
+            quiet,
+        } = &self.action
+        {
+            if !quiet {
+                if *services {
+                    for s in plan.services {
+                        println!("{}", s.name);
+                    }
+                } else if format == "json" {
+                    println!("{}", serde_json::to_string_pretty(&project.model)?);
+                } else {
+                    print!("{}", project.yaml()?);
+                }
+            }
+            return Ok(true);
+        }
+        if let Action::Build { no_cache, pull, .. } = self.action {
+            for build in plan.services.iter_mut().filter_map(|s| s.build.as_mut()) {
+                build.no_cache |= no_cache;
+                build.pull |= pull;
+            }
+        }
+        self.plan = Some(plan);
+        Ok(false)
+    }
+
+    pub fn foreground(&self) -> bool {
+        matches!(
+            self.action,
+            Action::Up {
+                detach: false,
+                wait: false,
+                ..
+            } | Action::Attach
+        )
+    }
+
+    #[cfg(all(feature = "guest", target_os = "linux"))]
+    pub fn published_project(&self) -> Option<String> {
+        matches!(self.action, Action::Up { .. })
+            .then(|| self.plan.as_ref().map(|p| p.name.clone()))
+            .flatten()
+    }
+
+    #[cfg(any(target_os = "macos", feature = "guest", test))]
+    pub fn changes_ports(&self) -> bool {
+        matches!(self.action, Action::Up { .. } | Action::Down { .. })
+    }
+}

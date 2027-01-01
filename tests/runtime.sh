@@ -127,6 +127,48 @@ test "$(roka run --rm --network services "$client" /bin/busybox wget -T 5 -qO- h
 roka stop -t 1 greeting
 roka rm greeting
 
+# An ordinary Compose file, three local builds, DNS, readiness,
+# published TCP and persistent data. No registry or Docker daemon required.
+cat > "$work/compose.yaml" <<'COMPOSE'
+services:
+  web:
+    build: ./client
+    command: [/bin/busybox, httpd, -f, -p, "8080", -h, /data]
+    ports: ["8080"]
+    depends_on:
+      init: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, /bin/busybox, wget, -qO-, http://127.0.0.1:8080/]
+      interval: 1s
+    volumes: [pages:/data]
+    x-routing: {host: example.test}
+  init:
+    build: ./client
+    command: [/bin/busybox, sh, -ec, 'if ! test -s /data/index.html; then echo welcome > /data/index.html; fi']
+    volumes: [pages:/data]
+  reader:
+    build: ./client
+    command: [/bin/busybox, sleep, "300"]
+    depends_on:
+      web: {condition: service_healthy}
+volumes:
+  pages:
+COMPOSE
+stack=(roka compose -p roka-test -f "$work/compose.yaml")
+"${stack[@]}" up -d --build --wait --wait-timeout 30
+addr=$("${stack[@]}" port web 8080)
+test "$(curl --noproxy '*' -fsS "http://$addr/")" = welcome
+test "$("${stack[@]}" exec -T reader /bin/busybox wget -T 5 -qO- http://web:8080/)" = welcome
+web_id=$("${stack[@]}" ps -q web)
+test -n "$web_id"
+"${stack[@]}" up -d --no-build --wait --wait-timeout 30
+test "$("${stack[@]}" ps -q web)" = "$web_id"
+"${stack[@]}" exec -T web /bin/busybox sh -ec 'echo preserved > /data/index.html'
+"${stack[@]}" down
+"${stack[@]}" up -d --no-build --wait --wait-timeout 30
+test "$("${stack[@]}" exec -T web /bin/busybox cat /data/index.html)" = preserved
+"${stack[@]}" down -v
+
 # Kill the client while the app is live. Recovery must retain auto-removal
 # even when Stop cancels the normal restart monitor.
 roka run --rm --name abandoned "$probe" /probe hold &

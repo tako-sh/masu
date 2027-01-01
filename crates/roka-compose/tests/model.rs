@@ -1,0 +1,250 @@
+use roka_compose::{ComposeFile, Condition, Options, Plan, Result, extensions};
+use roka_oci::service::Mount;
+use serde_json::json;
+
+fn plan(s: &str) -> Result<Plan> {
+    Options::new("/example")
+        .resolve(&[ComposeFile::parse(s)?])?
+        .plan()
+}
+
+#[test]
+fn source_and_resolution_are_separate_from_execution() -> Result<()> {
+    let source = r#"# Preserve this comment
+x-meta: {enabled: true, items: [1, two, null]}
+x-base: &base
+  image: app
+  x-host:
+    routes: ["${HOST:-example.org}"]
+services:
+  web:
+    <<: *base
+    x-marker:
+    build: {context: ., x-extra: [one, two]}
+    ports: ['8080:80']
+    environment: [USER, "ENV=${COMPOSE_PROJECT_NAME}"]
+volumes:
+  store:
+    x-label: persistent
+"#;
+    let file = ComposeFile::parse(source)?;
+    assert_eq!(file.source(), source);
+    assert_eq!(
+        file.service("web").unwrap()["x-host"]["routes"][0],
+        "${HOST:-example.org}"
+    );
+    assert_eq!(extensions(file.value()).count(), 2);
+    assert_eq!(extensions(file.service("web").unwrap()).count(), 2);
+    let mut options = Options::new("/example");
+    options.name = Some("my_project".into());
+    options
+        .environment
+        .insert("HOST".into(), "local.test".into());
+    let mut project = options.resolve(&[file])?;
+    assert_eq!(project.model["x-meta"]["items"], json!([1, "two", null]));
+    let web = project.service("web").unwrap();
+    assert_eq!(web["x-host"]["routes"][0], "local.test");
+    assert_eq!(web.get("x-marker"), Some(&json!(null)));
+    assert_eq!(web["build"]["x-extra"][1], "two");
+    assert_eq!(project.model["volumes"]["store"]["x-label"], "persistent");
+    project.model["services"]["web"]["ports"][0]["published"] = json!("0");
+    let plan = project.plan()?;
+    let req = &plan.services[0].request;
+    assert_eq!(req.ports[0].host, None);
+    assert_eq!(req.env, vec![("ENV".into(), "my_project".into())]);
+    assert!(!serde_json::to_string(&plan).unwrap().contains("local.test"));
+    Ok(())
+}
+
+#[test]
+fn file_inspection_needs_neither_local_files_nor_runtime_support() -> Result<()> {
+    let file = ComposeFile::parse(
+        "services: {app: {env_file: absent, image: '${IMAGE:?}', future_option: true, x-user: [42]}}",
+    )?;
+    assert_eq!(file.service("app").unwrap()["x-user"][0], 42);
+    assert!(Options::new("/app").resolve(&[file]).is_err());
+    let file = ComposeFile::parse("services: {app: {image: demo, future_option: true}}")?;
+    let project = Options::new("/app").resolve(&[file])?;
+    assert_eq!(project.service("app").unwrap()["future_option"], true);
+    assert!(project.plan().err().unwrap().contains("future_option"));
+    Ok(())
+}
+
+#[test]
+fn overlay_replaces_commands_and_merges_environment_and_unique_mount_targets() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("app.env"),
+        "FIRST=from-file\nESC='${X}'\nLITERAL=\"x\\ny\"\n",
+    )
+    .unwrap();
+    let base = ComposeFile::parse(
+        r#"
+services:
+  web:
+    image: example
+    command: ["old"]
+    ports: ["8080:80"]
+    environment: [FIRST=from-base, NAME=app]
+    env_file: [app.env, {path: missing, required: false}]
+    volumes: [store:/data, tmp:/tmp]
+    x-owner: {a: 1}
+volumes: {store: {}, tmp: {}}
+"#,
+    )?;
+    let extra = ComposeFile::parse(
+        r#"
+services:
+  web:
+    command: echo 'hello world'
+    environment: {FIRST: override}
+    ports: !override ["127.0.0.1:9000:80"]
+    volumes: ["store:/data:ro"]
+    x-owner: {b: 2}
+"#,
+    )?;
+    let p = Options::new(dir.path()).resolve(&[base, extra])?;
+    let web = p.service("web").unwrap();
+    assert_eq!(
+        web["environment"],
+        json!({"FIRST":"override","NAME":"app","ESC":"${X}","LITERAL":"x\ny"})
+    );
+    assert_eq!(web["x-owner"], json!({"a":1,"b":2}));
+    let plan = p.plan()?;
+    let req = &plan.services[0].request;
+    assert_eq!(req.program.command, ["echo", "hello world"]);
+    assert_eq!(req.ports.len(), 1);
+    assert_eq!(req.ports[0].host, Some(9000));
+    assert_eq!(req.mounts.len(), 2);
+    assert!(matches!(
+        req.mounts[0],
+        Mount::Volume {
+            read_only: true,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn health_gated_dependencies_networks_jobs_and_volume_ownership() -> Result<()> {
+    let mut p = plan(
+        r#"
+name: my_project
+services:
+  api:
+    image: my-api
+    depends_on:
+      db: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
+    networks: [backend]
+    deploy: {replicas: 2, resources: {limits: {cpus: 0.5, memory: 128m}}}
+    ports: [8000]
+  migrate:
+    image: my-api
+    command: migrate
+    networks: [backend]
+    depends_on: [db]
+  db:
+    image: database
+    networks: {backend: {aliases: [primary]}}
+    volumes: [state:/data]
+    healthcheck:
+      test: [CMD-SHELL, "check $$PORT"]
+      interval: 100ms
+  unrelated: {image: example}
+  dev: {image: dev, profiles: [debug]}
+volumes: {state: null}
+networks: {backend: {internal: true}}
+"#,
+    )?;
+    assert_eq!(p.services.len(), 4);
+    p.select(&["api".into()], true)?;
+    assert_eq!(
+        p.services
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["db", "migrate", "api"]
+    );
+    let db = &p.services[0].request;
+    assert_eq!(db.networks[0].aliases, ["db", "primary"]);
+    assert!(db.networks[0].internal);
+    assert!(db.volume_project.as_ref().is_some_and(|v| !v.contains('_')));
+    assert!(matches!(&db.mounts[0],Mount::Volume{source,..} if source==&p.volumes[0]));
+    assert_eq!(
+        db.health.command.as_ref().unwrap(),
+        &["/bin/sh", "-c", "check $PORT"]
+    );
+    assert!(p.services[1].completion_required);
+    assert_eq!(p.services[1].request.job, cfg!(target_os = "linux"));
+    let api = &p.services[2];
+    assert_eq!(api.dependencies["db"], Condition::Healthy);
+    assert_eq!(api.replicas, 2);
+    assert_eq!(api.request.limits.cpus.as_deref(), Some("0.5"));
+    assert_eq!(api.request.ports[0].host, None);
+    assert_eq!(api.request.networks[0].name, db.networks[0].name);
+    #[cfg(target_os = "linux")]
+    for service in p.services {
+        let mut request = service.request;
+        request.name = Some(service.name);
+        roka_oci::spec::Spec::try_from(request)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn secrets_are_resolved_only_when_planning() -> Result<()> {
+    let mut options = Options::new("/test");
+    options
+        .environment
+        .insert("PASSWORD".into(), "secret-value".into());
+    let project = options.resolve(&[ComposeFile::parse(
+        r#"
+services:
+  app:
+    image: example
+    secrets: [db]
+    configs: [{source: settings, target: /etc/app.conf, mode: "0440"}]
+secrets: {db: {environment: PASSWORD}}
+configs: {settings: {content: value}}
+"#,
+    )?])?;
+    assert!(!project.yaml()?.contains("secret-value"));
+    let p = project.plan()?;
+    let request = &p.services[0].request;
+    assert_eq!(request.secrets[0].target, "/run/secrets/db");
+    assert_eq!(request.secrets[0].value, "secret-value");
+    assert_eq!(request.secrets[1].mode, 0o440);
+    assert!(!format!("{request:?}").contains("secret-value"));
+    Ok(())
+}
+
+#[test]
+fn invalid_or_unsafe_definitions_fail_closed() {
+    for attr in [
+        "privileged: true",
+        "network_mode: host",
+        "labels: {com.docker.compose.project: another}",
+        "ports: ['8123:53/udp']",
+        "ports: ['0.0.0.0:80:80']",
+        "volumes: [missing:/data]",
+        "depends_on: [missing]",
+        "depends_on: [web]",
+        "networks: [absent]",
+        "healthcheck: {test: [BAD, check]}",
+        "healthcheck: {interval: two}",
+        "deploy: {replicas: 2}, ports: ['8080:80']",
+        "build: {context: ., ssh: default}",
+    ] {
+        assert!(
+            plan(&format!("services: {{web: {{image: example, {attr}}}}}")).is_err(),
+            "accepted {attr}"
+        );
+    }
+    assert!(
+        plan("services: {db: {image: a, depends_on: [web]}, web: {image: b, depends_on: [db]}}")
+            .is_err()
+    );
+    assert!(ComposeFile::parse("services: {}\nservices: {}").is_err());
+}

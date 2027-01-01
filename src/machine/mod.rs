@@ -31,6 +31,10 @@ enum Request {
 struct State {
     containers: usize,
     ports: Vec<u16>,
+    /// Only listeners requested by the project being started. Older snapshots
+    /// still describe all active leases for cleanup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    compose_ports: Vec<u16>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -56,6 +60,7 @@ async fn relay_session(
 fn changes_ports(cmd: &Command) -> bool {
     matches!(cmd, Command::Run(args) if !args.publish.is_empty())
         || matches!(cmd, Command::Rm { .. })
+        || matches!(cmd, Command::Compose(args) if args.changes_ports())
 }
 
 const READ_PORTS: u8 = 4;

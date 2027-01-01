@@ -14,7 +14,7 @@ cargo test --locked --test registries -- --ignored
 cargo test -p roka-run --test filter_equivalence -- --ignored  # needs z3
 ```
 
-Code map: [CLI](src) · [builder](crates/roka-builder) · [OCI service/client](crates/roka-oci) · [launcher](crates/roka-run).
+Code map: [CLI](src) · [Compose](crates/roka-compose) · [builder](crates/roka-builder) · [OCI service/client](crates/roka-oci) · [launcher](crates/roka-run).
 
 ## Release checklist
 

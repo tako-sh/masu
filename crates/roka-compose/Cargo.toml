@@ -1,0 +1,23 @@
+[package]
+name = "roka-compose"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+description = "Inspect Compose files and run multi-service projects with Roka"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng = "0.10"
+shlex = "2"
+sha2.workspace = true
+hex.workspace = true
+roka-oci.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+roka-builder.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

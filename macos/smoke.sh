@@ -37,6 +37,9 @@ cleanup() {
     fi
     state=$("$roka" machine status) || return 1
     if [[ "$state" == running ]]; then
+        if [[ -f "$root/compose.yaml" ]]; then
+            "$roka" compose -f "$root/compose.yaml" down 2>/dev/null || true
+        fi
         "$roka" stop "$name" 2>/dev/null || true
         "$roka" rm "$name" 2>/dev/null || true
         "$roka" machine stop || return 1
@@ -143,6 +146,27 @@ test "$("$roka" run --rm restored)" = "hello from the Mac"
 test "$("$roka" run --rm smoke)" = "hello from the Mac"
 switch_bundle "$candidate"
 check_saved smoke "hello from the Mac"
+# Build from a Mac directory, resolve a host variable and forward a guest
+# ephemeral port. A second up must reuse the existing host listener.
+cat > "$root/compose.yaml" <<'COMPOSE'
+name: smoke-project
+services:
+  web:
+    build: ./project
+    ports: ["8080"]
+    command: [busybox, nc, -lk, -p, "8080", -e, /serve]
+    environment: ["MESSAGE=${ROKA_SAMPLE:?}"]
+COMPOSE
+export ROKA_SAMPLE=from-host
+stack=("$roka" compose -f "$root/compose.yaml")
+"${stack[@]}" up --build -d
+addr=$("${stack[@]}" port web 8080)
+test "$(curl -fsS --retry 10 --retry-all-errors --retry-delay 1 "http://$addr/hello")" = "hello from the Mac"
+"${stack[@]}" up --no-build -d
+test "$("${stack[@]}" port web 8080)" = "$addr"
+test "$("${stack[@]}" exec -T web printenv MESSAGE)" = from-host
+"${stack[@]}" down
+
 # Lose the local client while guest cleanup is deliberately slow. The next
 # run must be able to reuse its port without an explicit rm or VM restart.
 "$roka" run --rm --name "$name" -p 18081:8080 smoke sh -c \

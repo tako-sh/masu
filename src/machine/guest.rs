@@ -16,7 +16,11 @@ async fn state() -> io::Result<State> {
     let (containers, ports) = roka_oci::client::machine_state()
         .await
         .map_err(Error::other)?;
-    Ok(State { containers, ports })
+    Ok(State {
+        containers,
+        ports,
+        ..State::default()
+    })
 }
 
 async fn output(stream: &mut UnixStream, child: &mut Child) -> io::Result<()> {
@@ -98,7 +102,12 @@ async fn execute(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
         return build(stream, cmd).await;
     }
     let refresh = changes_ports(&cmd);
-    let foreground = matches!(&cmd, Command::Run(args) if !args.detach);
+    let project = match &cmd {
+        Command::Compose(args) => args.published_project(),
+        _ => None,
+    };
+    let foreground = matches!(&cmd, Command::Run(args) if !args.detach)
+        || matches!(&cmd, Command::Compose(args) if args.foreground());
     let (mut stdout, out) = tokio::io::duplex(16384);
     let (mut stderr, err) = tokio::io::duplex(16384);
     let (interrupt, stop) = tokio::sync::oneshot::channel();
@@ -167,7 +176,16 @@ async fn execute(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
             Ok(Ok(READ_PORTS))
         )
     {
-        send(&mut stream, &state().await?).await?;
+        let mut status = state().await?;
+        if let Some(name) = project {
+            status.compose_ports = roka_compose::containers(&name)
+                .await
+                .map_err(Error::other)?
+                .into_iter()
+                .flat_map(|c| c.ports.into_iter().map(|(port, _)| port))
+                .collect();
+        }
+        send(&mut stream, &status).await?;
     }
     Ok(())
 }

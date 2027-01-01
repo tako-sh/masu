@@ -860,3 +860,6 @@ async fn streaming_exec_sends_binary_data_and_logical_eof_before_receiving_statu
     assert_eq!(out.stdout, [255, 0, 10]);
     assert_eq!(out.stderr, [0, 254]);
 }
+
+#[path = "cli/compose.rs"]
+mod compose;

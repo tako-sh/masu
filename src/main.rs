@@ -1,5 +1,6 @@
 mod archive;
 mod cli;
+mod compose;
 #[cfg(target_os = "linux")]
 mod image;
 use cli::{Cli, Command};
@@ -38,6 +39,11 @@ fn main() -> ExitCode {
 }
 
 fn execute(mut command: Command) -> Result<ExitCode> {
+    if let Command::Compose(args) = &mut command
+        && args.prepare()?
+    {
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Command::Exec {
         tty: true,
         size,
@@ -56,8 +62,7 @@ fn execute(mut command: Command) -> Result<ExitCode> {
         install::install()?;
         return Ok(ExitCode::SUCCESS);
     }
-    #[cfg(target_os = "macos")]
-    use machine::host::run;
+
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -97,9 +102,10 @@ async fn run(mut command: Command) -> Result<ExitCode> {
     };
     // Register before sending Launch. A signal received while the daemon
     // starts the task must stay queued until we know which ID to stop.
-    let interrupt = matches!(&command, Command::Run(args) if !args.detach)
-        .then(|| signal(SignalKind::interrupt()))
-        .transpose()?;
+    let interrupt = (matches!(&command, Command::Run(args) if !args.detach)
+        || matches!(&command, Command::Compose(args) if args.foreground()))
+    .then(|| signal(SignalKind::interrupt()))
+    .transpose()?;
     let status = dispatch(command, io::stdout(), io::stderr(), async move {
         let Some(mut signal) = interrupt else {
             return std::future::pending().await;
@@ -145,6 +151,7 @@ async fn dispatch(
             stdout.write_all(report.as_bytes()).await?;
             return Ok(u8::from(!ready));
         }
+        Command::Compose(args) => return compose::run(*args, stdout, stderr, interrupt).await,
         Command::Build(args) => build::run(args).await?,
         Command::Pull { image } => {
             stdout
@@ -263,4 +270,12 @@ async fn dispatch(
     }
     stdout.flush().await?;
     Ok(0)
+}
+
+#[cfg(target_os = "macos")]
+async fn run(command: Command) -> Result<ExitCode> {
+    match command {
+        Command::Compose(args) => compose::macos::run(args).await,
+        other => machine::host::run(other).await,
+    }
 }

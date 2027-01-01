@@ -1,0 +1,122 @@
+# Compose with Roka
+
+From a directory containing a Compose file, run
+
+```sh
+roka compose config --quiet
+roka compose up -d --build --wait
+roka compose ps
+roka compose logs -f
+roka compose down
+```
+
+Roka builds images and launches services with its own engine on Linux and in the Apple Silicon VM. You can run `config` without starting either engine. Docker, OrbStack and Roka have separate image stores and volumes. Switching engines starts with independent data.
+
+## Try a stack
+
+Save this as `compose.yaml`. The web service waits until Redis answers a health check. Roka assigns a free loopback port to the web service.
+
+```yaml
+services:
+  web:
+    image: nginx:alpine
+    ports: ["80"]
+    depends_on:
+      cache:
+        condition: service_healthy
+  cache:
+    image: redis:7-alpine
+    command: [redis-server, --appendonly, "yes"]
+    volumes: [data:/data]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+volumes:
+  data:
+```
+
+```sh
+roka compose up --wait
+curl "http://$(roka compose port web 80)"
+roka compose exec -T cache redis-cli INCR visits
+roka compose down
+roka compose up --wait
+roka compose exec -T cache redis-cli GET visits
+roka compose down
+```
+
+The second command against Redis should return `1` on a fresh project. `down` keeps named volumes. **`down -v` permanently deletes the project's declared volumes.**
+
+## Using existing files
+
+Roka searches the current directory and its parents for `compose.yaml`, `compose.yml`, `docker-compose.yaml` or `docker-compose.yml` and an optional override file. To select the files yourself, use `COMPOSE_FILE` or repeated `-f` arguments in merge order. Use `-f -` to read stdin.
+
+```sh
+roka compose -f compose.yaml -f compose.dev.yaml -p checkout1 up -d
+roka compose --env-file staging.env --profile debug config --services
+roka compose up --build --wait --wait-timeout 60 web
+roka compose up -d --scale worker=3 worker
+roka compose logs --tail 50 web
+roka compose ps -a --format json
+```
+
+- The first file's directory is the base for relative paths. Override it with `--project-directory`. Set a unique `-p` for separate checkouts. Otherwise the project name comes from `COMPOSE_PROJECT_NAME`, top-level `name` or the directory name.
+- The CLI loads the project `.env` or explicit `--env-file` files. Shell variables take precedence. Interpolation applies to values before merging. Use `$$` for a literal dollar. Service `environment` overrides `env_file`. Treat `config` output as sensitive because it can include expanded values.
+- `up` follows logs until exit or Ctrl+C. `-d` detaches. `--wait` implies detach and waits for running or healthy services and successful completion of required jobs. Naming a service includes its dependencies unless you use `--no-deps`. Use `--profile` or `COMPOSE_PROFILES` for optional services.
+- `build` builds local contexts. `pull` refreshes registry-only services. On Linux, `up` reuses available images by default. On macOS it submits local builds through the VM's build cache. Use `--build` to rebuild or `--no-build` to require an existing local build.
+- Repeating `up` preserves matching containers and replaces changed services. Use `--force-recreate` to replace all selected containers. `--remove-orphans` on `up` or `down` removes services deleted from the file. Failed startup can leave containers available for inspection. Use `ps -a` and `logs` to diagnose them.
+- `stop`, `start` and `restart` operate on existing containers. `exec` runs a noninteractive command. Use `roka exec -it NAME sh` for a terminal.
+
+## Compatibility
+
+This is a subset of the Compose specification. Roka supports local Dockerfile contexts, build args and targets, image references, environment files, short and long port and mount forms, service DNS and aliases, bridge networks, named volumes, tmpfs, secrets and configs, health checks, dependency conditions, replica counts, restart policies and common resource limits. YAML anchors, mapping merges, command replacement, mount replacement by target, `!override` and list resets are supported.
+
+Published ports use TCP on IPv4 loopback. Linux bind mounts require existing directories and [runtime grants](https://github.com/tako-sh/roka/blob/master/systemd/README.md#host-access-for-embedded-services). The Mac VM shares local build contexts read-only and supports named volumes. Host bind mounts are unavailable there. The VM runs native ARM64 images.
+
+Unsupported settings include privileged containers, host networking, external resources, anonymous volumes, UDP publication, remote build contexts, `include`, `extends`, Swarm deployment policies and interactive service settings. Unknown runtime fields fail validation. Extension fields are available to callers and carry no engine behavior.
+
+## Rust API
+
+`ComposeFile` keeps the original text and a parsed view with YAML anchors expanded. It does not resolve variables, access referenced files or require a running engine. Inspect extensions here if your application needs to interpret its own metadata.
+
+```rust
+use roka_compose::{ComposeFile, Options, extensions};
+
+let file = ComposeFile::read("compose.yaml")?;
+let original = file.source();
+let top_level = file.value();
+if let Some(web) = file.service("web") {
+    for (key, value) in extensions(web) {
+        // The value is a serde_json::Value, including nested objects or null.
+        // A caller can deserialize its own extension with serde_json::from_value.
+    }
+}
+
+let mut options = Options::new(".");
+options.name = Some("preview".into());
+options.environment.insert("TAG".into(), "dev".into());
+let mut project = options.resolve(&[file])?;
+let routes = project.model.pointer("/services/web/x-routing/routes");
+// The model can be edited before validation and conversion to OCI requests.
+let plan = project.plan()?;
+```
+
+`Options::resolve` accepts multiple files and uses only explicitly supplied variables. It reads referenced service environment files. `project.plan()` resolves mounted secret and config content and validates the supported runtime subset. The serializable plan contains sensitive values. It omits extension metadata.
+
+Linux applications can use the asynchronous methods directly with a Tokio runtime and a running Roka supervisor.
+
+```rust
+use roka_compose::{Plan, UpOptions};
+
+async fn start(plan: &Plan) -> roka_compose::Result<()> {
+    let tasks = plan.up(UpOptions { wait: true, ..Default::default() }).await?;
+    for task in tasks {
+        println!("{} {:?}", task.name, task.ports);
+    }
+    Ok(())
+}
+```
+
+The plan also provides `build`, `pull`, `ps`, `stop`, `start` and `down`. The CLI handles Mac VM transport. Parsing, resolution and plan inspection work on both platforms.

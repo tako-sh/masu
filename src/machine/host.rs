@@ -362,6 +362,12 @@ impl Ports {
         {
             self.reconcile(&snapshot.await?).await;
         }
+        self.bind_all(ports).await?;
+        self.pending.extend(ports);
+        Ok(())
+    }
+
+    async fn bind_all(&mut self, ports: &[u16]) -> io::Result<()> {
         let mut listeners = Vec::new();
         for &port in ports {
             if port < 1024 || self.active.contains_key(&port) {
@@ -377,9 +383,20 @@ impl Ports {
         for (port, listener) in listeners {
             self.active
                 .insert(port, tokio::spawn(forward(listener, port)));
-            self.pending.insert(port);
         }
         Ok(())
+    }
+
+    // The guest allocates ephemeral ports and may reuse existing replicas.
+    // Bind only missing listeners, under the same lock as single-container run.
+    async fn publish_compose(&mut self, status: &State) -> io::Result<()> {
+        let new: Vec<_> = status
+            .compose_ports
+            .iter()
+            .copied()
+            .filter(|port| status.ports.contains(port) && !self.active.contains_key(port))
+            .collect();
+        self.bind_all(&new).await
     }
 
     async fn reconcile(&mut self, state: &State) {
@@ -424,6 +441,7 @@ async fn submit(client: &mut UnixStream, ports: &Mutex<Ports>) -> io::Result<()>
         _ => vec![],
     };
     let refresh = changes_ports(&cmd);
+    let compose = matches!(cmd, Command::Compose(_));
     if !published.is_empty() {
         ports.lock().await.reserve(&published, state()).await?;
     }
@@ -461,13 +479,22 @@ async fn submit(client: &mut UnixStream, ports: &Mutex<Ports>) -> io::Result<()>
             receive::<State>(&mut guest.stream).await
         })
         .await;
-        match snapshot {
-            Ok(Ok(status)) => ports.reconcile(&status).await,
+        let status = match snapshot {
+            Ok(Ok(status)) => Some(status),
+            _ if compose && result.is_ok() => {
+                return Err(Error::other(
+                    "cannot confirm published Compose ports. Check project status",
+                ));
+            }
             _ => {
                 drop(guest);
-                if let Ok(status) = state().await {
-                    ports.reconcile(&status).await;
-                }
+                state().await.ok()
+            }
+        };
+        if let Some(status) = status {
+            ports.reconcile(&status).await;
+            if compose {
+                ports.publish_compose(&status).await?;
             }
         }
     }
@@ -844,6 +871,7 @@ mod tests {
         let occupied = State {
             containers: 1,
             ports: vec![port],
+            ..State::default()
         };
         ports.reconcile(&occupied).await;
         let old = ports.active[&port].id();
@@ -868,5 +896,28 @@ mod tests {
             .unwrap();
         assert_ne!(ports.active[&port].id(), old);
         assert!(ports.pending.contains(&port));
+    }
+
+    #[tokio::test]
+    async fn compose_publishes_only_its_own_ports_and_reuses_live_listeners() {
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut ports = Ports::default();
+        let status = State {
+            containers: 2,
+            ports: vec![port, 22],
+            compose_ports: vec![port, 23],
+        };
+        ports.publish_compose(&status).await.unwrap();
+        assert_eq!(ports.active.len(), 1);
+        let id = ports.active[&port].id();
+        ports.publish_compose(&status).await.unwrap();
+        assert_eq!(ports.active[&port].id(), id);
+        ports.reconcile(&State::default()).await;
+        assert!(ports.active.is_empty());
     }
 }

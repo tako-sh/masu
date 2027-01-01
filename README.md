@@ -24,6 +24,8 @@ roka build . -t app
 roka run --rm -p 8080:80 app
 ```
 
+For a project with a Compose file, run `roka compose up -d --build --wait`. See the [Compose guide and Rust API](crates/roka-compose/README.md) for supported settings and examples.
+
 ## Features
 
 |                              |    Roka    |       Docker        |   Podman   |  OrbStack   |
@@ -34,7 +36,7 @@ roka run --rm -p 8080:80 app
 | Rootless on Linux            |     ✅     |      Optional       |     ✅     |      —      |
 | Dockerfile builds            |   Mostly   |         ✅          |     ✅     |     ✅      |
 | Multi-platform images        | Push only  |         ✅          |     ✅     |     ✅      |
-| Compose                      |     ❌     |         ✅          |     ✅     |     ✅      |
+| Compose                      |  [Partial](crates/roka-compose/README.md#compatibility)  |         ✅          |     ✅     |     ✅      |
 | Kubernetes                   |     ❌     |       Desktop       |  Partial   |     ✅      |
 | GUI                          |     ❌     |       Desktop       |  Desktop   |     ✅      |
 | Bind mounts                  | Linux only |         ✅          |     ✅     |     ✅      |

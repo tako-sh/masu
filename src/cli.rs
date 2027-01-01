@@ -24,6 +24,8 @@ pub(crate) enum Command {
         #[arg(value_enum)]
         action: machine::Action,
     },
+    /// Run a multi-service Compose project
+    Compose(Box<crate::compose::Compose>),
     /// Build an image from a Dockerfile
     Build(BuildArgs),
     /// Download an image into the local runtime
