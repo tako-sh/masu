@@ -192,10 +192,13 @@ wait_greeting
 # Adopting a live task must keep its original baseline.
 systemctl --user restart roka-runtime.service
 wait_greeting
-roka stats greeting | tee /dev/stderr | jq -e --slurpfile before "$work/before.json" '
+roka stats greeting > "$work/after.json"
+cat "$scope/io.stat" "$work/after.json"
+jq -e --slurpfile before "$work/before.json" '
     to_entries[] | $before[0][.key] as $old | .value |
     .restart_count == ($old.restart_count + 1) and
-    .tx_bytes != null and .tx_bytes < $old.tx_bytes and .rx_bytes != null'
+    .read_bytes != null and .write_bytes != null and .write_bytes < $old.write_bytes and
+    .tx_bytes != null and .tx_bytes < $old.tx_bytes and .rx_bytes != null' "$work/after.json"
 roka run --rm --network services "$client" /bin/busybox wget -T 5 -qO /dev/null http://hello:8080/payload
 roka stats greeting | jq -e '.[] | .tx_bytes >= 524288 and .rx_bytes > 0'
 timeout 20 roka events greeting > "$work/events.jsonl" &

@@ -31,8 +31,23 @@ fn counter(text: &str, name: &str) -> Option<u64> {
 
 fn io_bytes(text: &str, key: &str) -> Option<u64> {
     text.lines().try_fold(0u64, |sum, line| {
-        let bytes = line.split_whitespace().find_map(|v| v.strip_prefix(key))?;
-        sum.checked_add(bytes.parse().ok()?)
+        let mut fields = line.split_whitespace();
+        let (major, minor) = fields.next()?.split_once(':')?;
+        major.parse::<u32>().ok()?;
+        minor.parse::<u32>().ok()?;
+        // Linux can print just the device and optional policy fields for
+        // idle disks. A partial set of I/O counters is still unavailable.
+        let mut idle = true;
+        for field in fields {
+            let (name, value) = field.split_once('=')?;
+            if name == key {
+                return sum.checked_add(value.parse().ok()?);
+            }
+            if matches!(name, "rbytes" | "wbytes" | "rios" | "wios") {
+                idle = false;
+            }
+        }
+        idle.then_some(sum)
     })
 }
 
@@ -96,8 +111,8 @@ fn counters(path: &Path) -> ResourceStats {
         memory_limit_bytes: value("memory.max"),
         oom_kills: read("memory.events").and_then(|v| counter(&v, "oom_kill")),
         pids: value("pids.current"),
-        read_bytes: io.as_ref().and_then(|v| io_bytes(v, "rbytes=")),
-        write_bytes: io.as_ref().and_then(|v| io_bytes(v, "wbytes=")),
+        read_bytes: io.as_ref().and_then(|v| io_bytes(v, "rbytes")),
+        write_bytes: io.as_ref().and_then(|v| io_bytes(v, "wbytes")),
         ..Default::default()
     }
 }
@@ -192,6 +207,22 @@ mod tests {
         assert_eq!(network_since(before, 1, None), None);
         assert_eq!(network_since((119, 305), 2, Some(before)), None);
         assert_eq!(network_baseline(Path::new("/proc/self/ns/net")), None);
+    }
+
+    #[test]
+    fn idle_devices_do_not_hide_traffic_on_other_disks() {
+        let idle = "259:0 \n8:1 cost.usage=0\n";
+        assert_eq!(io_bytes(idle, "wbytes"), Some(0));
+        let mixed = format!("{idle}8:0 rbytes=100 wbytes=524288\n");
+        assert_eq!(io_bytes(&mixed, "wbytes"), Some(524288));
+        assert_eq!(io_bytes(&mixed, "rbytes"), Some(100));
+        assert_eq!(io_bytes("8:0 rbytes=100", "wbytes"), None);
+        assert_eq!(io_bytes("8:0 wbytes=unknown", "wbytes"), None);
+        assert_eq!(io_bytes("bad", "wbytes"), None);
+        assert_eq!(
+            io_bytes("8:0 wbytes=18446744073709551615\n8:1 wbytes=1", "wbytes"),
+            None
+        );
     }
 
     #[test]
