@@ -79,7 +79,7 @@ pub(crate) fn create(
     if let Some(values) = s.get("labels") {
         for (key, v) in map(values)? {
             if key.starts_with("sh.roka.") || key.starts_with("com.docker.compose.") {
-                return Err(format!("reserved label '{key}'"));
+                return Err(format!("reserved label '{key}'").into());
             }
             service.labels.push((key.clone(), scalar(v)?));
         }
@@ -127,10 +127,8 @@ pub(crate) fn create(
         {
             return Err("only loopback port publications are supported".into());
         }
-        let parse = |v: &Value| {
-            scalar(v)?
-                .parse::<u16>()
-                .map_err(|_| "invalid port".to_string())
+        let parse = |v: &Value| -> Result<u16> {
+            scalar(v)?.parse::<u16>().map_err(|_| "invalid port".into())
         };
         let host = port
             .get("published")
@@ -168,7 +166,7 @@ pub(crate) fn create(
                         .ok_or("anonymous volumes are unsupported")?,
                 )?;
                 if model["volumes"].get(source).is_none() {
-                    return Err(format!("undefined volume '{source}'"));
+                    return Err(format!("undefined volume '{source}'").into());
                 }
                 service.volume_project = Some(scope.clone());
                 Mount::Volume {
@@ -268,11 +266,11 @@ pub(crate) fn create(
                         .then(|| read(&project.directory.join(path)))
                         .transpose()?
                 }
-                _ => return Err(format!("expected one source for {kind}.{key}")),
+                _ => return Err(format!("expected one source for {kind}.{key}").into()),
             };
             let path = text(&mount["target"])?;
             target(path)?;
-            let owner = |key: &str| {
+            let owner = |key: &str| -> Result<u32> {
                 mount
                     .get(key)
                     .map(scalar)
@@ -280,7 +278,7 @@ pub(crate) fn create(
                     .as_deref()
                     .unwrap_or("0")
                     .parse::<u32>()
-                    .map_err(|_| "invalid secret mount permissions".to_string())
+                    .map_err(|_| "invalid secret mount permissions".into())
             };
             let uid = owner("uid")?;
             let gid = owner("gid")?;
@@ -333,7 +331,7 @@ fn parse_duration(value: &Value, field: &str) -> Result<Duration> {
     value
         .as_str()
         .and_then(roka_oci::service::parse_duration)
-        .ok_or_else(|| format!("Invalid Compose {field} duration"))
+        .ok_or_else(|| format!("Invalid Compose {field} duration").into())
 }
 
 // YAML has already decoded numeric modes. Quoted modes are still octal text.
@@ -456,9 +454,7 @@ fn options(s: &Value, service: &mut Service) -> Result<()> {
         if let Some(v) = s.get(key)
             && v.as_bool().ok_or("Expected a boolean Compose option")?
         {
-            return Err(format!(
-                "Compose {key} is unsupported for detached applications"
-            ));
+            return Err(format!("Compose {key} is unsupported for detached applications").into());
         }
     }
     service.read_only = flag(s, "read_only")?;

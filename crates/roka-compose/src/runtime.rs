@@ -21,6 +21,16 @@ use tokio::time::Instant;
 const SLOT: &str = "com.docker.compose.container-number";
 const HASH: &str = "com.docker.compose.config-hash";
 
+/// Options for [`Plan::down`]. By default, keep volumes and unrelated tasks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DownOptions {
+    pub remove_volumes: bool,
+    pub remove_orphans: bool,
+    /// Override the service stop grace period.
+    pub timeout: Option<Duration>,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct UpOptions {
     pub build: BuildMode,
     pub force_recreate: bool,
@@ -105,16 +115,19 @@ impl Container {
         })
     }
 
-    async fn stop(&self, timeout: Option<u64>) -> Result<()> {
+    async fn stop(&self, timeout: Option<Duration>) -> Result<()> {
         if matches!(self.state.as_str(), "running" | "restarting") {
-            client::stop(&self.id, timeout.unwrap_or(self.grace)).await?;
+            let grace = timeout.map_or(self.grace, |d| {
+                d.as_secs().saturating_add(u64::from(d.subsec_nanos() != 0))
+            });
+            client::stop(&self.id, grace).await?;
         }
         Ok(())
     }
 
-    async fn remove(&self, timeout: Option<u64>) -> Result<()> {
+    async fn remove(&self, timeout: Option<Duration>) -> Result<()> {
         self.stop(timeout).await?;
-        client::remove_stopped(&self.id).await
+        client::remove_stopped(&self.id).await.map_err(Into::into)
     }
 }
 
@@ -197,9 +210,9 @@ impl PlannedService {
                 _ if self.pull_policy == "never" => {
                     Err("missing local image with pull_policy: never".into())
                 }
-                _ => Err(e),
+                _ => Err(e.into()),
             },
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         }
     }
 }
@@ -277,10 +290,7 @@ impl Plan {
                 && Platform::parse(platform).map_err(|e| e.to_string())?.arch
                     != Platform::host().arch
             {
-                return Err(format!(
-                    "{} requires non-native platform {platform}",
-                    s.name
-                ));
+                return Err(format!("{} requires non-native platform {platform}", s.name).into());
             }
             s.reference().map_err(|e| format!("{}: {e}", s.name))?;
             for index in 1..=s.replicas {
@@ -290,7 +300,7 @@ impl Plan {
                 roka_oci::spec::Spec::try_from(req.clone())
                     .map_err(|e| format!("{}: {e}", s.name))?;
                 if desired.insert((s.name.clone(), index), req).is_some() {
-                    return Err(format!("duplicate service '{}'", s.name));
+                    return Err(format!("duplicate service '{}'", s.name).into());
                 }
             }
         }
@@ -396,7 +406,7 @@ impl Plan {
     }
 
     /// Stop in reverse dependency order. Task records and volumes survive.
-    pub async fn stop(&self, timeout: Option<u64>) -> Result<()> {
+    pub async fn stop(&self, timeout: Option<Duration>) -> Result<()> {
         let _lock = self.lock().await?;
         let list = self.ps().await?;
         for s in self.services.iter().rev() {
@@ -407,8 +417,17 @@ impl Plan {
         Ok(())
     }
 
-    /// Start existing tasks, optionally stopping running tasks first.
-    pub async fn start(&self, restart: bool, timeout: Option<u64>) -> Result<()> {
+    /// Start stopped containers in dependency order, leaving running tasks alone.
+    pub async fn start(&self) -> Result<()> {
+        self.start_existing(false, None).await
+    }
+
+    /// Stop and start each existing container in dependency order.
+    pub async fn restart(&self, timeout: Option<Duration>) -> Result<()> {
+        self.start_existing(true, timeout).await
+    }
+
+    async fn start_existing(&self, restart: bool, timeout: Option<Duration>) -> Result<()> {
         let _lock = self.lock().await?;
         let list = self.ps().await?;
         for s in &self.services {
@@ -426,10 +445,10 @@ impl Plan {
 
     /// Delete owned containers. Removing declared project volumes requires
     /// a full project plan, even with orphan removal.
-    pub async fn down(&self, volumes: bool, orphans: bool, timeout: Option<u64>) -> Result<()> {
+    pub async fn down(&self, options: DownOptions) -> Result<()> {
         // The volume declarations are project-wide. A volume belonging to an
         // unselected service can be idle and therefore removable on this host.
-        if volumes && !self.volumes.is_empty() {
+        if options.remove_volumes && !self.volumes.is_empty() {
             let selected: BTreeSet<_> = self.services.iter().map(|s| s.name.as_str()).collect();
             if self
                 .dependency_graph()
@@ -444,13 +463,13 @@ impl Plan {
         let mut list = containers(&self.name).await?;
         list.sort_by_key(|c| self.services.iter().position(|s| s.name == c.service));
         for item in list.iter().rev() {
-            if (orphans && !self.declared.contains(&item.service))
+            if (options.remove_orphans && !self.declared.contains(&item.service))
                 || self.services.iter().any(|s| s.name == item.service)
             {
-                item.remove(timeout).await?;
+                item.remove(options.timeout).await?;
             }
         }
-        if volumes {
+        if options.remove_volumes {
             let existing: BTreeSet<_> = client::volumes().await?.into_iter().collect();
             let prefix = format!("{}_", scope(&self.name));
             for volume in &self.volumes {
@@ -478,5 +497,5 @@ async fn reconcile(request: Service, previous: Option<Container>, force: bool) -
         }
         old.remove(None).await?;
     }
-    client::run(request).await
+    client::run(request).await.map_err(Into::into)
 }

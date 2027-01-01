@@ -5,7 +5,7 @@ use crate::{
     protocol::{self, Reply, Request},
     run_dir,
 };
-pub use observe::{Watch, health, probe_http, stats, wait_ready, watch};
+pub use observe::{Watch, health, probe_http, probe_tcp, stats, wait_ready, watch};
 use serde_json::Value;
 use std::{io, path::Path, time::Duration};
 use tokio::{
@@ -275,15 +275,6 @@ pub async fn remove_stopped(id: &str) -> Result<(), String> {
 pub async fn inspect(id: &str) -> Result<Value, String> {
     call(Request::Inspect(id.into())).await
 }
-/// Ask the runtime to connect to the container behind a published listener.
-pub async fn probe_tcp(id: &str, host_port: u16) -> Result<bool, String> {
-    call(Request::ProbeTcp {
-        id: id.into(),
-        host_port,
-    })
-    .await
-}
-
 pub async fn list(labels: &[String]) -> Result<Vec<Value>, String> {
     call(Request::List(labels.to_vec())).await
 }

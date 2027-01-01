@@ -3,6 +3,15 @@ use crate::{Project, Result, Value, flag, identifier, keys, map, text};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Which services to include when planning a subset of a project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// Launch only the named services. The caller handles external dependencies.
+    Exact,
+    /// Include all active transitive prerequisites in dependency order.
+    WithDependencies,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Condition {
@@ -112,7 +121,7 @@ impl DependencyGraph {
                     dependents.entry(target).or_default().push(name);
                     count += 1;
                 } else if dep.required {
-                    return Err(format!("services.{name}: undefined dependency '{target}'"));
+                    return Err(format!("services.{name}: undefined dependency '{target}'").into());
                 }
             }
             if count == 0 {
@@ -135,7 +144,7 @@ impl DependencyGraph {
         }
         if !pending.is_empty() {
             let names = pending.keys().map(|n| n.as_str()).collect::<Vec<_>>();
-            return Err(format!("dependency cycle involving {}", names.join(", ")));
+            return Err(format!("dependency cycle involving {}", names.join(", ")).into());
         }
         Ok(Self { order, edges })
     }
@@ -171,15 +180,16 @@ impl DependencyGraph {
 
     /// Select services in startup order, optionally including transitive dependencies.
     /// An empty selection always stays empty.
-    pub fn select(&self, names: &[String], include_dependencies: bool) -> Result<Vec<&str>> {
+    pub fn select(&self, names: &[impl AsRef<str>], selection: Selection) -> Result<Vec<&str>> {
         let mut selected = BTreeSet::new();
         for name in names {
+            let name = name.as_ref();
             if !self.edges.contains_key(name) {
-                return Err(format!("unknown service '{name}'"));
+                return Err(format!("unknown service '{name}'").into());
             }
-            selected.insert(name.as_str());
+            selected.insert(name);
         }
-        if include_dependencies {
+        if selection == Selection::WithDependencies {
             for name in self.order.iter().rev() {
                 if selected.contains(name.as_str()) {
                     selected.extend(self.edges[name].keys().map(String::as_str));

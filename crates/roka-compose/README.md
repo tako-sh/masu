@@ -113,7 +113,7 @@ Disable default features for an in-process parser with no engine, builder, daemo
 
 ```toml
 [dependencies]
-roka-compose = { path = "../roka/crates/roka-compose", default-features = false }
+roka-compose = { version = "0.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
 ```
 
@@ -147,7 +147,7 @@ Use `metadata.deserialize::<MyStack>()` for the whole document or `metadata.serv
 
 ### Inspect raw values and resolve a project
 
-Use `file.source()` for the original YAML, `file.value()` to borrow the parsed document or `file.into_value()` to take ownership. `project.metadata()` exposes the same typed API after merging, interpolation, profile selection and any edits. Resolution also works with default features disabled.
+For a single file with default settings, use `Project::load("compose.yaml")?`. Use `file.source()` for the original YAML, `file.value()` to borrow the parsed document or `file.into_value()` to take ownership. `project.metadata()` exposes the same typed API after merging, interpolation, profile selection and any edits. Resolution also works with default features disabled.
 
 ```rust
 use roka_compose::{ComposeFile, Options, extensions};
@@ -175,8 +175,10 @@ let host: Option<&str> = project.metadata().at("/services/web/x-routing/host")?;
 Consider `web` requiring `migrate` to complete successfully and `migrate` requiring `db` to be healthy. A scheduler can inspect both dependencies even on a machine assigned only `web`. The graph includes every active service, including services with no dependencies. It contains no environment values, images or mounted file contents.
 
 ```rust
+use roka_compose::Selection;
+
 let graph = project.dependency_graph()?;
-let local = graph.select(&["web".into()], false)?;
+let local = graph.select(&["web"], Selection::Exact)?;
 for (consumer, target, edge) in graph.external_dependencies(local) {
     println!("{consumer} needs {target} to satisfy {:?}", edge.condition);
 }
@@ -185,7 +187,7 @@ let migration_inputs = graph.dependencies("migrate").unwrap();
 
 This also works without the engine. Use `DependencyGraph::from_model(&model)` if your application already has a JSON model. That method reads the supplied services directly, before any further interpolation or profile filtering.
 
-With the engine enabled, `project.plan_for(&["web".into()], false)?` compiles just the assigned services. It skips mounted secrets and configs for other services. Pass `true` to include transitive dependencies. The scoped methods `plan_for`, `Plan::select` and `operation_plan` reject empty assignments. Use `project.plan()?` to launch the entire project.
+With the engine enabled, `project.plan_for(&["web"], Selection::Exact)?` compiles just the assigned services. It skips mounted secrets and configs for other services. Use `Selection::WithDependencies` to include transitive dependencies. The scoped methods `plan_for`, `Plan::select` and `operation_plan` reject empty assignments. Use `project.plan()?` to launch the entire project.
 
 Both `plan_for` and `Plan::select` retain the original graph. Read each service's dependency conditions and flags from `plan.dependency_graph().dependencies("web")`. The caller handles `plan.external_dependencies()` before calling `up`. Roka enforces dependency order and readiness between selected services. The CLI equivalent for an exact assignment is `roka compose up -d --no-deps web`.
 
@@ -211,8 +213,8 @@ async fn start(plan: &Plan) -> roka_compose::Result<()> {
 
 Use `plan.up_with_warnings(options, |warning| eprintln!("{warning}")).await?` to report skipped optional dependencies.
 
-For inspection, image operations and existing containers, `project.full_operation_plan()?` validates the entire project without reading mounted secret or config contents. Use `project.operation_plan(&["web".into()])?` for a specific service. An operation plan rejects `up`. The CLI uses this mode for `config`, `ps`, `stop` and `down`. It still needs the Compose files and project-level interpolation inputs.
+For inspection, image operations and existing containers, `project.full_operation_plan()?` validates the entire project without reading mounted secret or config contents. Use `project.operation_plan(&["web"])?` for a specific service. An operation plan rejects `up`. The CLI uses this mode for `config`, `ps`, `stop` and `down`. It still needs the Compose files and project-level interpolation inputs.
 
-On a partial plan, call `down(false, false, None)` to remove the selected containers. Volume deletion applies to the whole project and requires a full plan.
+Call `plan.down(DownOptions::default()).await?` to remove the selected containers and keep volumes. Set `remove_volumes: true` only on a full plan. The optional timeout overrides the service stop grace period and rounds up to whole seconds.
 
-The plan also provides `build`, `pull`, `ps`, `stop`, `start` and `down`. The CLI handles Mac VM transport. Parsing, resolution and plan inspection work on both platforms.
+Use `plan.service_mut("web")` to customize a selected request before launch. The plan also provides `build`, `pull`, `ps`, `stop`, `start`, `restart` and `down`. The CLI handles Mac VM transport. Parsing, resolution and plan inspection work on both platforms.

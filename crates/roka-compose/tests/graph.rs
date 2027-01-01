@@ -1,4 +1,4 @@
-use roka_compose::{ComposeFile, Condition, DependencyGraph, Options, Result};
+use roka_compose::{ComposeFile, Condition, DependencyGraph, Options, Result, Selection};
 use serde_json::json;
 
 #[test]
@@ -38,19 +38,23 @@ services:
     assert!(!api["debug"].required);
     assert!(graph.dependencies("debug").is_none());
     assert!(graph.dependencies("worker").unwrap().is_empty());
-    let selected = ["api".into(), "api".into(), "cache".into()];
+    let selected = ["api", "api", "cache"];
     assert_eq!(
-        graph.select(&selected, true)?,
+        graph.select(&selected, Selection::WithDependencies)?,
         ["cache", "db", "migrate", "api"]
     );
-    let local = graph.select(&selected, false)?;
+    let local = graph.select(&selected, Selection::Exact)?;
     assert_eq!(local, ["cache", "api"]);
     assert_eq!(
         graph.external_dependencies(local).collect::<Vec<_>>(),
         [("api", "migrate", &api["migrate"])]
     );
-    assert!(graph.select(&[], true)?.is_empty());
-    assert!(graph.select(&["debug".into()], false).is_err());
+    assert!(
+        graph
+            .select(&[] as &[&str], Selection::WithDependencies)?
+            .is_empty()
+    );
+    assert!(graph.select(&["debug"], Selection::Exact).is_err());
     assert!(
         !serde_json::to_string(&graph)
             .unwrap()
@@ -77,7 +81,7 @@ fn graph_handles_short_form_and_checks_remote_edges_before_selection() -> Result
     ] {
         model["services"]["db"]["depends_on"] = value;
         let error = DependencyGraph::from_model(&model).unwrap_err();
-        assert!(error.contains(expected), "{error}");
+        assert!(error.to_string().contains(expected), "{error}");
     }
     Ok(())
 }

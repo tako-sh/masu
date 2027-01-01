@@ -1,36 +1,79 @@
-use super::{Request, call, connect, error, protocol};
+use super::{Instance, InstanceError, Request, call_at, connect_at, protocol, run_dir};
 use crate::{
     observe::{Condition, Event, EventKind, ResourceStats, TaskHealth, TaskState},
     probe::HttpProbe,
 };
-use std::{collections::BTreeMap, time::Duration};
+use InstanceError::{ConditionFailed, ObservationLost, Rejected, Unavailable};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::{net::UnixStream, sync::mpsc, time::Instant};
 
 /// Current process and command health, keyed by exact task ID.
-pub async fn health(id: &str) -> Result<TaskHealth, String> {
-    let status: TaskHealth = call(Request::Health(id.into())).await?;
+pub async fn health(id: &str) -> Result<TaskHealth, InstanceError> {
+    health_at(&run_dir().join("control.sock"), id).await
+}
+
+async fn health_at(socket: &Path, id: &str) -> Result<TaskHealth, InstanceError> {
+    let status: TaskHealth = call_at(socket, Request::Health(id.into())).await?;
     if status.id != id {
-        return Err("unexpected health task ID".into());
+        return Err(ObservationLost("unexpected health task ID"));
     }
     Ok(status)
 }
 
+/// Ask the runtime to connect to the container behind a published listener.
+pub async fn probe_tcp(id: &str, host_port: u16) -> Result<bool, InstanceError> {
+    probe_at(&run_dir().join("control.sock"), id, host_port, None).await
+}
+
 /// Request one bounded probe of a running task's published endpoint.
-pub async fn probe_http(id: &str, host_port: u16, probe: HttpProbe) -> Result<bool, String> {
-    call(Request::ProbeHttp {
-        id: id.into(),
-        host_port,
-        probe: Box::new(probe),
-    })
-    .await
+pub async fn probe_http(id: &str, host_port: u16, probe: HttpProbe) -> Result<bool, InstanceError> {
+    probe_at(&run_dir().join("control.sock"), id, host_port, Some(probe)).await
+}
+
+async fn probe_at(
+    socket: &Path,
+    id: &str,
+    host_port: u16,
+    probe: Option<HttpProbe>,
+) -> Result<bool, InstanceError> {
+    let request = match probe {
+        Some(probe) => Request::ProbeHttp {
+            id: id.into(),
+            host_port,
+            probe: Box::new(probe),
+        },
+        None => Request::ProbeTcp {
+            id: id.into(),
+            host_port,
+        },
+    };
+    call_at(socket, request).await
 }
 
 /// Read cumulative counters for exact task IDs. Missing, stopped, or racing
 /// tasks are omitted. A missing metric is never reported as a measured zero.
-pub async fn stats(ids: &[String]) -> Result<BTreeMap<String, ResourceStats>, String> {
+pub async fn stats(
+    ids: &[impl AsRef<str>],
+) -> Result<BTreeMap<String, ResourceStats>, InstanceError> {
+    stats_at(&run_dir().join("control.sock"), ids).await
+}
+
+async fn stats_at(
+    socket: &Path,
+    ids: &[impl AsRef<str>],
+) -> Result<BTreeMap<String, ResourceStats>, InstanceError> {
     let mut result = BTreeMap::new();
     for chunk in ids.chunks(4096) {
-        let samples: BTreeMap<String, ResourceStats> = call(Request::Stats(chunk.to_vec())).await?;
+        let samples: BTreeMap<String, ResourceStats> = call_at(
+            socket,
+            Request::Stats(chunk.iter().map(|s| s.as_ref().to_owned()).collect()),
+        )
+        .await?;
         result.extend(samples);
     }
     Ok(result)
@@ -39,26 +82,35 @@ pub async fn stats(ids: &[String]) -> Result<BTreeMap<String, ResourceStats>, St
 /// A live, bounded stream. Removal ends it. On loss or lag, subscribe again
 /// and treat the new snapshot as a fresh observation, not proof of continuity.
 pub struct Watch {
+    path: PathBuf,
     current: TaskHealth,
-    events: mpsc::Receiver<Result<Event, String>>,
+    events: mpsc::Receiver<Result<Event, InstanceError>>,
 }
 
-pub async fn watch(id: &str) -> Result<Watch, String> {
+/// Subscribe to an exact task ID, starting with its current snapshot.
+pub async fn watch(id: &str) -> Result<Watch, InstanceError> {
+    watch_at(&run_dir().join("control.sock"), id).await
+}
+
+async fn watch_at(path: &Path, id: &str) -> Result<Watch, InstanceError> {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let socket = connect(&Request::Watch(id.into())).await.map_err(error)?;
-        Watch::open(id, socket).await
+        let socket = connect_at(path, &Request::Watch(id.into()))
+            .await
+            .map_err(Unavailable)?;
+        Watch::open(path, id, socket).await
     })
     .await
-    .map_err(|_| "timed out subscribing to task")?
+    .map_err(|_| Unavailable(io::ErrorKind::TimedOut.into()))?
 }
 
 impl Watch {
-    async fn open(id: &str, mut socket: UnixStream) -> Result<Self, String> {
+    async fn open(path: &Path, id: &str, mut socket: UnixStream) -> Result<Self, InstanceError> {
         let first = protocol::receive::<Result<Event, String>>(&mut socket)
             .await
-            .map_err(error)??;
+            .map_err(Unavailable)?
+            .map_err(Rejected)?;
         if first.kind != EventKind::Snapshot || first.status.id != id {
-            return Err("invalid task snapshot".into());
+            return Err(ObservationLost("invalid task snapshot"));
         }
         let (tx, events) = mpsc::channel(16);
         let id = id.to_owned();
@@ -69,10 +121,10 @@ impl Watch {
                     _ = tx.closed() => return,
                     value = protocol::receive::<Result<Event, String>>(&mut socket) => value,
                 };
-                let next = frame.map_err(error).and_then(|reply| {
-                    let event = reply?;
+                let next = frame.map_err(Unavailable).and_then(|reply| {
+                    let event = reply.map_err(Rejected)?;
                     if event.status.id != id || event.kind == EventKind::Snapshot {
-                        return Err("unexpected task event".into());
+                        return Err(ObservationLost("unexpected task event"));
                     }
                     Ok(event)
                 });
@@ -90,6 +142,7 @@ impl Watch {
             }
         });
         Ok(Self {
+            path: path.to_owned(),
             current: first.status,
             events,
         })
@@ -100,7 +153,7 @@ impl Watch {
         &self.current
     }
 
-    pub async fn next_event(&mut self) -> Result<Option<Event>, String> {
+    pub async fn next_event(&mut self) -> Result<Option<Event>, InstanceError> {
         if self.current.state == TaskState::Removed {
             return Ok(None);
         }
@@ -108,7 +161,7 @@ impl Watch {
             .events
             .recv()
             .await
-            .ok_or("task event stream closed")??;
+            .ok_or(ObservationLost("task event stream closed"))??;
         self.current = event.status.clone();
         Ok(Some(event))
     }
@@ -120,10 +173,10 @@ impl Watch {
         condition: Condition,
         stable_for: Duration,
         timeout: Duration,
-    ) -> Result<TaskHealth, String> {
+    ) -> Result<TaskHealth, InstanceError> {
         tokio::time::timeout(timeout, self.wait_until(condition, stable_for))
             .await
-            .map_err(|_| "timed out waiting for readiness")?
+            .map_err(|_| Unavailable(io::ErrorKind::TimedOut.into()))?
     }
 
     /// Wait without a per-task timeout, retaining the subscription for further
@@ -132,26 +185,34 @@ impl Watch {
         &mut self,
         condition: Condition,
         stable_for: Duration,
-    ) -> Result<TaskHealth, String> {
+    ) -> Result<TaskHealth, InstanceError> {
         let mut process = None;
         let mut deadline = None;
         loop {
             if self.current.state == TaskState::Running {
-                let initial = process.get_or_insert_with(|| self.current.clone());
-                if !initial.same_process(&self.current) {
-                    return Err("task restarted while waiting for readiness".into());
-                }
+                process.get_or_insert_with(|| self.current.clone());
             }
-            let event = if condition.satisfied(&self.current)? {
+            if process
+                .as_ref()
+                .is_some_and(|first| !first.same_process(&self.current))
+            {
+                return Err(ObservationLost(
+                    "task restarted while waiting for readiness",
+                ));
+            }
+            let event = if condition
+                .satisfied(&self.current)
+                .map_err(ConditionFailed)?
+            {
                 if stable_for.is_zero() {
                     return Ok(self.current.clone());
                 }
                 let end = match deadline {
                     Some(end) => end,
                     None => {
-                        let end = Instant::now()
-                            .checked_add(stable_for)
-                            .ok_or("invalid stability duration")?;
+                        let end = Instant::now().checked_add(stable_for).ok_or_else(|| {
+                            InstanceError::InvalidInput("invalid stability duration".into())
+                        })?;
                         deadline = Some(end);
                         end
                     }
@@ -160,23 +221,25 @@ impl Watch {
                     biased;
                     change = self.next_event() => change?,
                     _ = tokio::time::sleep_until(end) => {
-                        let latest = health(&self.current.id).await?;
+                        let latest = health_at(&self.path, &self.current.id).await?;
                         if !latest.same_process(&self.current) {
-                            return Err("task restarted during stability window".into());
+                            return Err(ObservationLost("task restarted during stability window"));
                         }
-                        if condition.satisfied(&latest)? {
+                        if condition.satisfied(&latest).map_err(ConditionFailed)? {
                             return Ok(latest);
                         }
-                        return Err("task lost readiness".into());
+                        return Err(ObservationLost("task lost readiness"));
                     }
                 }
             } else {
                 self.next_event().await?
             };
-            match event.ok_or("task removed")?.kind {
-                EventKind::StartFailed => return Err("task failed to start".into()),
+            match event.ok_or(ObservationLost("task removed"))?.kind {
+                EventKind::StartFailed => return Err(ObservationLost("task failed to start")),
                 EventKind::Restarting if process.is_some() => {
-                    return Err("task restarted while waiting for readiness".into());
+                    return Err(ObservationLost(
+                        "task restarted while waiting for readiness",
+                    ));
                 }
                 _ => {}
             }
@@ -190,15 +253,78 @@ pub async fn wait_ready(
     condition: Condition,
     stable_for: Duration,
     timeout: Duration,
-) -> Result<TaskHealth, String> {
+) -> Result<TaskHealth, InstanceError> {
+    wait_ready_at(
+        &run_dir().join("control.sock"),
+        id,
+        condition,
+        stable_for,
+        timeout,
+    )
+    .await
+}
+
+async fn wait_ready_at(
+    path: &Path,
+    id: &str,
+    condition: Condition,
+    stable_for: Duration,
+    timeout: Duration,
+) -> Result<TaskHealth, InstanceError> {
     tokio::time::timeout(timeout, async {
-        watch(id)
+        watch_at(path, id)
             .await?
-            .wait_for(condition, stable_for, timeout)
+            .wait_until(condition, stable_for)
             .await
     })
     .await
-    .map_err(|_| "timed out waiting for readiness")?
+    .map_err(|_| Unavailable(io::ErrorKind::TimedOut.into()))?
+}
+
+impl Instance {
+    /// Read the current process and health status for an exact task ID.
+    pub async fn health(&self, id: &str) -> Result<TaskHealth, InstanceError> {
+        health_at(&self.socket, id).await
+    }
+
+    /// Subscribe to this supervisor's snapshot and subsequent lifecycle events.
+    pub async fn watch(&self, id: &str) -> Result<Watch, InstanceError> {
+        watch_at(&self.socket, id).await
+    }
+
+    /// Wait for a continuous readiness condition on this supervisor.
+    pub async fn wait_ready(
+        &self,
+        id: &str,
+        condition: Condition,
+        stable_for: Duration,
+        timeout: Duration,
+    ) -> Result<TaskHealth, InstanceError> {
+        wait_ready_at(&self.socket, id, condition, stable_for, timeout).await
+    }
+
+    /// Read resource counters for running tasks on this supervisor.
+    pub async fn stats(
+        &self,
+        ids: &[impl AsRef<str>],
+    ) -> Result<BTreeMap<String, ResourceStats>, InstanceError> {
+        stats_at(&self.socket, ids).await
+    }
+
+    /// Connect once to the container behind a published listener.
+    pub async fn probe_tcp(&self, id: &str, host_port: u16) -> Result<bool, InstanceError> {
+        probe_at(&self.socket, id, host_port, None).await
+    }
+
+    /// Request one bounded HTTP probe through this supervisor.
+    pub async fn probe_http(
+        &self,
+        id: &str,
+        host_port: u16,
+        probe: HttpProbe,
+    ) -> Result<bool, InstanceError> {
+        probe_at(&self.socket, id, host_port, Some(probe)).await
+    }
 }
 
 #[cfg(test)]
@@ -227,7 +353,9 @@ mod tests {
                 .await
                 .unwrap();
         }
-        Watch::open("task", client).await.unwrap()
+        Watch::open(Path::new("/unused"), "task", client)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -280,7 +408,10 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert!(!error.contains("timed out"), "{error}");
+            assert!(
+                !matches!(error, Unavailable(ref e) if e.kind() == io::ErrorKind::TimedOut),
+                "{error}"
+            );
         }
     }
 
@@ -318,7 +449,7 @@ mod tests {
             .wait_for(Condition::Started, Duration::ZERO, Duration::from_secs(1))
             .await
             .unwrap_err();
-        assert_eq!(err, "task failed to start");
+        assert!(matches!(err, ObservationLost("task failed to start")));
     }
 
     #[test]

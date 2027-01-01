@@ -26,66 +26,26 @@ roka run --rm -p 8080:80 app
 
 For a project with a Compose file, run `roka compose up -d --build --wait`. See the [Compose guide and Rust API](crates/roka-compose/README.md) for supported settings and examples.
 
-## Standalone containers on different hosts
+## Embed in Rust
 
-The Rust API can attach a standalone service to a local bridge and a controller's
-private gateway. Compose is optional.
+Use [roka-compose](https://docs.rs/roka-compose) to read Compose files, [roka-builder](https://docs.rs/roka-builder) to build images, and [roka-oci](https://docs.rs/roka-oci) to run and monitor containers. The libraries work without the Roka CLI.
+
+To start a project and wait for readiness on Linux, add `roka-compose = "0.2"` and Tokio with the `full` feature. The local Roka supervisor must be running.
 
 ```rust
-use roka_oci::service::{Network, Service};
+use roka_compose::{Project, UpOptions};
 
-let mut web = Service::new("example/web", Some("web"));
-web.networks = vec![
-    Network::named("apps".into()),
-    Network::native("services".into(), "00112233445566778899aabbccddeeff".into()),
-];
+#[tokio::main]
+async fn main() -> roka_compose::Result<()> {
+    let project = Project::load("compose.yaml")?;
+    let plan = project.plan()?;
+    let options = UpOptions { wait: true, ..Default::default() };
+    for container in plan.up(options).await? {
+        println!("{} is {}", container.name, container.state);
+    }
+    Ok(())
+}
 ```
-
-Use a stable 32-character lowercase hex gateway ID. The controller must run a
-relay on each host before launch. Use `roka_oci::network::native_relay_name`,
-`native_bridge_name` and `native_gateway` to locate the socket, bridge and
-gateway address. Local aliases stay on the named bridge. Its resolver forwards
-other lookups to the gateway. For `web` to reach `db:5432`, the controller
-must resolve `db` and route port 5432 to the remote database over a working
-cross-host connection. A network name alone creates no tunnel.
-
-## Health, events and resources
-
-```sh
-roka health web         # current task state, health, start time and restart count
-roka events web         # initial snapshot and live changes as JSON lines
-roka stats web worker   # one JSON sample keyed by task ID
-roka stats              # sample all running tasks
-```
-
-The [Rust client](crates/roka-oci/src/observe.rs) uses the supervisor socket directly.
-Use a full task ID to keep tracking the same container when names are reused.
-`client::health` reads the command health check. `client::probe_tcp` and
-`client::probe_http` test the target behind a published port once. HTTP probes
-support HEAD or GET, status policies and an optional echoed request header.
-Roka keeps these requests out of task records and events.
-
-Roka normally schedules the first command check within one second. An image
-can specify its own start interval during its start period. Early successes
-count immediately. While starting, failures only count when the probe began
-after both the first regular interval and the start period. After success,
-checks use the regular interval. Allow time for app startup, probe execution
-and any retries when setting a wait deadline.
-
-`client::watch` returns the snapshot and a bounded stream of changes. Removal
-ends the stream. A lost connection or a slow consumer can cause a gap. Subscribe
-again for a fresh snapshot. `wait_for` can require a stable interval and fails
-on a gap or restart. `Ready` accepts running tasks without checks, `Healthy`
-requires a passing check, and `Completed` requires a zero exit code.
-
-`client::stats` reports cumulative CPU time, block I/O, network bytes and OOM
-kills, plus current memory, its limit and process count. Sample twice and use
-`cpu_millis_since` to get average CPU use in millicores. One core is 1000.
-Compare samples for the same task ID, start time and restart count. Block I/O
-requires a delegated `io` controller. Network counts exclude loopback and reset
-on restart, even when the container keeps its IP address. An unavailable
-counter or restart baseline yields null, as does an unbounded memory limit. Stopped or missing
-tasks are omitted. Use the matching client and supervisor together (protocol 3).
 
 ## Features
 

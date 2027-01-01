@@ -1,5 +1,5 @@
 use super::{Action, Compose, Result};
-use roka_compose::{Container, Plan, UpOptions};
+use roka_compose::{Container, DownOptions, Plan, UpOptions};
 use roka_oci::client;
 use std::time::Duration;
 use tokio::{
@@ -64,10 +64,17 @@ pub(crate) async fn run(
             volumes,
             remove_orphans,
             timeout,
-        } => plan.down(volumes, remove_orphans, timeout).await?,
-        Action::Start { .. } => plan.start(false, None).await?,
-        Action::Stop { timeout, .. } => plan.stop(timeout).await?,
-        Action::Restart { timeout, .. } => plan.start(true, timeout).await?,
+        } => {
+            plan.down(DownOptions {
+                remove_volumes: volumes,
+                remove_orphans,
+                timeout: timeout.map(Duration::from_secs),
+            })
+            .await?
+        }
+        Action::Start { .. } => plan.start().await?,
+        Action::Stop { timeout, .. } => plan.stop(timeout.map(Duration::from_secs)).await?,
+        Action::Restart { timeout, .. } => plan.restart(timeout.map(Duration::from_secs)).await?,
         Action::Ps {
             all, quiet, format, ..
         } => {

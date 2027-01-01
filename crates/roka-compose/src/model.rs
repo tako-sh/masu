@@ -30,7 +30,7 @@ pub struct ComposeFile {
 impl ComposeFile {
     pub fn read(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        Self::parse(read(path)?).map_err(|e| format!("{}: {e}", path.display()))
+        Self::parse(read(path)?).map_err(|e| format!("{}: {e}", path.display()).into())
     }
 
     pub fn parse(source: impl Into<String>) -> Result<Self> {
@@ -142,6 +142,18 @@ pub struct Project {
 }
 
 impl Project {
+    /// Read a Compose file and resolve its paths relative to its parent directory.
+    /// Use [`Options::resolve`] to supply variables, profiles or multiple files.
+    pub fn load(path: impl AsRef<Path>) -> Result<Project> {
+        let path = path.as_ref();
+        Options::new(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )
+        .resolve(&[ComposeFile::read(path)?])
+    }
+
     pub fn name(&self) -> Result<&str> {
         text(&self.model["name"])
     }
@@ -154,15 +166,19 @@ impl Project {
     }
     #[cfg(feature = "engine")]
     pub fn plan(&self) -> Result<crate::Plan> {
-        crate::Plan::new(self, None, true)
+        crate::Plan::new::<&str>(self, None, true)
     }
 
-    /// Compile just this machine's services. With include_dependencies set to
-    /// false the caller is responsible for satisfying external prerequisites.
+    /// Compile just this machine's services. With [`crate::Selection::Exact`]
+    /// the caller is responsible for satisfying external prerequisites.
     /// Empty assignments are rejected so they can never start the whole project.
     #[cfg(feature = "engine")]
-    pub fn plan_for(&self, names: &[String], include_dependencies: bool) -> Result<crate::Plan> {
-        crate::Plan::new(self, Some((names, include_dependencies)), true)
+    pub fn plan_for(
+        &self,
+        names: &[impl AsRef<str>],
+        selection: crate::Selection,
+    ) -> Result<crate::Plan> {
+        crate::Plan::new(self, Some((names, selection)), true)
     }
 
     /// Validate the model for configuration, image and existing-container
@@ -170,14 +186,14 @@ impl Project {
     /// Reject empty assignments. Use full_operation_plan for the entire project.
     /// This plan cannot be used with up.
     #[cfg(feature = "engine")]
-    pub fn operation_plan(&self, names: &[String]) -> Result<crate::Plan> {
-        crate::Plan::new(self, Some((names, false)), false)
+    pub fn operation_plan(&self, names: &[impl AsRef<str>]) -> Result<crate::Plan> {
+        crate::Plan::new(self, Some((names, crate::Selection::Exact)), false)
     }
 
     /// Explicitly target every active service for non-launch operations.
     #[cfg(feature = "engine")]
     pub fn full_operation_plan(&self) -> Result<crate::Plan> {
-        crate::Plan::new(self, None, false)
+        crate::Plan::new::<&str>(self, None, false)
     }
 
     pub fn yaml(&self) -> Result<String> {
@@ -205,17 +221,6 @@ impl Options {
             environment: Environment::new(),
             profiles: vec![],
         }
-    }
-
-    /// Read a single file relative to its parent directory.
-    pub fn load(path: impl AsRef<Path>) -> Result<Project> {
-        let path = path.as_ref();
-        Self::new(
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )
-        .resolve(&[ComposeFile::read(path)?])
     }
 
     /// Resolve all active services, including their environment files.

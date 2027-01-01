@@ -1,16 +1,47 @@
 //! Runtime observations for a single task or a group of exact task IDs.
+//! Use the methods on [`crate::client::Instance`] for a specific supervisor.
+//! Its watches keep using the same socket throughout a stability window.
+//!
+//! The [Rust client](crate::client) uses the supervisor socket directly.
+//! Use a full task ID to keep tracking the same container when names are reused.
+//! `client::health` reads the command health check. `client::probe_tcp` and
+//! `client::probe_http` test the target behind a published port once. HTTP probes
+//! support HEAD or GET, status policies and an optional echoed request header.
+//! Roka keeps these requests out of task records and events.
+//!
+//! Roka normally schedules the first command check within one second. An image
+//! can specify its own start interval during its start period. Early successes
+//! count immediately. While starting, failures only count when the probe began
+//! after both the first regular interval and the start period. After success,
+//! checks use the regular interval. Allow time for app startup, probe execution
+//! and any retries when setting a wait deadline.
+//!
+//! `client::watch` returns the snapshot and a bounded stream of changes. Removal
+//! ends the stream. A lost connection or a slow consumer can cause a gap. Subscribe
+//! again for a fresh snapshot. `wait_for` can require a stable interval and fails
+//! on a gap or restart. `Ready` accepts running tasks without checks, `Healthy`
+//! requires a passing check, and `Completed` requires a zero exit code.
+//!
+//! `client::stats` reports cumulative CPU time, block I/O, network bytes and OOM
+//! kills, plus current memory, its limit and process count. Sample twice and use
+//! `cpu_millis_since` to get average CPU use in millicores. One core is 1000.
+//! Compare samples for the same task ID, start time and restart count. Block I/O
+//! requires a delegated `io` controller. Network counts exclude loopback and reset
+//! on restart, even when the container keeps its IP address. An unavailable
+//! counter or restart baseline yields `None`, as does an unbounded memory limit. Stopped or missing
+//! tasks are omitted. Use the matching client and supervisor together (protocol 3).
 //! Snapshots and events omit environment variables, probe inputs and logs.
 //!
 //! ```no_run
 //! use roka_oci::{client, observe::Condition, probe::HttpProbe};
 //! use std::time::Duration;
 //!
-//! # async fn observe(id: &str, published_port: u16) -> Result<(), String> {
+//! # async fn observe(id: &str, published_port: u16) -> Result<(), client::InstanceError> {
 //! let status = client::wait_ready(
 //!     id, Condition::Ready, Duration::from_secs(2), Duration::from_secs(60)
 //! ).await?;
 //! let listening = client::probe_http(id, published_port, HttpProbe::default()).await?;
-//! let samples = client::stats(&[id.to_owned()]).await?;
+//! let samples = client::stats(&[id]).await?;
 //! let mut events = client::watch(id).await?;
 //! println!("{:?}", events.current());
 //! while let Some(event) = events.next_event().await? {

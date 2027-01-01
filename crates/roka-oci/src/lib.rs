@@ -1,4 +1,31 @@
 //! Roka's rootless OCI service and its local control protocol.
+//!
+//! Use [`client::Instance`] for a particular supervisor or [`client`] for the default one.
+//! See [`observe`] for health checks, events and resource usage.
+//!
+//! ## Routing between hosts
+//!
+//! The Rust API can attach a standalone service to a local bridge and a controller's
+//! private gateway. Compose is optional.
+//!
+//! ```rust
+//! use roka_oci::service::{Network, Service};
+//!
+//! let mut web = Service::new("example/web", Some("web"));
+//! web.networks = vec![
+//!     Network::named("apps".into()),
+//!     Network::native("services".into(), "00112233445566778899aabbccddeeff".into()),
+//! ];
+//! ```
+//!
+//! Use a stable 32-character lowercase hex gateway ID. The controller must run a
+//! relay on each host before launch. Use `roka_oci::network::native_relay_name`,
+//! `native_bridge_name` and `native_gateway` to locate the socket, bridge and
+//! gateway address. Local aliases stay on the named bridge. Its resolver forwards
+//! other lookups to the gateway. For `web` to reach `db:5432`, the controller
+//! must resolve `db` and route port 5432 to the remote database over a working
+//! cross-host connection. A network name alone creates no tunnel.
+//!
 use std::path::PathBuf;
 
 pub mod client;

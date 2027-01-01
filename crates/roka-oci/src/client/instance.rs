@@ -21,6 +21,10 @@ pub enum InstanceError {
     Incompatible(RuntimeInfo),
     /// The supervisor returned a final error reply.
     Rejected(String),
+    /// A task reached a terminal state for the requested readiness condition.
+    ConditionFailed(String),
+    /// A watch lost continuity, for instance because the task restarted.
+    ObservationLost(&'static str),
     /// The requested image was absent when calling [Instance::run].
     MissingTag,
     /// The endpoint or log is unavailable, or an observation failed.
@@ -43,7 +47,10 @@ impl InstanceError {
 impl fmt::Display for InstanceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidInput(message) | Self::Rejected(message) => f.write_str(message),
+            Self::InvalidInput(message)
+            | Self::Rejected(message)
+            | Self::ConditionFailed(message) => f.write_str(message),
+            Self::ObservationLost(message) => f.write_str(message),
             Self::MissingTag => f.write_str("image not found"),
             Self::Incompatible(info) => write!(
                 f,
@@ -86,7 +93,7 @@ pub enum ExitStatus {
 /// process state. Each operation opens its own same-user Unix socket.
 #[derive(Clone, Debug)]
 pub struct Instance {
-    socket: PathBuf,
+    pub(super) socket: PathBuf,
     data: PathBuf,
 }
 
@@ -327,6 +334,90 @@ mod tests {
     async fn concurrent_instances_keep_requests_and_logs_separate() {
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(exercise("left"), exercise("right"));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn observations_and_stability_checks_use_the_selected_supervisor() {
+        use crate::observe::{
+            Condition, Event, EventKind, Health, ResourceStats, TaskHealth, TaskState,
+        };
+        use crate::probe::HttpProbe;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let status = TaskHealth {
+            id: "web".into(),
+            state: TaskState::Running,
+            health: Health::Healthy,
+            started_at: 42,
+            restart_count: 0,
+            exit_code: None,
+        };
+        let serve = async {
+            answer(&listener, |_| info(protocol::VERSION)).await;
+            for step in 0..4 {
+                answer(&listener, |request| match (step, request) {
+                    (0, Request::Health(id)) if id == "web" => json!(status),
+                    (1, Request::Stats(ids)) if ids == ["web"] => {
+                        json!({"web": ResourceStats { started_at: 42, ..Default::default() }})
+                    }
+                    (2, Request::ProbeTcp { id, host_port: 80 }) if id == "web" => json!(true),
+                    (
+                        3,
+                        Request::ProbeHttp {
+                            id, host_port: 80, ..
+                        },
+                    ) if id == "web" => json!(true),
+                    _ => panic!("unexpected observation at step {step}"),
+                })
+                .await;
+            }
+            let (mut subscription, _) = listener.accept().await.unwrap();
+            assert!(
+                matches!(protocol::receive(&mut subscription).await.unwrap(),
+                Request::Watch(id) if id == "web")
+            );
+            let snapshot = Event {
+                kind: EventKind::Snapshot,
+                status: status.clone(),
+            };
+            protocol::send(&mut subscription, &Reply::Ok(json!(snapshot)))
+                .await
+                .unwrap();
+            // The stability window must end with a fresh read from this same socket.
+            answer(&listener, |request| {
+                assert!(matches!(request, Request::Health(id) if id == "web"));
+                json!(status)
+            })
+            .await;
+        };
+        let observe = async {
+            let client = Instance::connect(&socket, dir.path()).await.unwrap();
+            assert_eq!(client.health("web").await.unwrap(), status);
+            assert_eq!(client.stats(&["web"]).await.unwrap()["web"].started_at, 42);
+            assert!(client.probe_tcp("web", 80).await.unwrap());
+            assert!(
+                client
+                    .probe_http("web", 80, HttpProbe::default())
+                    .await
+                    .unwrap()
+            );
+            let ready = client
+                .wait_ready(
+                    "web",
+                    Condition::Healthy,
+                    Duration::from_millis(1),
+                    Duration::from_secs(3),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ready, status);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, observe)
         })
         .await
         .unwrap();

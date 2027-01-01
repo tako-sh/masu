@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 /// let routes = file.metadata().service_extensions::<Route>("x-router")?;
 /// assert_eq!(routes["web"].host, "shop.test");
 /// assert!(!routes.contains_key("cache"));
-/// # Ok::<(), String>(())
+/// # Ok::<(), roka_compose::Error>(())
 /// ```
 #[derive(Clone, Copy)]
 pub struct Metadata<'a> {
@@ -100,6 +100,6 @@ fn decode<'a, T: Deserialize<'a>>(value: &'a Value, prefix: &str) -> Result<T> {
             (_, field) if field.starts_with('[') => format!("{prefix}{field}"),
             _ => format!("{prefix}.{path}"),
         };
-        format!("invalid Compose metadata at {location}")
+        format!("invalid Compose metadata at {location}").into()
     })
 }

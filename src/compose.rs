@@ -2,7 +2,7 @@
 //! or extension map to the Linux VM.
 use crate::Result;
 use clap::{Args, Subcommand};
-use roka_compose::{ComposeFile, Environment, Options, Plan, read_env_file};
+use roka_compose::{ComposeFile, Environment, Options, Plan, Selection, read_env_file};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -329,7 +329,14 @@ impl Compose {
         } else if services.is_empty() {
             project.plan()?
         } else {
-            project.plan_for(services, deps)?
+            project.plan_for(
+                services,
+                if deps {
+                    Selection::WithDependencies
+                } else {
+                    Selection::Exact
+                },
+            )?
         };
         if let Action::Up {
             hostname,
@@ -342,9 +349,7 @@ impl Compose {
                     .split_once('=')
                     .ok_or("--hostname expects SERVICE=NAME")?;
                 let selected = plan
-                    .services
-                    .iter_mut()
-                    .find(|s| s.name == service)
+                    .service_mut(service)
                     .ok_or_else(|| format!("service '{service}' is not selected"))?;
                 selected.request.set_hostname(value.into())?;
             }

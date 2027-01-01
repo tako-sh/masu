@@ -1,8 +1,8 @@
 //! Compile a resolved document into project-scoped service requests.
 //! Extensions never participate in runtime fingerprints or ownership labels.
 use crate::{
-    Condition, Dependency, DependencyGraph, Environment, Project, Result, Value, flag, identifier,
-    keys, map, model::project_name, service, text,
+    Condition, Dependency, DependencyGraph, Environment, Project, Result, Selection, Value, flag,
+    identifier, keys, map, model::project_name, service, text,
 };
 use roka_oci::service::Service;
 use serde::{Deserialize, Serialize};
@@ -128,9 +128,9 @@ pub(crate) fn scope(project: &str) -> String {
 }
 
 impl Plan {
-    pub(crate) fn new(
+    pub(crate) fn new<S: AsRef<str>>(
         project: &Project,
-        selection: Option<(&[String], bool)>,
+        selection: Option<(&[S], Selection)>,
         launch: bool,
     ) -> Result<Self> {
         if selection.is_some_and(|(names, _)| names.is_empty()) {
@@ -162,7 +162,7 @@ impl Plan {
                     if let Some(driver) = spec.get("driver")
                         && driver != if kind == "volumes" { "local" } else { "bridge" }
                     {
-                        return Err(format!("unsupported {kind}.{key} driver"));
+                        return Err(format!("unsupported {kind}.{key} driver").into());
                     }
                     if kind == "volumes" {
                         volumes.push(format!("{}_{key}", scope(name)));
@@ -176,7 +176,7 @@ impl Plan {
         }
         let graph = project.dependency_graph()?;
         let selected = match selection {
-            Some((names, include_dependencies)) => graph.select(names, include_dependencies)?,
+            Some((names, mode)) => graph.select(names, mode)?,
             None => graph.order().iter().map(String::as_str).collect(),
         };
         // An incoming completion edge makes this a job even if its consumer
@@ -199,15 +199,15 @@ impl Plan {
             // In the Mac VM observe the exit of an ordinary non-restarting task.
             entry.request.job = entry.completion_required && cfg!(target_os = "linux");
             if entry.completion_required && entry.request.restart.is_some() {
-                return Err(format!("job {key} cannot restart"));
+                return Err(format!("job {key} cannot restart").into());
             }
             for index in 1..=entry.replicas {
                 if !names.insert(entry.container_name(name, index)) {
-                    return Err(format!("duplicate container name for {key}"));
+                    return Err(format!("duplicate container name for {key}").into());
                 }
                 for host in entry.request.ports.iter().filter_map(|p| p.host) {
                     if !published.insert(host) {
-                        return Err(format!("duplicate published port {host}"));
+                        return Err(format!("duplicate published port {host}").into());
                     }
                 }
             }
@@ -252,14 +252,25 @@ impl Plan {
                     return Err(format!(
                         "services.{}: depends_on.restart is unsupported",
                         service.name
-                    ));
+                    )
+                    .into());
                 }
                 if settings.required && service.replicas > 0 && replicas.get(dep) == Some(&0) {
-                    return Err(format!("dependency {dep} has no replicas"));
+                    return Err(format!("dependency {dep} has no replicas").into());
                 }
             }
         }
         Ok(())
+    }
+
+    /// Look up a selected service by Compose name.
+    pub fn service(&self, name: &str) -> Option<&PlannedService> {
+        self.services.iter().find(|s| s.name == name)
+    }
+
+    /// Customize a selected service, for example to attach a network before launch.
+    pub fn service_mut(&mut self, name: &str) -> Option<&mut PlannedService> {
+        self.services.iter_mut().find(|s| s.name == name)
     }
 
     /// Add a DNS name to one project network. Multi-network services must
@@ -271,18 +282,16 @@ impl Plan {
         alias: &str,
     ) -> Result<()> {
         identifier(alias).map_err(|_| "invalid network alias")?;
+        let network = network.map(|key| (key, format!("{}_{key}", scope(&self.name))));
         let request = &mut self
-            .services
-            .iter_mut()
-            .find(|s| s.name == service)
+            .service_mut(service)
             .ok_or_else(|| format!("service '{service}' is not selected"))?
             .request;
         let mut candidates = request
             .networks
             .iter_mut()
             .filter(|n| n.dns && n.native_id.is_none());
-        let attachment = if let Some(key) = network {
-            let name = format!("{}_{key}", scope(&self.name));
+        let attachment = if let Some((key, name)) = network {
             candidates
                 .find(|n| n.name == name)
                 .ok_or_else(|| format!("service '{service}' is not attached to network '{key}'"))?
@@ -291,7 +300,8 @@ impl Plan {
             if candidates.next().is_some() {
                 return Err(format!(
                     "service '{service}' has multiple networks, specify a network"
-                ));
+                )
+                .into());
             }
             first
         };
@@ -316,18 +326,14 @@ impl Plan {
     /// Narrow the executable services without changing the project graph.
     /// Empty selections are rejected. Use Project::plan_for to compile
     /// independent assignments without reading unselected secrets and configs.
-    pub fn select(&mut self, names: &[String], dependencies: bool) -> Result<()> {
+    pub fn select(&mut self, names: &[impl AsRef<str>], selection: Selection) -> Result<()> {
         if names.is_empty() {
             return Err("no services selected".into());
         }
-        let selected: BTreeSet<_> = self
-            .graph
-            .select(names, dependencies)?
-            .into_iter()
-            .collect();
+        let selected: BTreeSet<_> = self.graph.select(names, selection)?.into_iter().collect();
         let current: BTreeSet<_> = self.services.iter().map(|s| s.name.as_str()).collect();
         if let Some(name) = selected.difference(&current).next() {
-            return Err(format!("service '{name}' is outside this plan"));
+            return Err(format!("service '{name}' is outside this plan").into());
         }
         self.services.retain(|s| selected.contains(s.name.as_str()));
         Ok(())

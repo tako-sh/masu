@@ -111,7 +111,7 @@ fn bad_metadata_names_the_field_without_printing_its_value() {
     let meta = Metadata::new(&model);
     let error = meta.service_extensions::<Router>("x-router").unwrap_err();
     assert_eq!(
-        error,
+        error.to_string(),
         "invalid Compose metadata at services.api.x-router.hosts[1]"
     );
     assert!(meta.service_extensions::<Value>("image").is_err());

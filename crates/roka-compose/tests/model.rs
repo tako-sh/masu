@@ -1,6 +1,6 @@
 #![cfg(feature = "engine")]
 
-use roka_compose::{ComposeFile, Condition, Options, Plan, Result, extensions};
+use roka_compose::{ComposeFile, Condition, Options, Plan, Result, Selection, extensions};
 use roka_oci::service::Mount;
 use serde_json::json;
 
@@ -68,7 +68,14 @@ fn file_inspection_needs_neither_local_files_nor_runtime_support() -> Result<()>
     let file = ComposeFile::parse("services: {app: {image: demo, future_option: true}}")?;
     let project = Options::new("/app").resolve(&[file])?;
     assert_eq!(project.service("app").unwrap()["future_option"], true);
-    assert!(project.plan().err().unwrap().contains("future_option"));
+    assert!(
+        project
+            .plan()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("future_option")
+    );
     Ok(())
 }
 
@@ -161,7 +168,7 @@ networks: {backend: {internal: true}}
 "#,
     )?;
     assert_eq!(p.services.len(), 4);
-    p.select(&["api".into()], true)?;
+    p.select(&["api"], Selection::WithDependencies)?;
     assert_eq!(
         p.services
             .iter()
@@ -275,9 +282,9 @@ services:
 "#,
     )?])?;
     let graph = project.dependency_graph()?;
-    let local = ["api".into(), "cache".into()];
+    let local = ["api", "cache"];
     let mut plan = project.plan()?;
-    plan.select(&local, false)?;
+    plan.select(&local, Selection::Exact)?;
     let wire = serde_json::to_string(&plan).unwrap();
     assert!(!wire.contains("private-db-value"));
     assert!(!wire.contains("private-image"));
@@ -302,18 +309,17 @@ services:
         (external[0].0, external[0].1, external[0].2.condition),
         ("api", "migrate", Condition::Completed)
     );
-    let job = project.plan_for(&["migrate".into()], false)?;
+    let job = project.plan_for(&["migrate"], Selection::Exact)?;
     assert!(job.services[0].completion_required);
     assert_eq!(job.dependency_graph(), &graph);
-    let closure = project.plan_for(&["api".into()], true)?;
+    let closure = project.plan_for(&["api"], Selection::WithDependencies)?;
     assert_eq!(closure.services.len(), 4);
     assert_eq!(closure.external_dependencies().count(), 0);
-    assert!(project.plan_for(&[], false).is_err());
 
     project.model["secrets"] = json!({"password":{"environment":"NO_LOCAL_PASSWORD"}});
     project.model["services"]["db"]["secrets"] = json!([{"source":"password"}]);
     assert!(project.plan().is_err());
-    let compiled = project.plan_for(&local, false)?;
+    let compiled = project.plan_for(&local, Selection::Exact)?;
     assert_eq!(compiled.dependency_graph(), &graph);
     assert_eq!(serde_json::to_string(&compiled).unwrap(), wire);
     Ok(())
@@ -375,14 +381,18 @@ services:
   db: {image: postgres, env_file: unavailable.env}
 "#,
     )?])?;
-    let names = ["web".into()];
-    let plan = project.plan_for(&names, false)?;
+    let names = ["web"];
+    let plan = project.plan_for(&names, Selection::Exact)?;
     assert_eq!(plan.dependency_graph().order(), ["db", "web"]);
     let vars = &plan.services[0].request.env;
     assert!(vars.contains(&("URL".into(), "http://api.internal:8080".into())));
     assert!(vars.contains(&("COPY".into(), "shell".into())));
     assert_eq!(plan.external_dependencies().count(), 1);
-    assert!(project.plan_for(&names, true).is_err());
+    assert!(
+        project
+            .plan_for(&names, Selection::WithDependencies)
+            .is_err()
+    );
     assert!(project.plan().is_err());
     assert!(
         project
@@ -405,7 +415,7 @@ async fn a_serialized_operation_plan_cannot_bypass_missing_launch_inputs() -> Re
     let plan: Plan = serde_json::from_slice(&wire).unwrap();
     assert!(plan.services[0].request.secrets.is_empty());
     let error = plan.up(Default::default()).await.unwrap_err();
-    assert!(error.contains("operation plan"), "{error}");
+    assert!(error.to_string().contains("operation plan"), "{error}");
     Ok(())
 }
 
@@ -448,7 +458,7 @@ fn inactive_anonymous_volume_is_ignored_but_an_active_one_is_rejected() -> Resul
     assert_eq!(options.resolve(&files)?.plan()?.services.len(), 1);
     options.profiles.push("dev".into());
     let err = options.resolve(&files)?.plan().err().unwrap();
-    assert!(err.contains("anonymous volumes"), "{err}");
+    assert!(err.to_string().contains("anonymous volumes"), "{err}");
     Ok(())
 }
 
@@ -459,16 +469,22 @@ async fn partial_teardown_rejects_project_volume_deletion_before_contacting_the_
     let project = Options::new("/example").resolve(&[ComposeFile::parse(
         "services: {web: {image: web}, db: {image: pg, volumes: ['data:/db']}}\nvolumes: {data: {}}",
     )?])?;
-    let web = ["web".into()];
+    let web = ["web"];
     let mut selected = project.plan()?;
-    selected.select(&web, false)?;
+    selected.select(&web, Selection::Exact)?;
     for plan in [
         selected,
-        project.plan_for(&web, false)?,
+        project.plan_for(&web, Selection::Exact)?,
         project.operation_plan(&web)?,
     ] {
-        let error = plan.down(true, false, None).await.unwrap_err();
-        assert!(error.contains("full Compose plan"), "{error}");
+        let error = plan
+            .down(roka_compose::DownOptions {
+                remove_volumes: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("full Compose plan"), "{error}");
     }
     Ok(())
 }
@@ -478,13 +494,14 @@ fn empty_assignments_cannot_target_the_whole_project() -> Result<()> {
     let project = Options::new("/example").resolve(&[ComposeFile::parse(
         "services: {web: {image: demo}, db: {image: postgres}}",
     )?])?;
-    for deps in [false, true] {
-        assert!(project.plan_for(&[], deps).is_err());
-        assert!(project.plan()?.select(&[], deps).is_err());
+    let empty = Vec::<String>::new();
+    for deps in [Selection::Exact, Selection::WithDependencies] {
+        assert!(project.plan_for(&empty, deps).is_err());
+        assert!(project.plan()?.select(&empty, deps).is_err());
     }
-    assert!(project.operation_plan(&[]).is_err());
+    assert!(project.operation_plan(&empty).is_err());
     assert_eq!(project.full_operation_plan()?.services.len(), 2);
-    assert_eq!(project.operation_plan(&["web".into()])?.services.len(), 1);
+    assert_eq!(project.operation_plan(&["web"])?.services.len(), 1);
     Ok(())
 }
 
@@ -502,7 +519,7 @@ services:
     let wire = serde_json::to_value(&full).unwrap();
     assert!(wire["services"][1].get("dependencies").is_none());
     let mut selected: Plan = serde_json::from_value(wire).unwrap();
-    selected.select(&["web".into()], false)?;
+    selected.select(&["web"], Selection::Exact)?;
     let (_, name, edge) = selected.external_dependencies().next().unwrap();
     assert_eq!(name, "cache");
     assert!(!edge.required);
@@ -536,5 +553,42 @@ fn image_preparation_respects_scale_build_flags_and_explicit_policies() -> Resul
     web.pull_policy = "always".into();
     web.request.image = format!("sha256:{}", "f".repeat(64));
     assert_eq!(web.image_action(Missing), LocalOnly);
+    Ok(())
+}
+
+#[test]
+fn load_and_customize_the_selected_service_by_name()
+-> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("compose.yaml");
+    std::fs::write(root.path().join("web.env"), "PORT=8080")?;
+    std::fs::write(
+        &path,
+        "name: example
+services:
+  web: {image: web, env_file: web.env, depends_on: [db]}
+  db: {image: postgres}
+",
+    )?;
+    let project = roka_compose::Project::load(path)?;
+    let assigned = vec![String::from("web")];
+    let mut local = project.plan_for(&assigned, Selection::Exact)?;
+    assert!(local.service("db").is_none());
+    let web = local.service_mut("web").unwrap();
+    web.request.set_hostname("frontend".into())?;
+    assert_eq!(
+        local.service("web").unwrap().request.hostname.as_deref(),
+        Some("frontend")
+    );
+    assert_eq!(local.external_dependencies().next().unwrap().1, "db");
+    let all = project.plan_for(&["web"], Selection::WithDependencies)?;
+    assert!(all.service("db").is_some());
+    assert!(
+        all.service("web")
+            .unwrap()
+            .request
+            .env
+            .contains(&("PORT".into(), "8080".into()))
+    );
     Ok(())
 }

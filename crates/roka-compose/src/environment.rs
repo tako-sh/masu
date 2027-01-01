@@ -64,12 +64,14 @@ fn expand(mut input: &str, env: &Environment, depth: usize) -> Result<String> {
                 let op = suffix.strip_prefix(':').unwrap_or(suffix);
                 let set = value.is_some() && (!suffix.starts_with(':') || value != Some(""));
                 match op.as_bytes().first() {
-                    Some(b'?') if !set => return Err(format!("missing required variable {name}")),
+                    Some(b'?') if !set => {
+                        return Err(format!("missing required variable {name}").into());
+                    }
                     Some(b'-') if !set => out.push_str(&expand(&op[1..], env, depth + 1)?),
                     Some(b'+') if set => out.push_str(&expand(&op[1..], env, depth + 1)?),
                     Some(b'+') => {}
                     Some(b'-' | b'?') => out.push_str(value.unwrap_or_default()),
-                    _ => return Err(format!("invalid substitution for {name}")),
+                    _ => return Err(format!("invalid substitution for {name}").into()),
                 }
             }
             input = &body[end + 1..];
@@ -105,7 +107,7 @@ pub fn read_env_file(path: impl AsRef<Path>, env: &Environment) -> Result<Enviro
         let (key, value) = line.split_once('=').unwrap_or((line, ""));
         let key = key.trim();
         if key.is_empty() || key.contains(char::is_whitespace) {
-            return Err(invalid());
+            return Err(invalid().into());
         }
         let value = value.trim_start();
         let parsed = if let Some(quote @ ('\'' | '"')) = value.chars().next() {
@@ -117,7 +119,7 @@ pub fn read_env_file(path: impl AsRef<Path>, env: &Environment) -> Result<Enviro
                     if c == quote {
                         let tail = chars.as_str().trim_start();
                         if !tail.is_empty() && !tail.starts_with('#') {
-                            return Err(invalid());
+                            return Err(invalid().into());
                         }
                         break 'quoted;
                     }

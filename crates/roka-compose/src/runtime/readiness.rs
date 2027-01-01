@@ -19,16 +19,17 @@ pub(super) async fn optional_failure(
     tokio::time::timeout_at(deadline, async {
         for id in ids {
             let mut watch = client::watch(id).await?;
-            let initial = watch.current().clone();
-            if let Err(error) = watch.wait_until(condition, std::time::Duration::ZERO).await {
-                let status = watch.current();
-                if initial.same_process(status)
-                    && matches!(status.state, TaskState::Running | TaskState::Exited)
-                    && let Err(reason) = condition.satisfied(status)
+            match watch.wait_until(condition, std::time::Duration::ZERO).await {
+                Ok(_) => {}
+                Err(client::InstanceError::ConditionFailed(reason))
+                    if matches!(
+                        watch.current().state,
+                        TaskState::Running | TaskState::Exited
+                    ) =>
                 {
                     return Ok(Some(reason));
                 }
-                return Err(error);
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(None)
@@ -75,7 +76,7 @@ impl Plan {
             for (index, id) in ids.iter().enumerate() {
                 let slot = (service, index as u32 + 1);
                 if expected.insert(slot, (id.as_str(), condition)).is_some() {
-                    return Err(format!("duplicate replica for {service}"));
+                    return Err(format!("duplicate replica for {service}").into());
                 }
                 let service = service.to_owned();
                 let id = id.clone();
@@ -104,7 +105,7 @@ impl Plan {
                 };
                 let key = (service, task.number);
                 let Some((id, condition)) = expected.remove(&key) else {
-                    return Err(format!("unexpected replica {}", task.name));
+                    return Err(format!("unexpected replica {}", task.name).into());
                 };
                 let snapshot = &snapshots[id];
                 if task.id != id
@@ -115,13 +116,13 @@ impl Plan {
                     || (matches!(condition, Condition::Healthy | Condition::Ready)
                         && task.health != snapshot.health.as_inspect_str())
                 {
-                    return Err(format!("{} changed while waiting for readiness", task.name));
+                    return Err(format!("{} changed while waiting for readiness", task.name).into());
                 }
             }
             if let Some(((service, number), _)) = expected.first_key_value() {
-                return Err(format!(
-                    "{service} replica {number} disappeared during startup"
-                ));
+                return Err(
+                    format!("{service} replica {number} disappeared during startup").into(),
+                );
             }
             Ok(tasks)
         };
