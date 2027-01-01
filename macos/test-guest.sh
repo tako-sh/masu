@@ -51,9 +51,12 @@ else
     # during a build, a direct launch and a Compose launch. No registry
     # pull or emulator binary in the image can mask missing guest setup.
     grep '^flags: .*F' /proc/sys/fs/binfmt_misc/qemu-x86_64
-    as_user roka build --platform linux/amd64 /mnt/roka/amd64 -t x86-probe > /home/roka/x86-image-id
+    # Build output includes the RUN command's stdout before the final image ID.
+    x86_id=$(as_user roka build --platform linux/amd64 /mnt/roka/amd64 -t x86-probe | tail -n 1)
+    [[ $x86_id =~ ^sha256:[0-9a-f]{64}$ ]]
     as_user roka run --rm --platform linux/amd64 x86-probe | grep -Fx x86_64
-    if as_user roka run --rm --platform linux/arm64 "$(cat /home/roka/x86-image-id)"; then false; fi
+    if as_user roka run --rm --platform linux/arm64 "$x86_id" 2>/tmp/wrong-platform; then false; fi
+    grep -Fx 'roka: image ID does not match linux/arm64' /tmp/wrong-platform
     stack=(roka compose -p foreign -f /mnt/roka/amd64/compose.yaml)
     as_user "${stack[@]}" up -d --wait --wait-timeout 45
     as_user "${stack[@]}" exec -T x86 /arch | grep -Fx x86_64
