@@ -100,17 +100,28 @@ fn open_anchor(preflight: bool) -> Result<Anchor> {
     let parent = delegated_parent(&owner)?;
     let anchor = Anchor::with_parent(COMPACT, parent)?;
     let controllers = fs::read_to_string(anchor.parent.join("cgroup.controllers"))?;
-    let cpuset = controllers.split_whitespace().any(|c| c == "cpuset");
-    let enable = if cpuset {
+    enable_controllers(&controllers, |list| {
+        File::options()
+            .write(true)
+            .open(anchor.parent.join("cgroup.subtree_control"))?
+            .write_all(list.as_bytes())
+    })?;
+    Ok(anchor)
+}
+
+fn enable_controllers(controllers: &str, mut enable: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    let delegated = |name| controllers.split_whitespace().any(|c| c == name);
+    enable(if delegated("cpuset") {
         "+cpu +memory +pids +cpuset"
     } else {
         "+cpu +memory +pids"
-    };
-    File::options()
-        .write(true)
-        .open(anchor.parent.join("cgroup.subtree_control"))?
-        .write_all(enable.as_bytes())?;
-    Ok(anchor)
+    })?;
+    // Some hosts expose io but disallow activation. A missing optional
+    // metric must never prevent the required limits from being applied.
+    if delegated("io") {
+        let _ = enable("+io");
+    }
+    Ok(())
 }
 
 // Run before the control socket is published. This catches hosts whose
@@ -476,5 +487,30 @@ pub fn dispatch() -> Result<()> {
             Ok(())
         }
         _ => Err(Error::other("invalid supervisor request")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_is_requested_only_when_delegated_and_never_required() {
+        let mut writes = Vec::new();
+        enable_controllers("cpu memory pids cpuset io", |list| {
+            writes.push(list.to_owned());
+            if list == "+io" {
+                return Err(Error::other("denied"));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(writes, ["+cpu +memory +pids +cpuset", "+io"]);
+        enable_controllers("cpu memory pids", |list| {
+            assert_eq!(list, "+cpu +memory +pids");
+            Ok(())
+        })
+        .unwrap();
+        assert!(enable_controllers("io", |_| Err(Error::other("denied"))).is_err());
     }
 }

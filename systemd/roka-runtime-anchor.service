@@ -5,7 +5,7 @@ Description=Roka rootless user, mount and network namespaces
 Type=exec
 # Task leaves survive runtime and network restarts. The supervisor also
 # moves a pre-upgrade anchor into driver during its first preflight.
-Delegate=cpu memory pids cpuset
+Delegate=cpu memory pids cpuset io
 DelegateSubgroup=driver
 # newuidmap and newgidmap require their packaged set-ID privileges.
 NoNewPrivileges=no

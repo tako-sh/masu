@@ -47,6 +47,20 @@ else
         grep -F 'Non-authoritative answer' >/dev/null
     as_user roka build /mnt/roka/project -t probe > /home/roka/image-id
     as_user roka run --rm probe | grep -E '^[0-9]+$'
+    # Run even on hosts without vhost-vsock. Check the guest supervisor
+    # before the first 60s image interval elapses.
+    as_user roka run -d --name monitored probe /probe hold
+    deadline=$((SECONDS + 25))
+    until as_user roka health monitored | grep -F '"health":"healthy"' >/dev/null; do
+        if (( SECONDS >= deadline )); then false; fi
+        sleep 1
+    done
+    as_user roka stats monitored > /tmp/stats
+    grep -E '"memory_bytes":[1-9][0-9]*' /tmp/stats
+    grep -E '"write_bytes":[0-9]+' /tmp/stats
+    grep -E '"tx_bytes":[0-9]+' /tmp/stats
+    as_user roka stop -t 1 monitored
+    as_user roka rm monitored
     echo ROKA_SMOKE_OK
     if grep -q roka.test-vsock /proc/cmdline; then sleep 60; fi
 
@@ -76,7 +90,7 @@ printf 'FROM alpine:latest\nRUN apk add --no-cache ca-certificates >/dev/null\nC
 echo 'hello from the Mac' >share/alpine/hello
 gcc -Os -static -s -o share/project/probe ../benchmarks/probe.c
 cp "$(command -v busybox)" share/project/busybox
-printf 'FROM scratch\nCOPY probe /probe\nCOPY busybox /busybox\nCMD ["/probe"]\n' >share/project/Dockerfile
+printf 'FROM scratch\nCOPY probe /probe\nCOPY busybox /busybox\nHEALTHCHECK --interval=60s CMD ["/busybox", "true"]\nCMD ["/probe"]\n' >share/project/Dockerfile
 vsock=()
 if sudo modprobe vhost_vsock && test -e /dev/vhost-vsock; then
     # Only on a dedicated, disposable GitHub runner.

@@ -53,6 +53,37 @@ fn network(text: &str) -> Option<(u64, u64)> {
     })
 }
 
+// The private namespace survives a restart. Take the snapshot before
+// launching the replacement, including traffic during its initialization.
+// setns affects only this short-lived thread, never a runtime worker.
+pub(super) fn network_baseline(namespace: &Path) -> Option<(u64, u64)> {
+    use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
+    use std::os::fd::AsFd;
+    let net = fs::File::open(namespace).ok()?;
+    if net.metadata().ok()?.ino() == fs::metadata("/proc/self/ns/net").ok()?.ino() {
+        return None;
+    }
+    std::thread::Builder::new()
+        .spawn(move || {
+            move_into_link_name_space(net.as_fd(), Some(LinkNameSpaceType::Network)).ok()?;
+            network(&fs::read_to_string("/proc/thread-self/net/dev").ok()?)
+        })
+        .ok()?
+        .join()
+        .ok()?
+}
+
+fn network_since(
+    total: (u64, u64),
+    restarts: u64,
+    baseline: Option<(u64, u64)>,
+) -> Option<(u64, u64)> {
+    // A fresh lease starts at zero. If a restart snapshot was unavailable
+    // (including an old journal), never attribute prior traffic to this run.
+    let (rx, tx) = if restarts == 0 { (0, 0) } else { baseline? };
+    Some((total.0.checked_sub(rx)?, total.1.checked_sub(tx)?))
+}
+
 fn counters(path: &Path) -> ResourceStats {
     let read = |file: &str| fs::read_to_string(path.join(file)).ok();
     let value = |file| read(file)?.trim().parse().ok();
@@ -72,22 +103,26 @@ fn counters(path: &Path) -> ResourceStats {
 }
 
 fn sample(item: &Instance) -> Option<ResourceStats> {
+    let version = *item.lifecycle.borrow();
     let before = item.task.inspect();
     if !before.running || before.pid == 0 {
         return None;
     }
-    let version = *item.lifecycle.borrow();
     let proc = PathBuf::from(format!("/proc/{}", before.pid));
     let group = || scope(&fs::read_to_string(proc.join("cgroup")).ok()?, &item.id);
     let path = group()?;
     let mut stats = counters(&path);
+    let (restarts, baseline) = {
+        let state = item.monitor.lock().unwrap();
+        (state.restarts, state.network_baseline)
+    };
     // Never return the supervisor's own shared network counters.
     if let (Ok(own), Ok(peer)) = (
         fs::metadata("/proc/self/ns/net"),
         fs::metadata(proc.join("ns/net")),
     ) && own.ino() != peer.ino()
         && let Ok(text) = fs::read_to_string(proc.join("net/dev"))
-        && let Some((rx, tx)) = network(&text)
+        && let Some((rx, tx)) = network(&text).and_then(|n| network_since(n, restarts, baseline))
     {
         stats.rx_bytes = Some(rx);
         stats.tx_bytes = Some(tx);
@@ -96,7 +131,7 @@ fn sample(item: &Instance) -> Option<ResourceStats> {
         return None;
     }
     stats.started_at = before.started_at;
-    stats.restart_count = item.monitor.lock().unwrap().restarts;
+    stats.restart_count = restarts;
     let after = item.task.inspect();
     (after.running
         && before.pid == after.pid
@@ -149,9 +184,25 @@ mod tests {
     }
 
     #[test]
+    fn restarted_network_counts_only_new_traffic() {
+        let before = (120, 300);
+        assert_eq!(network_since(before, 0, None), Some(before));
+        assert_eq!(network_since(before, 1, Some(before)), Some((0, 0)));
+        assert_eq!(network_since((121, 305), 2, Some(before)), Some((1, 5)));
+        assert_eq!(network_since(before, 1, None), None);
+        assert_eq!(network_since((119, 305), 2, Some(before)), None);
+        assert_eq!(network_baseline(Path::new("/proc/self/ns/net")), None);
+    }
+
+    #[test]
     fn partial_counters_and_multi_device_totals() {
         let root = tempfile::tempdir().unwrap();
         let p = root.path();
+        assert_eq!(counters(p).write_bytes, None);
+        fs::write(p.join("io.stat"), "").unwrap();
+        assert_eq!(counters(p).write_bytes, Some(0));
+        fs::write(p.join("io.stat"), "1:0 rbytes=2").unwrap();
+        assert_eq!(counters(p).write_bytes, None);
         fs::write(p.join("cpu.stat"), "usage_usec 7000\nuser_usec 2000\n").unwrap();
         fs::write(p.join("memory.current"), "1234\n").unwrap();
         fs::write(p.join("memory.max"), "max").unwrap();

@@ -74,7 +74,7 @@ echo '/dev/vdb /home ext4 defaults,x-systemd.makefs 0 2' >"$root/etc/fstab"
 echo 'd /home/roka 0700 roka roka -' >"$root/etc/tmpfiles.d/roka.conf"
 mkdir -p "$root"/{etc/systemd/system/user@.service.d,etc/systemd/user/default.target.wants,var/lib/systemd/linger,mnt/roka}
 touch "$root/var/lib/systemd/linger/roka"
-printf '[Service]\nDelegate=cpu memory pids cpuset\n' >"$root/etc/systemd/system/user@.service.d/delegate.conf"
+printf '[Service]\nDelegate=cpu memory pids cpuset io\n' >"$root/etc/systemd/system/user@.service.d/delegate.conf"
 for unit in roka-runtime.service roka-bridge.socket; do
     ln -s "../$unit" "$root/etc/systemd/user/default.target.wants/$unit"
 done

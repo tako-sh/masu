@@ -463,6 +463,32 @@ mod tests {
     }
 
     #[test]
+    fn standalone_service_keeps_local_dns_and_forwards_remote_queries_to_its_gateway() {
+        use crate::service::{Network, Service};
+        let id = "00112233445566778899aabbccddeeff";
+        let mut web = Service::new("example/web", Some("web"));
+        let mut private = Network::named("apps".into());
+        private.aliases.push("frontend".into());
+        web.networks = vec![private, Network::native("services".into(), id.into())];
+        let spec = crate::spec::Spec::try_from(web).unwrap();
+        let lease = plan(1, &spec.network, &HashMap::new()).unwrap();
+        assert_eq!(lease.native.as_deref(), Some(id));
+        assert_eq!(
+            lease.request["dns_servers"],
+            json!([native_gateway(id).unwrap()])
+        );
+        assert_eq!(
+            lease.request["networks"]["apps"]["aliases"],
+            json!(["frontend"])
+        );
+        assert_eq!(lease.request["networks"]["services"]["aliases"], json!([]));
+        assert_eq!(
+            lease.state.resolv_conf,
+            format!("nameserver {}\n", lease.links[0].bridge.gateway)
+        );
+    }
+
+    #[test]
     fn managed_gateway_forwards_project_dns_but_never_registers_shared_aliases() {
         let native = Network {
             name: "services".into(),

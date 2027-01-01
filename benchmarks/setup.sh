@@ -38,7 +38,7 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
 echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
 sudo mkdir -p "/etc/systemd/system/user@$(id -u).service.d"
-printf '[Service]\nDelegate=cpu memory pids cpuset\n' | sudo tee "/etc/systemd/system/user@$(id -u).service.d/roka.conf" --output-error=exit >/dev/null
+printf '[Service]\nDelegate=cpu memory pids cpuset io\n' | sudo tee "/etc/systemd/system/user@$(id -u).service.d/roka.conf" --output-error=exit >/dev/null
 sudo systemctl daemon-reload
 sudo loginctl enable-linger "$USER"
 sudo systemctl start "user@$(id -u).service"

@@ -145,8 +145,9 @@ impl Condition {
     }
 }
 
-/// Cumulative counters for one process lifetime. None means the kernel did
-/// not expose that metric. Block I/O is traffic, not filesystem occupancy.
+/// Counters cover one process lifetime. Block I/O measures device traffic.
+/// Network totals exclude loopback and start over on each restart. Missing
+/// kernel metrics and unavailable network baselines produce `None`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceStats {
     /// Unix seconds. Use the restart counter too when comparing processes.

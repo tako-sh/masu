@@ -8,6 +8,7 @@ pub(super) struct State {
     pub health: Health,
     pub restarting: bool,
     pub restarts: u64,
+    pub network_baseline: Option<(u64, u64)>,
     generation: u64,
     observer: Option<tokio::task::AbortHandle>,
 }
@@ -17,6 +18,7 @@ struct Check {
     interval: Duration,
     timeout: Duration,
     start: Duration,
+    start_interval: Option<Duration>,
     retries: u64,
 }
 
@@ -80,6 +82,10 @@ impl Check {
             interval: time("health-interval", "Interval", 30).max(Duration::from_millis(10)),
             timeout: time("health-timeout", "Timeout", 30),
             start: time("health-start-period", "StartPeriod", 0),
+            start_interval: defaults["StartInterval"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .map(|n| Duration::from_nanos(n).max(Duration::from_millis(10))),
             retries: options
                 .get("health-retries")
                 .and_then(|s| s.parse().ok())
@@ -87,6 +93,38 @@ impl Check {
                 .filter(|n| *n > 0)
                 .unwrap_or(3),
         })
+    }
+
+    // Check readiness promptly even for images with a long steady interval.
+    // An early success counts immediately. Extra attempts before the first
+    // regular tick must not use up retries or postpone that tick.
+    fn startup_delay(&self, elapsed: Duration) -> Duration {
+        if elapsed < self.start
+            && let Some(interval) = self.start_interval
+        {
+            return interval.min(self.start.saturating_sub(elapsed));
+        }
+        let cadence = Duration::from_secs(if elapsed.is_zero() { 1 } else { 5 });
+        let deadline = if elapsed < self.interval {
+            self.interval
+        } else {
+            self.start
+        };
+        cadence
+            .min(self.interval)
+            .min(deadline.saturating_sub(elapsed))
+    }
+
+    fn record(&self, health: &mut Health, failures: &mut u64, dispatched: Duration, healthy: bool) {
+        if healthy {
+            *health = Health::Healthy;
+            *failures = 0;
+        } else if *health != Health::Starting || dispatched >= self.start.max(self.interval) {
+            *failures = failures.saturating_add(1);
+            if *failures >= self.retries {
+                *health = Health::Unhealthy;
+            }
+        }
     }
 }
 
@@ -109,6 +147,8 @@ struct Intent {
     running: bool,
     attempts: u64,
     restarts: u64,
+    #[serde(default)]
+    network_baseline: Option<(u64, u64)>,
 }
 
 impl Intent {
@@ -153,15 +193,20 @@ impl Instance {
             Health::Unconfigured
         };
         state.restarts = intent.restarts;
+        state.network_baseline = intent.network_baseline;
         state.generation += 1;
     }
 
     // Serialized by control. Publish the stop before signalling the task or
     // cancelling a pending restart, so recovery cannot revive a stopped app.
     pub(super) fn cancel_monitor(&self) -> Result<()> {
-        let intent = Intent {
-            restarts: self.monitor.lock().unwrap().restarts,
-            ..Intent::default()
+        let intent = {
+            let state = self.monitor.lock().unwrap();
+            Intent {
+                restarts: state.restarts,
+                network_baseline: state.network_baseline,
+                ..Intent::default()
+            }
         };
         intent.save(&self.bundle)?;
         self.reset_monitor(intent);
@@ -170,7 +215,7 @@ impl Instance {
 
     pub(super) async fn start_monitored(self: &Arc<Self>) -> Result<()> {
         let status = self.task.inspect();
-        let intent = {
+        let mut intent = {
             let state = self.monitor.lock().unwrap();
             if status.running && state.observer.is_some() {
                 return Ok(());
@@ -178,11 +223,15 @@ impl Instance {
             Intent {
                 running: true,
                 attempts: 0,
+                network_baseline: state.network_baseline,
                 restarts: state
                     .restarts
                     .saturating_add(u64::from(status.exit_code.is_some())),
             }
         };
+        if !status.running && intent.restarts > 0 {
+            intent.network_baseline = stats::network_baseline(&self.network_namespace);
+        }
         intent.save(&self.bundle)?;
         // Port forwards and probes belong to the current process. Repeating
         // Start or resuming observation of that process must leave them live.
@@ -300,13 +349,18 @@ impl Instance {
                     item.bump_lifecycle();
                     intent.restarts = intent.restarts.saturating_add(1);
                     intent.attempts = intent.attempts.saturating_add(1);
+                    intent.network_baseline = stats::network_baseline(&item.network_namespace);
                     if let Err(e) = intent.save(&item.bundle) {
                         tracing::warn!(%e, id=%item.id, "Cannot reserve container restart");
                         item.monitor.lock().unwrap().restarting = false;
                         item.emit(EventKind::StartFailed);
                         return;
                     }
-                    item.monitor.lock().unwrap().restarts = intent.restarts;
+                    {
+                        let mut state = item.monitor.lock().unwrap();
+                        state.restarts = intent.restarts;
+                        state.network_baseline = intent.network_baseline;
+                    }
                     match item.task.start().await {
                         Ok(_) => {
                             item.monitor.lock().unwrap().restarting = false;
@@ -329,8 +383,10 @@ impl Instance {
         };
         let started = Instant::now();
         let mut failures = 0;
+        let mut delay = check.startup_delay(Duration::ZERO);
         loop {
-            sleep(check.interval).await;
+            sleep(delay).await;
+            let dispatched = started.elapsed();
             let healthy = self
                 .task
                 .probe(&check.command, check.timeout)
@@ -341,15 +397,12 @@ impl Instance {
                 return;
             }
             let old = state.health;
-            if healthy {
-                state.health = Health::Healthy;
-                failures = 0
-            } else if started.elapsed() >= check.start || state.health != Health::Starting {
-                failures += 1;
-                if failures >= check.retries {
-                    state.health = Health::Unhealthy;
-                }
-            }
+            check.record(&mut state.health, &mut failures, dispatched, healthy);
+            delay = if state.health == Health::Starting && failures == 0 {
+                check.startup_delay(started.elapsed())
+            } else {
+                check.interval
+            };
             if state.health != old {
                 self.emit_locked(EventKind::HealthChanged, &state);
             }
@@ -360,16 +413,76 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn check(interval: u64) -> Check {
+        Check {
+            command: vec!["true".into()],
+            interval: Duration::from_secs(interval),
+            timeout: Duration::from_secs(30),
+            start: Duration::ZERO,
+            start_interval: None,
+            retries: 1,
+        }
+    }
+
+    #[test]
+    fn long_intervals_detect_readiness_early_without_spending_retries() {
+        let seconds = Duration::from_secs;
+        for interval in [30, 60] {
+            let check = check(interval);
+            assert_eq!(check.startup_delay(Duration::ZERO), seconds(1));
+            assert_eq!(check.startup_delay(seconds(interval - 1)), seconds(1));
+            let mut health = Health::Starting;
+            let mut failures = 0;
+            check.record(&mut health, &mut failures, seconds(1), false);
+            assert_eq!((health, failures), (Health::Starting, 0));
+            check.record(&mut health, &mut failures, seconds(6), true);
+            assert_eq!(health, Health::Healthy);
+            check.record(&mut health, &mut failures, seconds(6 + interval), false);
+            assert_eq!(health, Health::Unhealthy);
+        }
+    }
+
+    #[test]
+    fn failures_use_probe_start_time_and_success_ends_grace() {
+        let seconds = Duration::from_secs;
+        let mut check = check(2);
+        check.start = seconds(10);
+        check.start_interval = Some(Duration::from_millis(250));
+        assert_eq!(
+            check.startup_delay(Duration::ZERO),
+            Duration::from_millis(250)
+        );
+        let mut health = Health::Starting;
+        let mut failures = 0;
+        check.record(&mut health, &mut failures, seconds(9), false);
+        assert_eq!((health, failures), (Health::Starting, 0));
+        check.record(&mut health, &mut failures, seconds(10), false);
+        assert_eq!(health, Health::Unhealthy);
+        check.record(&mut health, &mut failures, seconds(11), true);
+        assert_eq!((health, failures), (Health::Healthy, 0));
+        let mut health = Health::Starting;
+        check.record(&mut health, &mut failures, seconds(1), true);
+        check.record(&mut health, &mut failures, seconds(3), false);
+        assert_eq!(health, Health::Unhealthy);
+    }
+
     #[test]
     fn crash_in_backoff_preserves_operator_stop_and_retry_budget() {
         let dir = tempfile::tempdir().unwrap();
         let load = |running| Intent::load(dir.path(), running).unwrap();
         assert!(!load(false).retry(false, "always", -1));
+        fs::write(
+            dir.path().join("monitor.json"),
+            r#"{"running":true,"attempts":0,"restarts":1}"#,
+        )
+        .unwrap();
+        assert_eq!(load(true).network_baseline, None);
         assert!(load(true).retry(false, "unless-stopped", -1));
         let retrying = Intent {
             running: true,
             attempts: 2,
             restarts: 4,
+            network_baseline: Some((100, 200)),
         };
         retrying.save(dir.path()).unwrap();
         let recovered = load(false);

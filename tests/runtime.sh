@@ -93,6 +93,8 @@ test "$(ROKA_BUILDER_CACHE_MAX_BYTES=0 export_image --store "$store")" = "$edite
 test -z "$(find "$store/blobs/sha256" "$store/steps" -type f -print -quit)"
 sha256sum -c "$work/export.sha256"
 test "$(export_image --store "$store")" = "$edited"
+# Subsequent Compose builds need a runnable binary after the cache test.
+cp "$(command -v busybox)" "$work/client/busybox"
 
 # Guarded removal cannot stop a live process or make its name available.
 roka run -d --name held "$probe" /probe hold
@@ -131,10 +133,48 @@ roka volume ls --json | jq -e 'index("records") == null'
 
 # Verify actual DNS and application traffic on a shared bridge without
 # publishing the server on a host port.
-roka run -d --name greeting --hostname greeting-1 --network services --network-alias hello "$client" \
-    /bin/busybox sh -c 'echo welcome > /index.html; exec /bin/busybox httpd -f -p 8080 -h /'
+mkdir "$work/server"
+cp "$work/client/busybox" "$work/server/"
+cat > "$work/server/Dockerfile" <<'EOF'
+FROM scratch
+COPY busybox /bin/busybox
+HEALTHCHECK --interval=60s CMD ["/bin/busybox", "wget", "-qO-", "http://127.0.0.1:8080/"]
+EOF
+server=$(roka build "$work/server")
+wait_greeting() {
+    local deadline=$((SECONDS + 20))
+    until roka health greeting | jq -e '.health == "healthy"' >/dev/null; do
+        if (( SECONDS >= deadline )); then roka health greeting; return 1; fi
+        sleep .25
+    done
+}
+roka run -d --name greeting --hostname greeting-1 --network services --network-alias hello -v served:/data "$server" \
+    /bin/busybox sh -c 'echo welcome > /data/index.html; exec /bin/busybox httpd -f -p 8080 -h /data'
+wait_greeting
 test "$(roka exec greeting /bin/busybox hostname)" = greeting-1
 test "$(roka run --rm --network services "$client" /bin/busybox wget -T 5 -qO- http://hello:8080/)" = welcome
+
+# Exercise real block I/O and make the traffic larger than link setup noise.
+roka exec greeting /bin/busybox dd if=/dev/zero of=/data/payload bs=65536 count=8 conv=fsync
+roka run --rm --network services "$client" /bin/busybox wget -T 5 -qO /dev/null http://hello:8080/payload
+for _ in {1..50}; do
+    roka stats greeting > "$work/before.json"
+    if jq -e '.[] | .write_bytes > 0' "$work/before.json" >/dev/null; then break; fi
+    sleep .1
+done
+jq -e '.[] | .write_bytes > 0 and .read_bytes != null and .tx_bytes >= 524288 and .rx_bytes > 0' "$work/before.json"
+roka stop -t 1 greeting
+roka start greeting
+wait_greeting
+# Adopting a live task must keep its original baseline.
+systemctl --user restart roka-runtime.service
+wait_greeting
+roka stats greeting | jq -e --slurpfile before "$work/before.json" '
+    to_entries[] | $before[0][.key] as $old | .value |
+    .restart_count == ($old.restart_count + 1) and
+    .tx_bytes != null and .tx_bytes < $old.tx_bytes and .rx_bytes != null'
+roka run --rm --network services "$client" /bin/busybox wget -T 5 -qO /dev/null http://hello:8080/payload
+roka stats greeting | jq -e '.[] | .tx_bytes >= 524288 and .rx_bytes > 0'
 timeout 20 roka events greeting > "$work/events.jsonl" &
 watcher=$!
 for _ in {1..100}; do
@@ -144,6 +184,7 @@ done
 test -s "$work/events.jsonl"
 roka stop -t 1 greeting
 roka rm greeting
+roka volume rm served
 wait "$watcher"
 jq -se 'map(.kind) == ["snapshot","stopping","exited","removed"] and
     (map(.status.id) | unique | length) == 1' "$work/events.jsonl"
@@ -160,7 +201,7 @@ services:
       init: {condition: service_completed_successfully}
     healthcheck:
       test: [CMD, /bin/busybox, wget, -qO-, http://127.0.0.1:8080/]
-      interval: 1s
+      # The default 30s interval must not exhaust the 30s wait budget.
     volumes: [pages:/data]
     x-routing: {host: example.test}
   init:

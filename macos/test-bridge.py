@@ -86,7 +86,11 @@ with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as slow:
 # Test a live port end-to-end, including removal of the forwarding lease.
 web = dict(run, detach=True, rm=False, name="web", publish=[[18081, 8080]],
            command=["/probe", "ready"])
-assert len(command({"Run": web}, [18081]).strip()) == 64
+web_id = command({"Run": web}, [18081]).strip().decode()
+assert len(web_id) == 64
+assert json.loads(command({"Health": {"container": "web"}}))["id"] == web_id
+stats = json.loads(command({"Stats": {"containers": ["web"]}}))[web_id]
+assert stats["memory_bytes"] > 0 and stats["cpu_usage_micros"] is not None
 assert command({"Exec": {"container": "web", "command": ["/probe"]}}).strip().isdigit()
 assert command({"Exec": {"container": "web", "command": ["/probe"], "stream": True}}).strip().isdigit()
 with connect("State") as sock, sock.makefile("rb") as reader:

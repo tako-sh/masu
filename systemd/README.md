@@ -18,7 +18,9 @@ sudo apt-get install uidmap util-linux dbus-user-session slirp4netns iproute2 nf
   bubblewrap skopeo libseccomp2 netavark aardvark-dns
 ```
 
-Install umoci separately. Confirm `systemctl --user list-units` works; missing controllers need `Delegate=cpu memory pids cpuset` for `user@<uid>.service` and a fresh login. Hosts restricting user namespaces must permit `unshare` and `bwrap`; admin helpers in `/usr/local/libexec/roka/userns/` are recognized (put on `PATH` for builds). Ubuntu 24.04’s Netavark 1.4 lacks nftables; for named networks run `bash systemd/install-network-helpers.sh` before starting services.
+The optional `io` controller supplies per-container block read and write counts. Without delegation these fields are null.
+
+Install umoci separately. Confirm `systemctl --user list-units` works; missing controllers need `Delegate=cpu memory pids cpuset io` for `user@<uid>.service` and a fresh login. Hosts restricting user namespaces must permit `unshare` and `bwrap`; admin helpers in `/usr/local/libexec/roka/userns/` are recognized (put on `PATH` for builds). Ubuntu 24.04’s Netavark 1.4 lacks nftables; for named networks run `bash systemd/install-network-helpers.sh` before starting services.
 
 ## Install
 
