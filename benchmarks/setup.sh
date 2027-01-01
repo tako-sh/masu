@@ -41,7 +41,11 @@ sudo mkdir -p "/etc/systemd/system/user@$(id -u).service.d"
 printf '[Service]\nDelegate=cpu memory pids cpuset io\n' | sudo tee "/etc/systemd/system/user@$(id -u).service.d/roka.conf" --output-error=exit >/dev/null
 sudo systemctl daemon-reload
 sudo loginctl enable-linger "$USER"
-sudo systemctl start "user@$(id -u).service"
+# The hosted runner may already have a user manager with only the distro's
+# default controllers. Pick up the new delegation before installing any units.
+sudo systemctl restart "user@$(id -u).service"
+manager=$(systemctl show "user@$(id -u).service" -p ControlGroup --value)
+cat "/sys/fs/cgroup$manager"/cgroup.{controllers,subtree_control}
 units="$HOME/.config/systemd/user"
 if ! $runtime_only; then
     mkdir -p "$units"
