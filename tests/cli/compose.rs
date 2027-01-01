@@ -307,7 +307,18 @@ impl Supervisor {
                     }
                     watches.push((id, first));
                 }
-                reply(&mut stream, result).await;
+                // A failed readiness check cancels the other subscriptions.
+                // The client can close a concurrent watch before its snapshot.
+                if let Err(error) = try_reply(&mut stream, result).await {
+                    use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+                    if watch.is_some()
+                        && !watches.is_empty()
+                        && matches!(error.kind(), BrokenPipe | ConnectionReset)
+                    {
+                        continue;
+                    }
+                    panic!("unexpected supervisor reply failure: {error}");
+                }
                 if let Some(id) = watch {
                     watches.push((id, stream));
                 }

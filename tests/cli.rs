@@ -37,9 +37,13 @@ async fn request(socket: &UnixListener) -> (UnixStream, Value) {
 }
 
 async fn reply(stream: &mut UnixStream, response: Value) {
+    try_reply(stream, response).await.unwrap();
+}
+
+async fn try_reply(stream: &mut UnixStream, response: Value) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(&response).unwrap();
-    stream.write_u32(bytes.len() as u32).await.unwrap();
-    stream.write_all(&bytes).await.unwrap();
+    stream.write_u32(bytes.len() as u32).await?;
+    stream.write_all(&bytes).await
 }
 
 async fn respond_raw(socket: &UnixListener, handler: impl FnOnce(Value) -> Value) {
