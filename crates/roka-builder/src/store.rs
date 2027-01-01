@@ -205,13 +205,25 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Allocated cache blocks, excluding workspaces, leases, and lock files.
+/// Measurable cache blocks, including detached trees awaiting deletion.
+/// Excludes workspaces, leases, lock files and unreadable retired trees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheUsage {
     pub allocated_bytes: u64,
     /// Estimated removable bytes at the time of the scan. Active builds
     /// can acquire or release inputs before a subsequent prune.
     pub reclaimable_bytes: u64,
+}
+
+/// Measured outcome of a builder cache prune.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CachePrune {
+    /// Net decrease in allocated cache bytes.
+    pub removed_bytes: u64,
+    /// Measured bytes in detached cache trees still awaiting deletion.
+    pub pending_bytes: u64,
+    /// Some detached trees require a different user mapping to measure.
+    pub pending_unreadable: bool,
 }
 
 const CACHE_DIRS: [&str; 5] = ["blobs/sha256", "refs", "steps", "lower", "cache-mounts"];
@@ -474,13 +486,14 @@ impl Store {
         self.root.join(kind).join(format!("{key}.used"))
     }
 
-    pub fn root_size(&self) -> Result<u64> {
+    fn live_cache_size(&self) -> Result<u64> {
         let mut total = 0u64;
         for kind in CACHE_DIRS {
             total = total.saturating_add(tree_size(&self.root.join(kind))?);
         }
         Ok(total)
     }
+
     pub fn json_cache_key(parts: &serde_json::Value) -> String {
         sha256_hex(&serde_json::to_vec(parts).unwrap_or_default())
     }

@@ -59,4 +59,4 @@ pub use output::{export_bundle, export_docker_archive, export_oci_layout};
 pub use platform::Platform;
 pub use reference::ImageRef;
 pub use registry::push_images;
-pub use store::{CacheUsage, Layer, LayerCompression, Store};
+pub use store::{CachePrune, CacheUsage, Layer, LayerCompression, Store};

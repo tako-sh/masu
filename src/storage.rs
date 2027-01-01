@@ -1,7 +1,6 @@
 use crate::{Result, cli::ImageCommand, image};
 use roka_builder::Store;
 use roka_oci::client;
-use std::fmt::Write;
 
 pub(crate) async fn df(json: bool) -> Result<String> {
     let images = client::images().await?;
@@ -49,24 +48,35 @@ pub(crate) async fn prune(apply: bool, keep: Vec<String>, builder: bool) -> Resu
     if !builder {
         return Ok(report);
     }
-    let bytes = tokio::task::spawn_blocking(move || {
-        let store = Store::from_env()?;
-        if apply {
-            store.prune_cache()
-        } else {
-            store.cache_usage().map(|usage| usage.reclaimable_bytes)
-        }
-    })
-    .await?
-    .map_err(|e| format!("{report}Builder cache operation failed. {e}"))?;
-    let action = if apply {
-        "Removed"
-    } else {
-        "Dry run. Would remove"
-    };
-    writeln!(
-        report,
-        "{action} {bytes} allocated bytes from the builder cache."
-    )?;
+    let cache = tokio::task::spawn_blocking(move || prune_builder(apply))
+        .await?
+        .map_err(|e| format!("{report}Builder cache operation failed. {e}"))?;
+    report.push_str(&cache);
+    Ok(report)
+}
+
+fn prune_builder(apply: bool) -> roka_builder::Result<String> {
+    let store = Store::from_env()?;
+    if !apply {
+        let bytes = store.cache_usage()?.reclaimable_bytes;
+        return Ok(format!(
+            "Dry run. Estimated reclaimable space in the builder cache is {bytes} bytes.\n"
+        ));
+    }
+    let result = store.prune_cache_report()?;
+    let mut report = format!(
+        "Removed {} allocated bytes from the builder cache.\n",
+        result.removed_bytes
+    );
+    if result.pending_bytes > 0 {
+        report.push_str(&format!(
+            "{} builder cache bytes are still pending deletion.\n",
+            result.pending_bytes
+        ));
+    }
+    if result.pending_unreadable {
+        report
+            .push_str("Some builder cache directories awaiting deletion could not be measured.\n");
+    }
     Ok(report)
 }
