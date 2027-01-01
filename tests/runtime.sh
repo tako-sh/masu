@@ -41,10 +41,20 @@ FROM scratch
 COPY busybox /bin/busybox
 COPY --chown=1000:1000 result /result
 USER 1000:1000
-RUN ["/bin/busybox", "sh", "-c", "/bin/busybox id -u > /result"]
+SHELL ["/bin/busybox", "sh", "-ec"]
+RUN --mount=type=secret,target=/token,env=TOKEN,required,uid=1000,gid=1000 \
+    --mount=type=secret,id=key,env=KEY,required \
+    --mount=type=tmpfs,target=/scratch,size=1MiB \
+    test "$TOKEN" = from-file && test "$TOKEN" = "$(/bin/busybox cat /token)" && \
+    test "$KEY" = from-env && \
+    test "$(/bin/busybox stat -c '%u:%g:%a' /token)" = 1000:1000:400 && \
+    test ! -e /run/secrets/key && echo transient > /scratch/value
+RUN test -z "$TOKEN$KEY" && test ! -e /token && test ! -e /scratch/value && /bin/busybox id -u > /result
 EOF
 mapped=localhost/roka-mapped:test
-"$work/build-host" build "$work/mapped" -t "$mapped"
+printf from-file > "$work/token"
+ROKA_TEST_KEY=from-env "$work/build-host" build "$work/mapped" -t "$mapped" \
+    --secret "id=token,src=$work/token" --secret id=key,env=ROKA_TEST_KEY
 test "$(roka run --rm "$mapped" /bin/busybox cat /result)" = 1000
 test "$(roka run --rm "$mapped" /bin/busybox stat -c '%u:%g' /result)" = 1000:1000
 

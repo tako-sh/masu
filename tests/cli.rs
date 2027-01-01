@@ -71,6 +71,56 @@ async fn remote_only_requires_push_and_excludes_local_output() {
 }
 
 #[tokio::test]
+async fn build_secrets_resolve_files_and_environment_without_logging_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::create_dir(home.join("app")).unwrap();
+    fs::write(home.join("input"), b"private file").unwrap();
+    fs::write(
+        home.join("app/Dockerfile"),
+        "FROM scratch\nRUN --mount=type=secret,id=file,required \
+         --mount=type=secret,id=env,env=KEY,required \
+         --mount=type=secret,target=/secrets/missing,required true\n",
+    )
+    .unwrap();
+    let output = cli(home)
+        .current_dir(home)
+        .env("ROKA_TEST_VALUE", "private env")
+        .args([
+            "build",
+            "app",
+            "--oci",
+            "output",
+            "--secret",
+            "id=file,src=input",
+            "--secret",
+            "id=env,env=ROKA_TEST_VALUE",
+        ])
+        .output()
+        .await
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(error.contains("required build secret 'missing'"), "{error}");
+    assert!(!error.contains("private"), "{error}");
+    for invalid in [
+        "id=token,src=input,env=VAR",
+        "id=../x",
+        "env=VAR",
+        "id=foo,typo=x",
+    ] {
+        let output = cli(home)
+            .current_dir(home)
+            .args(["build", "app", "--oci", "output", "--secret", invalid])
+            .output()
+            .await
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("--secret expects"), "{error}");
+    }
+}
+
+#[tokio::test]
 async fn build_compression_selects_the_oci_layer_format() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
@@ -859,4 +909,75 @@ async fn streaming_exec_sends_binary_data_and_logical_eof_before_receiving_statu
     assert_eq!(out.status.code(), Some(29));
     assert_eq!(out.stdout, [255, 0, 10]);
     assert_eq!(out.stderr, [0, 254]);
+}
+
+#[tokio::test]
+async fn build_accepts_local_named_contexts_and_inherited_arguments() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    fs::create_dir(home.join("project")).unwrap();
+    fs::create_dir(home.join("assets")).unwrap();
+    fs::write(home.join("assets/file"), "included").unwrap();
+    fs::write(home.join("assets/hidden"), "excluded").unwrap();
+    fs::write(home.join("assets/.dockerignore"), "hidden\n").unwrap();
+    fs::write(
+        home.join("project/Dockerfile"),
+        "FROM assets\nARG BUILD_TEXT=default\nARG BUILD_MISSING=fallback\n\
+         COPY --from=assets /file /$BUILD_TEXT/$BUILD_MISSING\n",
+    )
+    .unwrap();
+    let output = cli(home)
+        .current_dir(home)
+        .env("BUILD_TEXT", "inherited")
+        .env_remove("BUILD_MISSING")
+        .args([
+            "build",
+            "project",
+            "--oci",
+            "layout",
+            "--build-context",
+            "assets=assets",
+            "--build-arg",
+            "BUILD_TEXT",
+            "--build-arg",
+            "BUILD_MISSING",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let blob = |digest: &str| {
+        home.join("layout/blobs/sha256")
+            .join(digest.strip_prefix("sha256:").unwrap())
+    };
+    let index: Value =
+        serde_json::from_slice(&fs::read(home.join("layout/index.json")).unwrap()).unwrap();
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(blob(index["manifests"][0]["digest"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    let mut paths = Vec::new();
+    for layer in manifest["layers"].as_array().unwrap() {
+        let reader =
+            zstd::Decoder::new(fs::File::open(blob(layer["digest"].as_str().unwrap())).unwrap())
+                .unwrap();
+        let mut tar = tar::Archive::new(reader);
+        for entry in tar.entries().unwrap() {
+            paths.push(
+                entry
+                    .unwrap()
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    assert!(paths.iter().any(|p| p == "file"));
+    assert!(paths.iter().any(|p| p == "inherited/fallback"));
+    assert!(!paths.iter().any(|p| p == "hidden"));
 }

@@ -29,6 +29,7 @@
 //! ```
 
 mod builder;
+mod chmod;
 mod copy;
 mod copy_stream;
 mod dockerfile;
@@ -42,6 +43,7 @@ mod plan;
 mod platform;
 mod reference;
 mod registry;
+mod remote_add;
 mod store;
 mod tarwrite;
 mod unpack;

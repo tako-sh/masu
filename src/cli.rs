@@ -203,9 +203,25 @@ pub struct BuildArgs {
     #[arg(long)]
     pub(crate) target: Option<String>,
 
-    /// Build argument KEY=VALUE (repeatable)
-    #[arg(long = "build-arg")]
-    pub(crate) build_arg: Vec<String>,
+    /// Build argument KEY=VALUE or KEY to inherit from the caller (repeatable)
+    #[arg(long = "build-arg", value_name = "ARG", value_parser = build_arg)]
+    pub(crate) build_arg: Vec<(String, Option<String>)>,
+
+    /// Local directory for FROM, COPY --from or RUN --mount=from (repeatable)
+    #[arg(long = "build-context", value_name = "NAME=DIR", value_parser = build_context)]
+    #[serde(default)]
+    pub(crate) build_context: Vec<(String, PathBuf)>,
+
+    /// Supply a RUN secret as id=NAME,src=FILE or id=NAME,env=VAR (repeatable)
+    #[arg(long, value_name = "SPEC")]
+    #[serde(skip)]
+    pub(crate) secret: Vec<String>,
+
+    // Only the caller resolves host paths and environment variables. Send
+    // exactly the requested values across the private VM channel.
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) secret_values: std::collections::BTreeMap<String, Vec<u8>>,
 
     /// Skip reading and saving cached step results, keeping base images available
     #[arg(long)]
@@ -353,6 +369,96 @@ impl Command {
             } if *interactive || *tty || *stream => Some((*interactive, *tty)),
             _ => None,
         }
+    }
+}
+
+// Resolve on the client before a build is sent to the Linux VM. Leaving
+// an unset variable out lets the Dockerfile supply its default.
+fn build_arg(raw: &str) -> Result<(String, Option<String>), String> {
+    let (key, value) = match raw.split_once('=') {
+        Some((key, value)) => (key, Some(value.to_owned())),
+        None => (raw, std::env::var(raw).ok()),
+    };
+    if key.is_empty() || key.contains(char::is_whitespace) {
+        return Err("expected KEY or KEY=VALUE".into());
+    }
+    Ok((key.to_owned(), value))
+}
+
+fn build_context(raw: &str) -> Result<(String, PathBuf), String> {
+    let Some((name, path)) = raw.split_once('=') else {
+        return Err("expected NAME=DIR".into());
+    };
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        || path.is_empty()
+    {
+        return Err("expected NAME=DIR".into());
+    }
+    Ok((name.to_owned(), path.into()))
+}
+
+impl BuildArgs {
+    pub(crate) fn resolve_secrets(&mut self) -> std::io::Result<()> {
+        use std::io::{Error, Read};
+        use std::os::unix::ffi::OsStringExt;
+        const LIMIT: u64 = 16 * 1024 * 1024;
+        for spec in self.secret.drain(..) {
+            let invalid = || Error::other("--secret expects id=NAME,src=FILE or id=NAME,env=VAR");
+            let (mut kind, mut id, mut source, mut env) = (None, None, None, None);
+            for item in spec.split(',') {
+                let (key, value) = item.split_once('=').ok_or_else(invalid)?;
+                if value.is_empty() {
+                    return Err(invalid());
+                }
+                match key {
+                    "type" if kind.is_none() && matches!(value, "env" | "file") => {
+                        kind = Some(value)
+                    }
+                    "id" if id.is_none() => id = Some(value),
+                    "src" | "source" if source.is_none() => source = Some(value),
+                    "env" if env.is_none() => env = Some(value),
+                    _ => return Err(invalid()),
+                }
+            }
+            let id = id
+                .filter(|s| !matches!(*s, "." | "..") && !s.contains(['/', '=']))
+                .ok_or_else(invalid)?;
+            if self.secret_values.contains_key(id) {
+                return Err(Error::other(format!("duplicate --secret id '{id}'")));
+            }
+            if env.is_some() && (source.is_some() || kind == Some("file")) {
+                return Err(invalid());
+            }
+            let env = match kind {
+                Some("env") => Some(env.or(source).unwrap_or(id)),
+                None if source.is_none() && env.is_none() && std::env::var_os(id).is_some() => {
+                    Some(id)
+                }
+                _ => env,
+            };
+            let bytes = if let Some(name) = env {
+                std::env::var_os(name)
+                    .ok_or_else(|| {
+                        Error::other(format!("missing environment variable for secret '{id}'"))
+                    })?
+                    .into_vec()
+            } else {
+                let path = source.unwrap_or(id);
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)
+                    .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
+                    .map_err(|e| Error::other(format!("read build secret '{id}': {e}")))?;
+                bytes
+            };
+            if bytes.len() as u64 > LIMIT {
+                return Err(Error::other(format!("build secret '{id}' exceeds 16 MiB")));
+            }
+            self.secret_values.insert(id.to_owned(), bytes);
+        }
+        Ok(())
     }
 }
 

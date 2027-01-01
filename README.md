@@ -32,7 +32,7 @@ roka run --rm -p 8080:80 app
 | Rust embedding               |     ✅     |         ❌          |     ❌     |     ❌      |
 | Apple Silicon macOS          |     ✅     |         ✅          |     ✅     |     ✅      |
 | Rootless on Linux            |     ✅     |      Optional       |     ✅     |      —      |
-| Dockerfile builds            |   Mostly   |         ✅          |     ✅     |     ✅      |
+| [Dockerfile builds][builds]  |     ✅     |         ✅          |     ✅     |     ✅      |
 | Multi-platform images        | Push only  |         ✅          |     ✅     |     ✅      |
 | Compose                      |     ❌     |         ✅          |     ✅     |     ✅      |
 | Kubernetes                   |     ❌     |       Desktop       |  Partial   |     ✅      |
@@ -41,6 +41,8 @@ roka run --rm -p 8080:80 app
 | Named networks and volumes   |     ✅     |         ✅          |     ✅     |     ✅      |
 | OCI export and registry push |     ✅     |         ✅          |     ✅     |     ✅      |
 | License                      |    MIT     | Apache-2.0 (Engine) | Apache-2.0 | Proprietary |
+
+[builds]: crates/roka-builder/README.md
 
 ## Performance
 

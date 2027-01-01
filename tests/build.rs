@@ -89,7 +89,11 @@ fn helper_preserves_feature_errors_and_honors_trace_setting() {
     fs::write(&request, serde_json::to_vec(&(opts, "parent")).unwrap()).unwrap();
 
     for (instruction, trace, unsupported) in [
-        ("COPY --parents marker /marker", "0", true),
+        (
+            "ADD --keep-git-dir https://example.com/src.git /src/",
+            "0",
+            true,
+        ),
         ("RUN --mount=type=ssh true", "0", true),
         ("ONBUILD FROM scratch", "1", false),
         ("RUN --network=typo true", "1", false),
@@ -623,25 +627,32 @@ COPY --from=first /payload /other/ /payload /multi/
 }
 
 #[tokio::test]
-async fn onbuild_cannot_read_an_unplanned_stage_as_an_empty_tree() {
+async fn onbuild_plans_the_trigger_source_only_when_inherited() {
     let dir = tempfile::tempdir().unwrap();
     let context = dir.path().join("project");
     fs::create_dir_all(&context).unwrap();
     fs::write(
         context.join("Dockerfile"),
-        "FROM scratch AS unused\n\
-        FROM scratch AS base\n\
-        ONBUILD COPY --from=unused / /out/\n\
-        FROM base\n",
+        "FROM scratch AS data\n\
+         COPY marker /input\n\
+         FROM scratch AS base\n\
+         ONBUILD COPY --from=data /input /out\n\
+         FROM base\n",
     )
     .unwrap();
-    let error = build(options(&context, &dir.path().join("store")))
+    let mut opts = options(&context, &dir.path().join("store"));
+    opts.target = Some("base".into());
+    // Building the parent must succeed even though the marker is missing.
+    assert!(build(opts.clone()).await.unwrap().layers.is_empty());
+    fs::write(context.join("marker"), b"child").unwrap();
+    opts.target = None;
+    let root = dir.path().join("root");
+    build(opts)
         .await
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("source stage 0 was not built"),
-        "{error}"
-    );
+        .unwrap()
+        .materialize_rootfs(&root)
+        .unwrap();
+    assert_eq!(fs::read(root.join("out")).unwrap(), b"child");
 }
 
 #[tokio::test]

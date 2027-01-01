@@ -18,7 +18,7 @@ pub struct MountSpec {
     pub source: Option<PathBuf>,
     pub target: String,
     pub read_only: bool,
-    pub tmpfs: bool,
+    pub tmpfs_size: Option<u64>,
     /// Bind a single regular file (e.g. a build secret) instead of a directory.
     pub file: bool,
 }
@@ -29,7 +29,7 @@ impl MountSpec {
             source: Some(source),
             target,
             read_only,
-            tmpfs: false,
+            tmpfs_size: None,
             file: false,
         }
     }
@@ -39,17 +39,17 @@ impl MountSpec {
             source: Some(source),
             target,
             read_only,
-            tmpfs: false,
+            tmpfs_size: None,
             file: true,
         }
     }
 
-    pub fn tmpfs(target: String) -> Self {
+    pub fn tmpfs(target: String, size: Option<u64>) -> Self {
         Self {
             source: None,
             target,
             read_only: false,
-            tmpfs: true,
+            tmpfs_size: size,
             file: false,
         }
     }
@@ -63,7 +63,7 @@ pub struct PreparedRoot {
 struct PreparedMount {
     source: Option<PathBuf>,
     target_path: PathBuf,
-    tmpfs: bool,
+    tmpfs_size: Option<u64>,
     read_only: bool,
     recursive: bool,
 }
@@ -173,7 +173,7 @@ pub fn prepare_root_fs(root: &Path, mounts: &[MountSpec], offline: bool) -> Resu
         prepared_mounts.push(PreparedMount {
             source: mount.source.clone(),
             target_path,
-            tmpfs: mount.tmpfs,
+            tmpfs_size: mount.tmpfs_size,
             read_only: mount.read_only,
             recursive: !mount.file,
         });
@@ -397,7 +397,7 @@ mod imp {
     struct ExecMount {
         source: Option<CString>,
         target: CString,
-        tmpfs: bool,
+        tmpfs_options: Option<CString>,
         read_only: bool,
         recursive: bool,
     }
@@ -507,7 +507,10 @@ mod imp {
             mount_specs.push(ExecMount {
                 source,
                 target,
-                tmpfs: mount.tmpfs,
+                tmpfs_options: mount
+                    .tmpfs_size
+                    .filter(|size| *size != 0)
+                    .map(|size| CString::new(format!("size={size}")).expect("decimal size")),
                 read_only: mount.read_only,
                 recursive: mount.recursive,
             });
@@ -1191,13 +1194,16 @@ mod imp {
 
         for i in 0..mounts_len {
             let mount = &*mounts.add(i);
-            if mount.tmpfs {
+            if mount.source.is_none() {
                 if libc::mount(
                     c"tmpfs".as_ptr(),
                     mount.target.as_ptr(),
                     c"tmpfs".as_ptr(),
                     libc::MS_NOSUID | libc::MS_NODEV,
-                    null_data,
+                    mount
+                        .tmpfs_options
+                        .as_ref()
+                        .map_or(null_data, |s| s.as_ptr().cast()),
                 ) != 0
                 {
                     return Err(ChildError(4, errno()));

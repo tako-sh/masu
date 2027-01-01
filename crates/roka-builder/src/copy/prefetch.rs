@@ -178,7 +178,7 @@ impl<'a, 'b> Readers<'a, 'b> {
                 if let Some(file) = reply {
                     let entry = layer::regular_entry(
                         &dest,
-                        mode.unwrap_or(file.mode),
+                        mode.map_or(file.mode, |m| m.apply(file.mode, false)),
                         owner,
                         file.size,
                         Vec::new(),
@@ -230,6 +230,8 @@ mod tests {
             linked: false,
             owner: None,
             mode: None,
+            directory_mode: None,
+            parents: None,
             preserve_owner: false,
             ignore: None,
             exclude: None,
@@ -272,11 +274,17 @@ mod tests {
         assert_ne!(before, edited);
         assert_eq!(edited, emit(dir.path(), &mode, false)?);
         mode.owner = Some((21, 42));
-        mode.mode = Some(0o640);
-        assert_eq!(
-            emit(dir.path(), &mode, true)?,
-            emit(dir.path(), &mode, false)?
-        );
+        for chmod in ["0640", "u=rwX,go=rX"] {
+            let change = crate::chmod::Chmod::parse(chmod)?;
+            let mode = CopyMode {
+                mode: Some(&change),
+                ..mode
+            };
+            assert_eq!(
+                emit(dir.path(), &mode, true)?,
+                emit(dir.path(), &mode, false)?
+            );
+        }
         Ok(())
     }
 

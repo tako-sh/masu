@@ -100,7 +100,7 @@ pub fn next_run_flag<'a>(rest: &mut &'a str) -> Result<Option<(&'a str, &'a str)
     if !rest.starts_with("--") {
         return Ok(None);
     }
-    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let end = find_unquoted_space(rest).unwrap_or(rest.len());
     let token = &rest[..end];
     if token == "--" {
         return Ok(None);
@@ -115,7 +115,7 @@ pub fn next_run_flag<'a>(rest: &mut &'a str) -> Result<Option<(&'a str, &'a str)
     if rest.is_empty() {
         return Err(BuildError::new(format!("RUN {token} requires a value")));
     }
-    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let end = find_unquoted_space(rest).unwrap_or(rest.len());
     let value = &rest[..end];
     *rest = rest[end..].trim_start();
     Ok(Some((token, value)))
@@ -201,20 +201,18 @@ fn scan_heredoc_markers(line: &str) -> Vec<(String, String, bool, bool)> {
                     None
                 };
                 let marker_start = i;
+                // COPY uses the delimiter as a filename. Keep it a single
+                // component, including for dotted filenames.
                 while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-'))
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b'.'))
                 {
                     i += 1;
                 }
-                if i == marker_start {
+                let marker = &line[marker_start..i];
+                if matches!(marker, "" | "." | "..") {
                     i = start + 2;
                     continue;
                 }
-                if !matches!(bytes[marker_start], b'a'..=b'z' | b'A'..=b'Z' | b'_') {
-                    i = start + 2;
-                    continue;
-                }
-                let marker = line[marker_start..i].to_string();
                 if let Some(q) = delimiter_quote {
                     if i < bytes.len() && bytes[i] == q {
                         i += 1;
@@ -232,7 +230,12 @@ fn scan_heredoc_markers(line: &str) -> Vec<(String, String, bool, bool)> {
                     continue;
                 }
                 let raw_token = line[start..i].to_string();
-                markers.push((raw_token, marker, delimiter_quote.is_none(), strip_tabs));
+                markers.push((
+                    raw_token,
+                    marker.to_string(),
+                    delimiter_quote.is_none(),
+                    strip_tabs,
+                ));
             }
             _ => i += 1,
         }
@@ -242,12 +245,13 @@ fn scan_heredoc_markers(line: &str) -> Vec<(String, String, bool, bool)> {
 
 pub fn parse(text: &str) -> Result<Vec<Instruction>> {
     let mut escape = '\\';
-    let mut saw_instruction = false;
+    let mut directives = true;
+    let mut saw_escape = false;
     let mut instructions = Vec::new();
     let mut pending = String::new();
     let mut pending_line = 0usize;
     let mut dependency_step = false;
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
     let mut index = 0usize;
 
     while index < lines.len() {
@@ -256,66 +260,59 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
         let line_no = index;
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         let trimmed = line.trim();
+        if directives {
+            // Docker stops recognizing parser directives at the first
+            // ordinary comment, empty line, or instruction.
+            if let Some((name, value)) = trimmed.strip_prefix('#').and_then(|s| s.split_once('=')) {
+                let name = name.trim().to_ascii_lowercase();
+                if name == "escape" {
+                    if saw_escape {
+                        return Err(BuildError::new(format!(
+                            "Dockerfile line {line_no}: duplicate escape directive"
+                        )));
+                    }
+                    saw_escape = true;
+                    escape = match value.trim() {
+                        "\\" => '\\',
+                        "`" => '`',
+                        _ => {
+                            return Err(BuildError::new(format!(
+                                "Dockerfile line {line_no}: invalid escape directive"
+                            )));
+                        }
+                    };
+                    continue;
+                }
+                if matches!(name.as_str(), "syntax" | "check") {
+                    continue;
+                }
+            }
+            directives = false;
+        }
         if pending.is_empty() && trimmed == "# roka:dependencies" {
             dependency_step = true;
             continue;
         }
-        if !saw_instruction && pending.is_empty() && trimmed.starts_with('#') {
-            let directive = trimmed[1..].trim();
-            if let Some(value) = directive.strip_prefix("escape=") {
-                let value = value.trim();
-                let mut chars = value.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(c @ ('\\' | '`')), None) => escape = c,
-                    _ => {
-                        return Err(BuildError::new(format!(
-                            "Dockerfile line {line_no}: invalid escape directive"
-                        )));
-                    }
-                }
-            }
-            continue;
-        }
-        if trimmed.is_empty() && pending.is_empty() {
-            continue;
-        }
-        if trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if pending.is_empty() {
             pending_line = line_no;
         }
-        let mut continued = false;
-        let mut content = line;
-        let escape_byte = escape as u8;
-        let bytes = content.as_bytes();
-        if !bytes.is_empty() && bytes[bytes.len() - 1] == escape_byte {
-            let mut count = 0usize;
-            for b in bytes.iter().rev() {
-                if *b == escape_byte {
-                    count += 1;
-                } else {
-                    break;
-                }
-            }
-            if count % 2 == 1 {
-                content = &content[..content.len() - escape.len_utf8()];
-                continued = true;
-            }
-        }
-        if !pending.is_empty() {
-            pending.push(' ');
-        }
-        pending.push_str(content.trim());
-        if continued {
+        // Remove only the continuation escape and trailing horizontal space.
+        // The original whitespace on either side belongs to the argument.
+        let content = line.trim_end_matches([' ', '\t']);
+        let escapes = content.len() - content.trim_end_matches(escape).len();
+        if escapes % 2 == 1 {
+            pending.push_str(&content[..content.len() - 1]);
             continue;
         }
+        pending.push_str(line);
         let logical = std::mem::take(&mut pending);
         let trimmed = logical.trim();
         if trimmed.is_empty() {
             continue;
         }
-        saw_instruction = true;
         let mut parts = trimmed.splitn(2, char::is_whitespace);
         let keyword = parts.next().unwrap_or_default().to_ascii_lowercase();
         let args = parts.next().unwrap_or_default().trim().to_string();
@@ -325,14 +322,17 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                 keyword.to_ascii_uppercase()
             )));
         }
-        let markers = scan_heredoc_markers(&logical);
+        let command = if keyword == "onbuild" {
+            args.split_whitespace().next().unwrap_or_default()
+        } else {
+            &keyword
+        };
         let mut heredocs = Vec::new();
-        if !markers.is_empty() {
-            if !matches!(keyword.as_str(), "run" | "copy" | "add") {
-                return Err(BuildError::unsupported(format!(
-                    "Dockerfile line {pending_line}: heredocs are only supported on RUN, COPY and ADD"
-                )));
-            }
+        if ["run", "copy", "add"]
+            .iter()
+            .any(|name| command.eq_ignore_ascii_case(name))
+        {
+            let markers = scan_heredoc_markers(&args);
             for (raw_token, marker, expand, strip_tabs) in markers {
                 let mut content = String::new();
                 let mut terminated = false;
@@ -416,11 +416,14 @@ pub fn expand_words(input: &str, vars: &BTreeMap<String, String>) -> Result<Vec<
                 if i >= bytes.len() {
                     return Err(BuildError::new("trailing escape in Dockerfile argument"));
                 }
+                if quote == Some(b'"') && !matches!(bytes[i], b'$' | b'"' | b'\\') {
+                    current.push('\\');
+                }
                 push_utf8_char(&mut current, bytes, &mut i);
             }
             b'$' if quote != Some(b'\'') => {
                 i += 1;
-                expand_dollar(input, bytes, &mut i, vars, &mut current, false)?;
+                expand_dollar(input, bytes, &mut i, vars, &mut current)?;
             }
             _ => push_utf8_char(&mut current, bytes, &mut i),
         }
@@ -434,8 +437,12 @@ pub fn expand_words(input: &str, vars: &BTreeMap<String, String>) -> Result<Vec<
     Ok(words)
 }
 
-/// Expand a string while preserving quotes and treating it as one value.
+/// Expand and unquote a string, treating it as one value.
 pub fn expand_value(input: &str, vars: &BTreeMap<String, String>) -> Result<String> {
+    expand_scalar(input, vars, false)
+}
+
+fn expand_scalar(input: &str, vars: &BTreeMap<String, String>, pattern: bool) -> Result<String> {
     let bytes = input.as_bytes();
     let mut out = String::new();
     let mut i = 0usize;
@@ -458,11 +465,16 @@ pub fn expand_value(input: &str, vars: &BTreeMap<String, String>) -> Result<Stri
                 if i >= bytes.len() {
                     return Err(BuildError::new("trailing escape in Dockerfile value"));
                 }
+                if (pattern && matches!(bytes[i], b'*' | b'?' | b'\\'))
+                    || (quote == Some(b'"') && !matches!(bytes[i], b'$' | b'"' | b'\\'))
+                {
+                    out.push('\\');
+                }
                 push_utf8_char(&mut out, bytes, &mut i);
             }
             b'$' if quote != Some(b'\'') => {
                 i += 1;
-                expand_dollar(input, bytes, &mut i, vars, &mut out, false)?;
+                expand_dollar(input, bytes, &mut i, vars, &mut out)?;
             }
             _ => push_utf8_char(&mut out, bytes, &mut i),
         }
@@ -487,7 +499,7 @@ pub fn expand_heredoc(input: &str, vars: &BTreeMap<String, String>) -> Result<St
         }
         if bytes[i] == b'$' {
             i += 1;
-            expand_dollar(input, bytes, &mut i, vars, &mut out, false)?;
+            expand_dollar(input, bytes, &mut i, vars, &mut out)?;
             continue;
         }
         push_utf8_char(&mut out, bytes, &mut i);
@@ -522,7 +534,6 @@ fn expand_dollar(
     i: &mut usize,
     vars: &BTreeMap<String, String>,
     out: &mut String,
-    in_modifier: bool,
 ) -> Result<()> {
     if *i >= bytes.len() {
         out.push('$');
@@ -532,25 +543,8 @@ fn expand_dollar(
     if b == b'{' {
         *i += 1;
         let start = *i;
-        let mut depth = 1usize;
-        while *i < bytes.len() {
-            match bytes[*i] {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            *i += 1;
-        }
-        if *i >= bytes.len() {
-            return Err(BuildError::new(
-                "unterminated variable expansion in Dockerfile",
-            ));
-        }
+        *i += modifier_delimiter(&source[start..], '}')?
+            .ok_or_else(|| BuildError::new("unterminated variable expansion in Dockerfile"))?;
         let body = &source[start..*i];
         *i += 1;
         expand_braced(body, vars, out)?;
@@ -567,12 +561,110 @@ fn expand_dollar(
         }
         return Ok(());
     }
-    if b == b'$' && !in_modifier {
+    if b == b'$' {
         out.push('$');
         *i += 1;
         return Ok(());
     }
     out.push('$');
+    Ok(())
+}
+
+// The slash in a nested expression like ${FILE/${PATH#*/}/new} belongs
+// to the inner pattern. Escaped delimiters are literal too.
+fn modifier_delimiter(input: &str, delimiter: char) -> Result<Option<usize>> {
+    let mut depth = 0;
+    let mut chars = input.char_indices();
+    let mut quote = None;
+    while let Some((offset, ch)) = chars.next() {
+        match ch {
+            '\\' if quote != Some('\'') => {
+                chars.next();
+            }
+            '\'' | '"' if quote.is_none() => quote = Some(ch),
+            _ if quote == Some(ch) => quote = None,
+            _ if quote.is_some() => {}
+            '{' => {
+                depth += 1;
+                if depth > 64 {
+                    return Err(BuildError::new("Dockerfile variable nesting too deep"));
+                }
+            }
+            '}' if depth > 0 => depth -= 1,
+            _ if ch == delimiter && depth == 0 => return Ok(Some(offset)),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+// Dockerfile patterns recognize '*' and '?'. Quote every other character
+// before compiling, including regex metacharacters like '.' and '['.
+fn pattern_regex(raw: &str, vars: &BTreeMap<String, String>) -> Result<String> {
+    let expanded = expand_scalar(raw, vars, true)?;
+    let mut pattern = String::new();
+    let mut chars = expanded.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' => pattern.push_str(".*"),
+            '?' => pattern.push('.'),
+            _ => {
+                let literal = if ch == '\\' {
+                    chars.next().unwrap_or(ch)
+                } else {
+                    ch
+                };
+                if r"\.+*?()|[]{}^$".contains(literal) {
+                    pattern.push('\\');
+                }
+                pattern.push(literal);
+            }
+        }
+    }
+    Ok(pattern)
+}
+
+fn expand_pattern_modifier(
+    value: &str,
+    modifier: &str,
+    vars: &BTreeMap<String, String>,
+    out: &mut String,
+) -> Result<()> {
+    let operator = &modifier[..1];
+    let rest = &modifier[1..];
+    let repeated = rest.starts_with(operator);
+    let word = rest.strip_prefix(operator).unwrap_or(rest);
+    let compile = |pattern: &str| {
+        regex::RegexBuilder::new(pattern)
+            .dot_matches_new_line(true)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|_| BuildError::new("invalid or oversized Dockerfile pattern"))
+    };
+    if operator == "/" {
+        let slash = modifier_delimiter(word, '/')?
+            .ok_or_else(|| BuildError::new("missing '/' in Dockerfile variable substitution"))?;
+        let pattern = compile(&pattern_regex(&word[..slash], vars)?)?;
+        let replacement = expand_value(&word[slash + 1..], vars)?;
+        let limit = if repeated { 0 } else { 1 };
+        out.push_str(&pattern.replacen(value, limit, regex::NoExpand(&replacement)));
+    } else {
+        let pattern = pattern_regex(word, vars)?;
+        // Anchor at the requested end. Greediness determines which part
+        // gets a longer match: the discarded pattern or the kept text.
+        let expression = match (operator, repeated) {
+            ("#", false) => format!(r"\A(?U:{pattern})(.*)\z"),
+            ("#", true) => format!(r"\A{pattern}(.*)\z"),
+            ("%", false) => format!(r"\A(.*){pattern}\z"),
+            ("%", true) => format!(r"\A(.*?){pattern}\z"),
+            _ => unreachable!(),
+        };
+        if let Some(parts) = compile(&expression)?.captures(value) {
+            out.push_str(&parts[1]);
+        } else {
+            out.push_str(value);
+        }
+    }
     Ok(())
 }
 
@@ -598,6 +690,9 @@ fn expand_braced(body: &str, vars: &BTreeMap<String, String>, out: &mut String) 
         return Ok(());
     }
     let rest = &body[name_end..];
+    if rest.starts_with(['#', '%', '/']) {
+        return expand_pattern_modifier(value.unwrap_or_default(), rest, vars, out);
+    }
     let (op, word) = if let Some(w) = rest.strip_prefix(":-") {
         (":-", w)
     } else if let Some(w) = rest.strip_prefix(":?") {
@@ -690,9 +785,85 @@ mod tests {
         assert_eq!(parsed[0].keyword, "from");
         assert_eq!(parsed[0].args, "alpine:3.22");
         assert_eq!(parsed[1].keyword, "run");
-        assert_eq!(parsed[1].args, "echo one && echo two");
+        assert_eq!(parsed[1].args, "echo one   && echo two");
         assert_eq!(parsed[2].keyword, "copy");
     }
+    #[test]
+    fn joins_physical_lines_without_changing_argument_text() {
+        let instructions = parse(concat!(
+            "\u{feff}# EsCaPe = `\r\n",
+            "FROM al`  \r\n",
+            "pine\r\n",
+            "ENV KEY=\"one `\n",
+            "  # ignored\n",
+            "\n",
+            "  two\"\n",
+            "COPY --from=bu`\n",
+            "ilder /bin /bin\n",
+        ))
+        .unwrap();
+        assert_eq!(instructions[0].args, "alpine");
+        assert_eq!(instructions[1].line, 4);
+        assert_eq!(instructions[1].args, "KEY=\"one   two\"");
+        assert_eq!(
+            copy_prefix(&instructions[2].args, true)
+                .unwrap()
+                .from
+                .as_deref(),
+            Some("builder")
+        );
+        assert!(parse("# escape=`\n# escape=\\\nFROM scratch").is_err());
+        // A parser directive following an ordinary comment is a comment too.
+        assert_eq!(
+            parse("# title\n# escape=`\nFROM scr\\\natch").unwrap()[0].args,
+            "scratch"
+        );
+    }
+
+    #[test]
+    fn quoted_mount_targets_preserve_literal_stage_dependencies() {
+        let mut args = r#"--mount=from=build,target="/opt/my files" echo done"#;
+        let (_, flags) = next_run_flag(&mut args).unwrap().unwrap();
+        let options = mount_options(flags).unwrap();
+        assert_eq!(options.from.as_deref(), Some("build"));
+        assert_eq!(options.fields, [("target", r#""/opt/my files""#)]);
+        assert_eq!(args, "echo done");
+        assert!(mount_options("from=${NAME##*/}").is_err_and(|err| err.is_unsupported()));
+    }
+
+    #[test]
+    fn expands_dockerfile_pattern_modifiers() {
+        let vars = BTreeMap::from([
+            ("PATH".to_owned(), "org/bin/tool.tar.gz".to_owned()),
+            ("DOT".to_owned(), ".".to_owned()),
+            ("GLOB".to_owned(), "one*two?three".to_owned()),
+            ("UNICODE".to_owned(), "café".to_owned()),
+        ]);
+        for (expression, expected) in [
+            ("${PATH#*/}", "bin/tool.tar.gz"),
+            ("${PATH##*/}", "tool.tar.gz"),
+            ("${PATH%.*}", "org/bin/tool.tar"),
+            ("${PATH%%.*}", "org/bin/tool"),
+            ("${PATH%.zip}", "org/bin/tool.tar.gz"),
+            ("${PATH/./-}", "org/bin/tool-tar.gz"),
+            ("${PATH//${DOT}/-}", "org/bin/tool-tar-gz"),
+            ("${PATH/${PATH##*/}/new}", "org/bin/new"),
+            (r"${PATH//\//_}", "org_bin_tool.tar.gz"),
+            (r#"${PATH//"/"/_}"#, "org_bin_tool.tar.gz"),
+            (r"${GLOB#*\*}", "two?three"),
+            (r"${GLOB/\?/!}", "one*two!three"),
+            ("${UNICODE%?}", "caf"),
+            ("${UNDEFINED:-${PATH##*/}}", "tool.tar.gz"),
+        ] {
+            assert_eq!(
+                expand_value(expression, &vars).unwrap(),
+                expected,
+                "{expression}"
+            );
+        }
+        assert!(expand_value("${PATH/missing}", &vars).is_err());
+    }
+
     #[test]
     fn expands_quotes_escapes_and_defaults() {
         let vars = BTreeMap::from([
@@ -720,8 +891,37 @@ mod tests {
             expand_value(r#""quoted" and \$A"#, &vars).unwrap(),
             "quoted and $A"
         );
+        assert_eq!(
+            expand_words(r#""a\b" a\b "a\$A""#, &vars).unwrap(),
+            [r"a\b", "ab", "a$A"]
+        );
         assert!(expand_words(r#"unterminated "quote"#, &vars).is_err());
         assert!(expand_words("${MISSING:?must be set}", &vars).is_err());
+    }
+
+    #[test]
+    fn onbuild_can_defer_multiple_inline_files() {
+        let instructions = parse(concat!(
+            "ONBUILD COPY <<config.json <<-'readme.txt' /app/\n",
+            "{}\nconfig.json\n",
+            "\t$LITERAL\n\treadme.txt\n",
+            "ENV TEXT=<<literal\n",
+            "COPY <<123 /out\nbody\n123\n",
+        ))
+        .unwrap();
+        assert_eq!(instructions.len(), 3);
+        assert_eq!(
+            instructions[0].args,
+            "COPY <<config.json <<-'readme.txt' /app/"
+        );
+        let docs = &instructions[0].heredocs;
+        assert_eq!(docs[0].marker, "config.json");
+        assert_eq!(docs[0].content, "{}\n");
+        assert_eq!(docs[1].marker, "readme.txt");
+        assert_eq!(docs[1].content, "$LITERAL\n");
+        assert!(!docs[1].expand);
+        assert!(instructions[1].heredocs.is_empty());
+        assert_eq!(instructions[2].heredocs[0].marker, "123");
     }
 
     #[test]
@@ -751,7 +951,7 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[1].keyword, "run");
-        assert_eq!(parsed[1].args, "echo one && echo two");
+        assert_eq!(parsed[1].args, "echo one   && echo two");
         assert_eq!(parsed[2].keyword, "copy");
         assert_eq!(parsed[2].heredocs[0].content, "${TEMPLATE}\n");
         assert!(!parsed[2].heredocs[0].expand);
