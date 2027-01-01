@@ -1,7 +1,7 @@
 //! Translate the supported Compose service fields to a native OCI request.
 use crate::{
-    Project, Result, Value, array, identifier, keys, map,
-    plan::{OWNER, PROJECT, SERVICE, flag, scope},
+    Project, Result, Value, array, flag, identifier, keys, map,
+    plan::{OWNER, PROJECT, SERVICE, scope},
     read, scalar, text,
 };
 use roka_oci::service::{Limits, Mount, Network, Program, PublishedPort, Secret, Service};
@@ -408,7 +408,9 @@ fn tmpfs(value: &str) -> Result<Mount> {
 
 fn options(s: &Value, service: &mut Service) -> Result<()> {
     let setting = |key: &str| s.get(key).map(scalar).transpose();
-    service.hostname = setting("hostname")?;
+    if let Some(hostname) = setting("hostname")? {
+        service.set_hostname(hostname)?;
+    }
     service.workdir = setting("working_dir")?;
     service.restart = match setting("restart")?.as_deref() {
         Some("no") | None => None,

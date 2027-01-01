@@ -69,6 +69,31 @@ roka compose ps -a --format json
 - Repeating `up` preserves matching containers and replaces changed services. Use `--force-recreate` to replace all selected containers. `--remove-orphans` on `up` or `down` removes services deleted from the file. Failed startup can leave containers available for inspection. Use `ps -a` and `logs` to diagnose them.
 - `stop`, `start` and `restart` operate on existing containers. `exec` runs a noninteractive command. Use `roka exec -it NAME sh` for a terminal.
 
+## Container names and DNS
+
+On the same machine, services sharing a Compose network can use the service name and container port, such as `cache:6379`. Roka creates a private default network for each project. No host port is required for this traffic.
+
+Use Compose `hostname` for the name a process sees inside its container. Use `networks.<network>.aliases` for additional DNS names that peers on that network can use.
+
+```yaml
+services:
+  cache:
+    image: redis:7-alpine
+    hostname: cache-1
+    networks:
+      default:
+        aliases: [sessions]
+```
+
+Roka also accepts these settings on the command line. Compose overrides apply to this invocation of `up`. If a service joins several networks, specify the network key, for example `--network-alias cache@backend=sessions`.
+
+```sh
+roka compose up -d --hostname cache=cache-1 --network-alias cache=sessions cache
+roka run -d --name cache --hostname cache-1 --network apps --network-alias sessions redis:7-alpine
+```
+
+These names are private to the container networks. They do not register a domain on the host or route traffic between machines.
+
 ## Compatibility
 
 This is a subset of the Compose specification. Roka supports local Dockerfile contexts, build args and targets, image references, environment files, short and long port and mount forms, service DNS and aliases, bridge networks, named volumes, tmpfs, secrets and configs, health checks, dependency conditions, replica counts, restart policies and common resource limits. YAML anchors, mapping merges, command replacement, mount replacement by target, `!override` and list resets are supported.
@@ -141,6 +166,27 @@ let host: Option<&str> = project.metadata().at("/services/web/x-routing/host")?;
 ```
 
 `Options::resolve` accepts multiple files and uses only explicitly supplied variables. It reads referenced service environment files. Treat resolved values as sensitive.
+
+### Assign services to machines
+
+Consider `web` requiring `migrate` to complete successfully and `migrate` requiring `db` to be healthy. A scheduler can inspect both dependencies even on a machine assigned only `web`. The graph includes every active service, including services with no dependencies. It contains no environment values, images or mounted file contents.
+
+```rust
+let graph = project.dependency_graph()?;
+let local = graph.select(&["web".into()], false)?;
+for (consumer, target, edge) in graph.external_dependencies(local) {
+    println!("{consumer} needs {target} to satisfy {:?}", edge.condition);
+}
+let migration_inputs = graph.dependencies("migrate").unwrap();
+```
+
+This also works without the engine. Use `DependencyGraph::from_model(&model)` if your application already has a JSON model. That method reads the supplied services directly, before any further interpolation or profile filtering.
+
+With the engine enabled, `project.plan_for(&["web".into()], false)?` compiles just the assigned services. It skips mounted secrets and configs for other services. An empty assignment returns an error. Pass `true` to include transitive dependencies. Use `project.plan()?` for the entire project.
+
+Both `plan_for` and `Plan::select` retain the original graph in `plan.dependency_graph()`. The caller must satisfy `plan.external_dependencies()` before calling `up`. Roka enforces dependency order and readiness between selected services. The CLI equivalent for an exact assignment is `roka compose up -d --no-deps web`.
+
+For cross-machine connections the embedding application supplies a reachable endpoint and a route. A Linux controller with a running DNS and traffic relay can attach `roka_oci::service::Network::native(name, id)` to each selected service's `request.networks` alongside its project bridge. Roka forwards DNS through the gateway and keeps local aliases on the project bridge. The controller manages remote service discovery, access policy and forwarding. A dependency declaration alone does not create a network route.
 
 ### Run a project
 

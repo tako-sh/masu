@@ -66,6 +66,7 @@ services:
 #[derive(Default)]
 struct Supervisor {
     tasks: BTreeMap<String, Value>,
+    networks: BTreeMap<String, roka_oci::network::NetworkSpec>,
     tags: BTreeMap<String, String>,
     volumes: BTreeSet<String>,
     events: Vec<String>,
@@ -109,6 +110,7 @@ impl Supervisor {
                 let service = &spec.labels["com.docker.compose.service"];
                 assert!(spec.image.starts_with("sha256:"));
                 assert!(!v.to_string().contains("private-extension"));
+                self.networks.insert(service.clone(), spec.network.clone());
                 self.events.push(format!("run {service}"));
                 let id = format!("{:064x}", self.events.len());
                 for mount in &spec.mounts {
@@ -362,4 +364,102 @@ services:
             .values()
             .all(|task| task["name"] == "test-db-1")
     );
+}
+
+#[tokio::test]
+async fn split_host_up_waits_only_for_local_dependencies_and_scopes_aliases() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    fs::create_dir(home.join("roka-oci")).unwrap();
+    fs::write(
+        home.join("compose.yaml"),
+        r#"
+services:
+  api:
+    image: redis:7
+    hostname: original
+    networks: {front: {}, back: {aliases: [previous]}}
+    depends_on:
+      db: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
+  db:
+    image: redis:7
+    networks: [back]
+    healthcheck: {test: [CMD, redis-cli, ping]}
+  migrate:
+    image: remote-only
+    depends_on: [storage]
+  storage:
+    image: remote-only
+    secrets: [private]
+secrets: {private: {file: unavailable-on-this-host}}
+networks: {front: {}, back: {}}
+"#,
+    )
+    .unwrap();
+    let socket = UnixListener::bind(home.join("roka-oci/control.sock")).unwrap();
+    let mut engine = Supervisor::default();
+    engine
+        .run(
+            home,
+            &socket,
+            &[
+                "up",
+                "-d",
+                "--no-deps",
+                "--hostname",
+                "api=web-1",
+                "--network-alias",
+                "api@back=web.internal",
+                "--network-alias",
+                "db=primary",
+                "api",
+                "db",
+            ],
+        )
+        .await;
+    assert_eq!(engine.events, ["run db", "watch test-db-1", "run api"]);
+    let api = &engine.networks["api"];
+    assert_eq!(api.hostname.as_deref(), Some("web-1"));
+    assert_eq!(engine.networks["db"].networks[0].aliases, ["db", "primary"]);
+    for net in &api.networks {
+        if net.name.ends_with("_front") {
+            assert_eq!(net.aliases, ["api"]);
+        } else {
+            assert_eq!(net.aliases, ["api", "previous", "web.internal"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_or_ambiguous_names_fail_before_connecting_to_the_engine() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join("compose.yaml"),
+        "services: {api: {image: web, networks: [a, b]}}\nnetworks: {a: {}, b: {}}",
+    )
+    .unwrap();
+    for (flag, value, expected) in [
+        ("--hostname", "api=bad..name", "invalid container hostname"),
+        ("--network-alias", "api=peer", "multiple networks"),
+        (
+            "--network-alias",
+            "api@a=bad/alias",
+            "invalid network alias",
+        ),
+        ("--network-alias", "unknown=peer", "not selected"),
+    ] {
+        let output = cli(temp.path())
+            .current_dir(temp.path())
+            .env_remove("COMPOSE_FILE")
+            .args(["compose", "-p", "test", "up", "-d", flag, value])
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{output:?}"
+        );
+    }
 }

@@ -771,6 +771,8 @@ async fn run_resolves_files_and_maps_service_options_before_launch() {
         "K",
         "--network",
         "apps",
+        "--hostname",
+        "web-1.internal",
         "--network-alias",
         "api",
         "-v",
@@ -791,6 +793,7 @@ async fn run_resolves_files_and_maps_service_options_before_launch() {
         let s = &msg["Launch"]["service"];
         assert_eq!(s["job"], true);
         assert_eq!(s["env"], json!([["B", "x=y z "], ["K", "new"]]));
+        assert_eq!(s["hostname"], "web-1.internal");
         assert_eq!(s["networks"][0]["aliases"], json!(["web", "api"]));
         assert_eq!(s["networks"][0]["name"], "apps");
         assert_eq!(s["networks"][0]["dns"], true);

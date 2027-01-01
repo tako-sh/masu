@@ -1,7 +1,8 @@
 //! Compile a resolved document into project-scoped service requests.
 //! Extensions never participate in runtime fingerprints or ownership labels.
 use crate::{
-    Environment, Project, Result, Value, identifier, keys, map, model::project_name, service, text,
+    Condition, Dependency, DependencyGraph, Environment, Project, Result, Value, flag, identifier,
+    keys, map, model::project_name, service, text,
 };
 use roka_oci::service::Service;
 use serde::{Deserialize, Serialize};
@@ -72,22 +73,6 @@ impl Build {
     }
 }
 
-pub(crate) fn flag(v: &Value, key: &str) -> Result<bool> {
-    match v.get(key) {
-        None | Some(Value::Bool(false)) => Ok(false),
-        Some(Value::Bool(true)) => Ok(true),
-        Some(Value::String(s)) if s == "true" || s == "false" => Ok(s == "true"),
-        _ => Err(format!("expected boolean '{key}'")),
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Condition {
-    Started,
-    Healthy,
-    Completed,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PlannedService {
     pub name: String,
@@ -95,6 +80,7 @@ pub struct PlannedService {
     /// assigns each replica its own name immediately before launch.
     pub request: Service,
     pub replicas: u32,
+    /// Direct active dependencies, including those outside the selected services.
     pub dependencies: BTreeMap<String, Condition>,
     /// Another service requires this one to exit successfully.
     pub completion_required: bool,
@@ -109,6 +95,7 @@ pub struct Plan {
     /// Dependency order, with deterministic tie breaking.
     pub services: Vec<PlannedService>,
     pub volumes: Vec<String>,
+    graph: DependencyGraph,
     // Disabled profiles and unselected services are never orphans.
     pub(crate) declared: BTreeSet<String>,
 }
@@ -123,7 +110,7 @@ pub(crate) fn scope(project: &str) -> String {
 }
 
 impl Plan {
-    pub(crate) fn new(project: &Project) -> Result<Self> {
+    pub(crate) fn new(project: &Project, selection: Option<(&[String], bool)>) -> Result<Self> {
         let name = project.name()?;
         project_name(name)?;
         let model = &project.model;
@@ -162,19 +149,47 @@ impl Plan {
         if definitions.is_empty() {
             return Err("no active services".into());
         }
-        let mut pending = BTreeMap::new();
-        let mut jobs = BTreeSet::new();
+        let graph = project.dependency_graph()?;
+        let selected = match selection {
+            Some((names, include_dependencies)) => graph.select(names, include_dependencies)?,
+            None => graph.order().iter().map(String::as_str).collect(),
+        };
+        // An incoming completion edge makes this a job even if its consumer
+        // runs elsewhere. Derive this from the full graph before projecting.
+        let jobs: BTreeSet<_> = graph
+            .order()
+            .iter()
+            .flat_map(|name| graph.dependencies(name).unwrap())
+            .filter(|(_, dep)| dep.condition == Condition::Completed)
+            .map(|(target, _)| target.as_str())
+            .collect();
+        let mut services = Vec::with_capacity(selected.len());
         let mut names = BTreeSet::new();
         let mut published = BTreeSet::new();
-        for (key, s) in definitions {
-            identifier(key)?;
-            let entry =
-                PlannedService::new(project, key, s).map_err(|e| format!("services.{key}: {e}"))?;
-            for (dependency, condition) in &entry.dependencies {
-                if *condition == Condition::Completed {
-                    jobs.insert(dependency.clone());
+        let mut replicas = BTreeMap::new();
+        for key in selected {
+            let mut entry = PlannedService::new(
+                project,
+                key,
+                &definitions[key],
+                graph.dependencies(key).unwrap(),
+            )
+            .map_err(|e| format!("services.{key}: {e}"))?;
+            entry.completion_required = jobs.contains(key);
+            // Only native Linux offers a user manager for durable job records.
+            // In the Mac VM observe the exit of an ordinary non-restarting task.
+            entry.request.job = entry.completion_required && cfg!(target_os = "linux");
+            if entry.completion_required && entry.request.restart.is_some() {
+                return Err(format!("job {key} cannot restart"));
+            }
+            if entry.replicas > 0 {
+                for dep in entry.dependencies.keys() {
+                    if replicas.get(dep.as_str()) == Some(&0) {
+                        return Err(format!("dependency {dep} has no replicas"));
+                    }
                 }
             }
+            replicas.insert(key, entry.replicas);
             for index in 1..=entry.replicas {
                 if !names.insert(entry.container_name(name, index)) {
                     return Err(format!("duplicate container name for {key}"));
@@ -185,43 +200,13 @@ impl Plan {
                     }
                 }
             }
-            pending.insert(key.clone(), entry);
-        }
-        for service in pending.values().filter(|s| s.replicas > 0) {
-            for dep in service.dependencies.keys() {
-                if pending[dep].replicas == 0 {
-                    return Err(format!("dependency {dep} has no replicas"));
-                }
-            }
-        }
-        let mut services = vec![];
-        let mut ready = BTreeSet::new();
-        while !pending.is_empty() {
-            let next = pending
-                .iter()
-                .find(|(_, s)| s.dependencies.keys().all(|n| ready.contains(n)))
-                .map(|(name, _)| name.clone())
-                .ok_or_else(|| {
-                    format!(
-                        "dependency cycle involving {}",
-                        pending.keys().cloned().collect::<Vec<_>>().join(", ")
-                    )
-                })?;
-            let mut s = pending.remove(&next).unwrap();
-            s.completion_required = jobs.contains(&next);
-            // Only native Linux offers a user manager for durable job records.
-            // In the Mac VM observe the exit of an ordinary non-restarting task.
-            s.request.job = s.completion_required && cfg!(target_os = "linux");
-            if s.completion_required && s.request.restart.is_some() {
-                return Err(format!("job {next} cannot restart"));
-            }
-            ready.insert(next);
-            services.push(s);
+            services.push(entry);
         }
         Ok(Self {
             name: name.into(),
             services,
             volumes,
+            graph,
             declared: definitions
                 .keys()
                 .chain(&project.inactive_services)
@@ -230,30 +215,74 @@ impl Plan {
         })
     }
 
-    /// Restrict startup to requested services and their transitive prerequisites.
+    /// Add a DNS name to one project network. Multi-network services must
+    /// specify the Compose network key so an alias never leaks to another bridge.
+    pub fn add_network_alias(
+        &mut self,
+        service: &str,
+        network: Option<&str>,
+        alias: &str,
+    ) -> Result<()> {
+        identifier(alias).map_err(|_| "invalid network alias")?;
+        let request = &mut self
+            .services
+            .iter_mut()
+            .find(|s| s.name == service)
+            .ok_or_else(|| format!("service '{service}' is not selected"))?
+            .request;
+        let mut candidates = request
+            .networks
+            .iter_mut()
+            .filter(|n| n.dns && n.native_id.is_none());
+        let attachment = if let Some(key) = network {
+            let name = format!("{}_{key}", scope(&self.name));
+            candidates
+                .find(|n| n.name == name)
+                .ok_or_else(|| format!("service '{service}' is not attached to network '{key}'"))?
+        } else {
+            let first = candidates.next().ok_or("service has no DNS network")?;
+            if candidates.next().is_some() {
+                return Err(format!(
+                    "service '{service}' has multiple networks, specify a network"
+                ));
+            }
+            first
+        };
+        if !attachment.aliases.iter().any(|n| n == alias) {
+            attachment.aliases.push(alias.into());
+        }
+        Ok(())
+    }
+
+    /// The complete active project graph, independent of the local selection.
+    pub fn dependency_graph(&self) -> &DependencyGraph {
+        &self.graph
+    }
+
+    /// Direct (consumer, prerequisite, settings) edges leaving this selection.
+    /// Satisfy these conditions before calling up. Only local edges are awaited.
+    pub fn external_dependencies(&self) -> impl Iterator<Item = (&str, &str, &Dependency)> {
+        self.graph
+            .external_dependencies(self.services.iter().map(|s| s.name.as_str()))
+    }
+
+    /// Narrow the executable services without changing the project graph.
+    /// Empty names leave this plan unchanged. Use Project::plan_for to compile
+    /// independent assignments without reading unselected secrets and configs.
     pub fn select(&mut self, names: &[String], dependencies: bool) -> Result<()> {
         if names.is_empty() {
             return Ok(());
         }
-        let mut selected: BTreeSet<_> = names.iter().cloned().collect();
-        for name in names {
-            if !self.services.iter().any(|s| s.name == *name) {
-                return Err(format!("unknown service '{name}'"));
-            }
+        let selected: BTreeSet<_> = self
+            .graph
+            .select(names, dependencies)?
+            .into_iter()
+            .collect();
+        let current: BTreeSet<_> = self.services.iter().map(|s| s.name.as_str()).collect();
+        if let Some(name) = selected.difference(&current).next() {
+            return Err(format!("service '{name}' is outside this plan"));
         }
-        if dependencies {
-            for service in self.services.iter().rev() {
-                if selected.contains(&service.name) {
-                    selected.extend(service.dependencies.keys().cloned());
-                }
-            }
-        }
-        self.services.retain(|s| selected.contains(&s.name));
-        if !dependencies {
-            for s in &mut self.services {
-                s.dependencies.retain(|name, _| selected.contains(name));
-            }
-        }
+        self.services.retain(|s| selected.contains(s.name.as_str()));
         Ok(())
     }
 }
@@ -266,7 +295,12 @@ impl PlannedService {
             .unwrap_or_else(|| format!("{project}-{}-{index}", self.name))
     }
 
-    fn new(project: &Project, name: &str, s: &Value) -> Result<Self> {
+    fn new(
+        project: &Project,
+        name: &str,
+        s: &Value,
+        edges: &BTreeMap<String, Dependency>,
+    ) -> Result<Self> {
         let build = s.get("build").map(Build::parse).transpose()?;
         let image = match s.get("image") {
             Some(value) => text(value)?.to_owned(),
@@ -295,25 +329,12 @@ impl PlannedService {
             return Err("cannot scale container_name".into());
         }
         let mut dependencies = BTreeMap::new();
-        if let Some(deps) = s.get("depends_on") {
-            for (dep, v) in map(deps)? {
-                keys(v, &["condition", "required", "restart"])?;
-                if flag(v, "restart")? {
-                    return Err("depends_on.restart is unsupported".into());
-                }
-                if project.service(dep).is_none() {
-                    if v["required"] == false {
-                        continue;
-                    }
-                    return Err(format!("undefined dependency '{dep}'"));
-                }
-                let condition = match text(&v["condition"])? {
-                    "service_started" => Condition::Started,
-                    "service_healthy" => Condition::Healthy,
-                    "service_completed_successfully" => Condition::Completed,
-                    _ => return Err("invalid depends_on condition".into()),
-                };
-                dependencies.insert(dep.clone(), condition);
+        for (dep, settings) in edges {
+            if settings.restart {
+                return Err("depends_on.restart is unsupported".into());
+            }
+            if project.service(dep).is_some() {
+                dependencies.insert(dep.clone(), settings.condition);
             }
         }
         let pull_policy = s

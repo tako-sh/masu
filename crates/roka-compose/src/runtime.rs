@@ -264,6 +264,10 @@ impl Plan {
     pub async fn up(&self, options: UpOptions) -> Result<Vec<Container>> {
         let _lock = self.lock().await?;
         let mut desired = BTreeMap::new();
+        let external: BTreeSet<_> = self
+            .external_dependencies()
+            .map(|(service, target, _)| (service, target))
+            .collect();
         let mut available = BTreeSet::new();
         for s in &self.services {
             if s.replicas > 128 {
@@ -271,7 +275,9 @@ impl Plan {
             }
             if s.replicas > 0 {
                 for dep in s.dependencies.keys() {
-                    if !available.contains(dep) {
+                    if !available.contains(dep)
+                        && !external.contains(&(s.name.as_str(), dep.as_str()))
+                    {
                         return Err(format!("dependency {dep} has no ready slot"));
                     }
                 }
@@ -337,6 +343,9 @@ impl Plan {
                 continue;
             }
             for (dep, condition) in &service.dependencies {
+                if external.contains(&(service.name.as_str(), dep.as_str())) {
+                    continue;
+                }
                 let ids = started
                     .get(dep.as_str())
                     .ok_or_else(|| format!("dependency {dep} has no replicas"))?;

@@ -191,6 +191,27 @@ impl std::fmt::Debug for Service {
 }
 
 impl Service {
+    /// Set the container's own Linux hostname. Network DNS aliases are separate.
+    pub fn set_hostname(&mut self, hostname: String) -> Result<(), String> {
+        // Linux limits the whole UTS name to 64 bytes. Each DNS label must
+        // also fit into 63 bytes and begin and end with a letter or digit.
+        if hostname.len() > 64
+            || hostname.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err("invalid container hostname".into());
+        }
+        self.hostname = Some(hostname);
+        Ok(())
+    }
+
     pub fn new(image: &str, name: Option<&str>) -> Self {
         Self {
             image: image.into(),

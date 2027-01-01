@@ -109,6 +109,9 @@ pub async fn run(
             target,
         })
         .collect();
+    if let Some(hostname) = args.hostname {
+        service.set_hostname(hostname)?;
+    }
     service.user = args.user;
     service.read_only = args.read_only;
     service.limits.cpus = args.cpus;

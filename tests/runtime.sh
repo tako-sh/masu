@@ -131,8 +131,9 @@ roka volume ls --json | jq -e 'index("records") == null'
 
 # Verify actual DNS and application traffic on a shared bridge without
 # publishing the server on a host port.
-roka run -d --name greeting --network services --network-alias hello "$client" \
+roka run -d --name greeting --hostname greeting-1 --network services --network-alias hello "$client" \
     /bin/busybox sh -c 'echo welcome > /index.html; exec /bin/busybox httpd -f -p 8080 -h /'
+test "$(roka exec greeting /bin/busybox hostname)" = greeting-1
 test "$(roka run --rm --network services "$client" /bin/busybox wget -T 5 -qO- http://hello:8080/)" = welcome
 timeout 20 roka events greeting > "$work/events.jsonl" &
 watcher=$!

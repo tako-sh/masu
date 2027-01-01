@@ -81,6 +81,14 @@ enum Action {
         /// Start only the selected services
         #[arg(long)]
         no_deps: bool,
+        /// Override the hostname inside a service's containers (repeatable)
+        #[arg(long, value_name = "SERVICE=NAME")]
+        #[serde(skip)]
+        hostname: Vec<String>,
+        /// Add a DNS alias on one project network (repeatable)
+        #[arg(long, value_name = "SERVICE[@NETWORK]=NAME")]
+        #[serde(skip)]
+        network_alias: Vec<String>,
         /// Override replica counts (repeatable)
         #[arg(long, value_name = "SERVICE=N")]
         scale: Vec<String>,
@@ -274,8 +282,39 @@ impl Compose {
                     serde_json::json!(count.parse::<u32>().map_err(|_| "invalid replica count")?);
             }
         }
-        let mut plan = project.plan()?;
-        plan.select(services, deps)?;
+        let mut plan = if services.is_empty() {
+            project.plan()?
+        } else {
+            project.plan_for(services, deps)?
+        };
+        if let Action::Up {
+            hostname,
+            network_alias,
+            ..
+        } = &self.action
+        {
+            for setting in hostname {
+                let (service, value) = setting
+                    .split_once('=')
+                    .ok_or("--hostname expects SERVICE=NAME")?;
+                let selected = plan
+                    .services
+                    .iter_mut()
+                    .find(|s| s.name == service)
+                    .ok_or_else(|| format!("service '{service}' is not selected"))?;
+                selected.request.set_hostname(value.into())?;
+            }
+            for setting in network_alias {
+                let (target, alias) = setting
+                    .split_once('=')
+                    .ok_or("--network-alias expects SERVICE[@NETWORK]=NAME")?;
+                let (service, network) = match target.split_once('@') {
+                    Some((service, network)) => (service, Some(network)),
+                    None => (target, None),
+                };
+                plan.add_network_alias(service, network, alias)?;
+            }
+        }
         if let Action::Config {
             format,
             services,

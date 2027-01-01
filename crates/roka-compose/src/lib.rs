@@ -15,6 +15,7 @@
 //! Use [`ComposeFile::metadata`] to read application-specific structs with Serde.
 //! Disable default features to omit the engine, builder and runtime dependencies.
 mod environment;
+mod graph;
 mod metadata;
 mod model;
 #[cfg(feature = "engine")]
@@ -25,10 +26,11 @@ mod runtime;
 mod service;
 
 pub use environment::{Environment, read_env_file};
+pub use graph::{Condition, Dependency, DependencyGraph};
 pub use metadata::Metadata;
 pub use model::{ComposeFile, Options, Project, extensions};
 #[cfg(feature = "engine")]
-pub use plan::{Build, Condition, Plan, PlannedService};
+pub use plan::{Build, Plan, PlannedService};
 #[cfg(all(feature = "engine", target_os = "linux"))]
 pub use runtime::{BuildMode, Container, UpOptions, containers};
 pub use serde_json::Value;
@@ -47,6 +49,15 @@ fn read(path: &Path) -> Result<String> {
         return Err(format!("{} exceeds 16 MiB", path.display()));
     }
     Ok(text)
+}
+
+pub(crate) fn flag(v: &Value, key: &str) -> Result<bool> {
+    match v.get(key) {
+        None | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(Value::String(s)) if s == "true" || s == "false" => Ok(s == "true"),
+        _ => Err(format!("expected boolean '{key}'")),
+    }
 }
 
 fn scalar(value: &Value) -> Result<String> {

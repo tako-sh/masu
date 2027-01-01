@@ -309,6 +309,10 @@ pub struct RunArgs {
     /// Assign a container name
     #[arg(long)]
     pub(crate) name: Option<String>,
+    /// Hostname inside the container (use --network-alias for peer DNS)
+    #[arg(long)]
+    #[serde(default)]
+    pub(crate) hostname: Option<String>,
     /// Forward a loopback TCP port (repeatable)
     #[arg(short,long,value_name="HOST:CONTAINER",value_parser=port)]
     pub(crate) publish: Vec<(u16, u16)>,

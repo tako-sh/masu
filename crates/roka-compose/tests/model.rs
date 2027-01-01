@@ -250,3 +250,99 @@ fn invalid_or_unsafe_definitions_fail_closed() {
     );
     assert!(ComposeFile::parse("services: {}\nservices: {}").is_err());
 }
+
+#[test]
+fn partial_plans_keep_remote_edges_and_jobs_without_remote_payloads() -> Result<()> {
+    let mut project = Options::new("/test").resolve(&[ComposeFile::parse(
+        r#"
+services:
+  api:
+    image: web
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      cache: {condition: service_healthy}
+  cache: {image: redis}
+  migrate:
+    image: tool
+    depends_on: {db: {condition: service_healthy}}
+  db:
+    image: database
+    environment: {PASSWORD: private-db-value}
+  unrelated: {image: private-image}
+"#,
+    )?])?;
+    let graph = project.dependency_graph()?;
+    let local = ["api".into(), "cache".into()];
+    let mut plan = project.plan()?;
+    plan.select(&local, false)?;
+    let wire = serde_json::to_string(&plan).unwrap();
+    assert!(!wire.contains("private-db-value"));
+    assert!(!wire.contains("private-image"));
+    let plan: Plan = serde_json::from_str(&wire).unwrap();
+    assert_eq!(plan.dependency_graph(), &graph);
+    assert_eq!(plan.services.len(), 2);
+    assert_eq!(
+        plan.services[1].dependencies["migrate"],
+        Condition::Completed
+    );
+    assert_eq!(plan.services[1].dependencies["cache"], Condition::Healthy);
+    assert_eq!(
+        plan.dependency_graph().dependencies("migrate").unwrap()["db"].condition,
+        Condition::Healthy
+    );
+    let external = plan.external_dependencies().collect::<Vec<_>>();
+    assert_eq!(external.len(), 1);
+    assert_eq!(
+        (external[0].0, external[0].1, external[0].2.condition),
+        ("api", "migrate", Condition::Completed)
+    );
+    let job = project.plan_for(&["migrate".into()], false)?;
+    assert!(job.services[0].completion_required);
+    assert_eq!(job.dependency_graph(), &graph);
+    let closure = project.plan_for(&["api".into()], true)?;
+    assert_eq!(closure.services.len(), 4);
+    assert_eq!(closure.external_dependencies().count(), 0);
+    assert!(project.plan_for(&[], false).is_err());
+
+    project.model["secrets"] = json!({"password":{"environment":"NO_LOCAL_PASSWORD"}});
+    project.model["services"]["db"]["secrets"] = json!([{"source":"password"}]);
+    assert!(project.plan().is_err());
+    let compiled = project.plan_for(&local, false)?;
+    assert_eq!(compiled.dependency_graph(), &graph);
+    assert_eq!(serde_json::to_string(&compiled).unwrap(), wire);
+    Ok(())
+}
+
+#[test]
+fn network_aliases_stay_on_one_bridge_and_preserve_service_names() -> Result<()> {
+    let mut p = plan(
+        r#"
+services:
+  api:
+    image: web
+    hostname: app-1.example
+    networks:
+      front: {}
+      back: {aliases: [app]}
+networks: {front: {}, back: {}}
+"#,
+    )?;
+    assert!(p.add_network_alias("api", None, "public").is_err());
+    assert!(
+        p.add_network_alias("api", Some("missing"), "public")
+            .is_err()
+    );
+    for _ in 0..2 {
+        p.add_network_alias("api", Some("back"), "app.internal")?;
+    }
+    let request = &p.services[0].request;
+    assert_eq!(request.hostname.as_deref(), Some("app-1.example"));
+    for network in &request.networks {
+        if network.name.ends_with("_back") {
+            assert_eq!(network.aliases, ["api", "app", "app.internal"]);
+        } else {
+            assert_eq!(network.aliases, ["api"]);
+        }
+    }
+    Ok(())
+}

@@ -146,8 +146,20 @@ impl Project {
     }
     #[cfg(feature = "engine")]
     pub fn plan(&self) -> Result<crate::Plan> {
-        crate::Plan::new(self)
+        crate::Plan::new(self, None)
     }
+
+    /// Compile just this machine's services. With include_dependencies set to
+    /// false the caller is responsible for satisfying external prerequisites.
+    /// Empty assignments are rejected so they can never start the whole project.
+    #[cfg(feature = "engine")]
+    pub fn plan_for(&self, names: &[String], include_dependencies: bool) -> Result<crate::Plan> {
+        if names.is_empty() {
+            return Err("no services selected".into());
+        }
+        crate::Plan::new(self, Some((names, include_dependencies)))
+    }
+
     pub fn yaml(&self) -> Result<String> {
         serde_yaml_ng::to_string(&self.model).map_err(|_| "cannot render Compose YAML".into())
     }
@@ -243,6 +255,18 @@ impl Options {
             {
                 excluded.insert(key.clone());
                 continue;
+            }
+            // Fill defaults once. An override of one dependency field must
+            // preserve the other fields inherited from earlier files.
+            if let Some(deps) = s.get_mut("depends_on").and_then(Value::as_object_mut) {
+                for options in deps.values_mut() {
+                    if options["condition"].is_null() {
+                        options["condition"] = json!("service_started");
+                    }
+                    if options["required"].is_null() {
+                        options["required"] = json!(true);
+                    }
+                }
             }
             service_env(s, &dir, &env).map_err(|e| format!("services.{key}: {e}"))?;
             if (s["networks"].is_null() || s["networks"].as_object().is_some_and(Map::is_empty))
@@ -455,14 +479,6 @@ fn normalize(s: &mut Value, dir: &Path, env: &Environment) -> Result<()> {
                     *options = json!({});
                 }
                 map(options)?;
-                if field == "depends_on" {
-                    if options["condition"].is_null() {
-                        options["condition"] = json!("service_started");
-                    }
-                    if options["required"].is_null() {
-                        options["required"] = json!(true);
-                    }
-                }
             }
         }
     }
