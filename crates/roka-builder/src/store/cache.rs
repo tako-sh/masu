@@ -297,6 +297,16 @@ impl Store {
         Ok(lock)
     }
 
+    pub(crate) fn lock_cache_mount(&self, key: &str, exclusive: bool) -> Result<File> {
+        let lock = Self::lock_file(&self.lock_path(key))?;
+        if exclusive {
+            lock.lock()?;
+        } else {
+            lock.lock_shared()?;
+        }
+        Ok(lock)
+    }
+
     pub(crate) fn read_base(&self, key: &str) -> Option<BaseRecord> {
         let _guard = self.guard_gc().ok()?;
         let path = self.ref_path(key);

@@ -2418,9 +2418,11 @@ impl<'a> Engine<'a> {
                             ignore: None,
                             exclude: None,
                         };
+                        // The next archive can reuse these inodes as soon as
+                        // extract_dir drops. Only destinations span archives.
                         copy::emit_source(
                             &mut builder,
-                            &mut links,
+                            &mut LinkTracker::default(),
                             extract_dir.path(),
                             "",
                             "",
@@ -3717,6 +3719,7 @@ impl<'a> Engine<'a> {
     ) -> Result<(Vec<MountSpec>, RunKeeps)> {
         let mut specs = Vec::new();
         let mut keeps = RunKeeps::default();
+        let mut cache_locks = BTreeMap::new();
         for mount in mounts {
             match &mount.kind {
                 RunMountKind::Cache {
@@ -3767,32 +3770,7 @@ impl<'a> Engine<'a> {
                             _ => CacheKind::Compilation,
                         };
                         self.store.touch_cache_usage(&key, kind);
-                        let lock_path = self.store.lock_path(&key);
-                        if let Some(parent) = lock_path.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        let file = File::options()
-                            .read(true)
-                            .write(true)
-                            .create(true)
-                            .truncate(false)
-                            .open(&lock_path)?;
-                        let op = if *sharing == Sharing::Locked {
-                            libc::LOCK_EX
-                        } else {
-                            libc::LOCK_SH
-                        };
-                        loop {
-                            let result = unsafe { libc::flock(file.as_raw_fd(), op) };
-                            if result == 0 {
-                                break;
-                            }
-                            let err = std::io::Error::last_os_error();
-                            if err.raw_os_error() != Some(libc::EINTR) {
-                                return Err(BuildError::new(format!("lock cache mount: {err}")));
-                            }
-                        }
-                        keeps.locks.push(file);
+                        *cache_locks.entry(key).or_insert(false) |= *sharing == Sharing::Locked;
                         path
                     };
                     specs.push(MountSpec::bind(dir, mount.target.clone(), *read_only));
@@ -3886,6 +3864,13 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        // Two targets can use the same cache. Lock each key once, in a
+        // consistent order across builds, without reordering the mounts.
+        for (key, exclusive) in cache_locks {
+            keeps
+                .locks
+                .push(self.store.lock_cache_mount(&key, exclusive)?);
+        }
         Ok((specs, keeps))
     }
 }
@@ -3895,8 +3880,6 @@ struct RunKeeps {
     locks: Vec<File>,
     temps: Vec<tempfile::TempDir>,
 }
-
-use std::os::fd::AsRawFd;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sharing {
@@ -4878,6 +4861,82 @@ mod tests {
         );
         assert!(parse_copy_flags("--link=typo a b", &vars, true).is_err());
         assert!(parse_copy_flags("--link a b", &vars, false).is_err());
+    }
+
+    #[test]
+    fn repeated_cache_mounts_take_one_lock_with_the_strongest_mode() -> Result<()> {
+        use Sharing::{Locked, Shared};
+        use std::fs::TryLockError;
+
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("store"))?.begin_build()?;
+        for (first, second) in [
+            (Shared, Shared),
+            (Shared, Locked),
+            (Locked, Shared),
+            (Locked, Locked),
+        ] {
+            let active = store.clone();
+            let (send, receive) = std::sync::mpsc::channel();
+            // A regression would block on the process's own lock. Bound the
+            // wait independently of the RUN timeout, which starts later.
+            std::thread::spawn(move || {
+                let opts = BuildOptions::new(".");
+                let engine = Engine {
+                    cancelled: AtomicBool::new(false),
+                    opts: &opts,
+                    workspace_path: active.root().to_owned(),
+                    store: active,
+                    context: opts.context.clone(),
+                    ignore: IgnoreRules::default(),
+                    ids: IdMap2::detect(),
+                    overlay: false,
+                    bases: HashMap::new(),
+                    deferred: None,
+                    named_contexts: HashMap::new(),
+                };
+                let mount = |target: &str, sharing| RunMount {
+                    target: target.into(),
+                    kind: RunMountKind::Cache {
+                        id: "deps".into(),
+                        sharing,
+                        read_only: false,
+                        mode: 0o755,
+                        uid: None,
+                        gid: None,
+                    },
+                };
+                let mounts = [mount("/z", first), mount("/a", second)];
+                let result = engine.build_run_mounts(&mounts, &mut [], &engine.workspace_path);
+                let _ = send.send(result);
+            });
+            let (specs, keeps) = receive
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()?;
+            assert_eq!(keeps.locks.len(), 1);
+            assert_eq!(
+                [specs[0].target.as_str(), specs[1].target.as_str()],
+                ["/z", "/a"]
+            );
+            assert_eq!(specs[0].source, specs[1].source);
+            let key = specs[0]
+                .source
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap();
+            let other = File::open(store.lock_path(key))?;
+            assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+            assert_eq!(
+                other.try_lock_shared().is_ok(),
+                first == Shared && second == Shared
+            );
+            drop(keeps);
+            other.try_lock().unwrap();
+        }
+        Ok(())
     }
 
     #[test]

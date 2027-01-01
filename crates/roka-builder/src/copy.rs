@@ -223,20 +223,13 @@ fn expand_one_pattern(root: &Path, raw: &str) -> Result<Vec<(String, String)>> {
                     collect_dirs_including_root(root, dir, &mut found, 0)?;
                 }
                 for found_path in found {
-                    let suffix = if dir.is_empty() {
-                        found_path.clone()
-                    } else {
-                        found_path
-                            .strip_prefix(&format!("{dir}/"))
-                            .unwrap_or(&found_path)
-                            .to_string()
-                    };
-                    let logical = if dir_logical.is_empty() {
-                        suffix.clone()
-                    } else if suffix.is_empty() {
+                    // The walk includes its starting directory when ** matches
+                    // zero components. Its logical prefix is already complete.
+                    let suffix = found_path[dir.len()..].trim_start_matches('/');
+                    let logical = if suffix.is_empty() {
                         dir_logical.clone()
                     } else {
-                        format!("{dir_logical}/{suffix}")
+                        child_path(dir_logical, suffix)
                     };
                     next.push((found_path, logical));
                 }
@@ -681,6 +674,28 @@ mod tests {
         assert!(expand("../escape").is_err());
         assert!(expand("missing").is_err());
         assert_eq!(expand(".").unwrap(), vec![String::new()]);
+    }
+
+    #[test]
+    fn recursive_glob_preserves_the_logical_prefix_at_every_depth() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir_all(dir.path().join("src/nested"))?;
+        fs::write(dir.path().join("src/a.rs"), b"a")?;
+        fs::write(dir.path().join("src/nested/b.rs"), b"b")?;
+        std::os::unix::fs::symlink("src", dir.path().join("alias"))?;
+        let matches = expand_source(dir.path(), "alias/**/*.rs", false)?;
+        let paths: Vec<_> = matches
+            .iter()
+            .map(|s| (s.path.as_str(), s.logical.as_str()))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                ("src/a.rs", "alias/a.rs"),
+                ("src/nested/b.rs", "alias/nested/b.rs")
+            ]
+        );
+        Ok(())
     }
 
     #[test]

@@ -56,6 +56,33 @@ COPY --link --exclude="skip this" --exclude=#file --exclude=**/*.$EXT --exclude=
 }
 
 #[tokio::test]
+async fn recursive_copy_applies_dockerignore_at_zero_and_nested_depths() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let opts = options(dir.path())?;
+    let src = opts.context.join("src");
+    fs::create_dir_all(src.join("nested"))?;
+    for name in ["keep.txt", "omit.txt", "nested/also.txt"] {
+        fs::write(src.join(name), name)?;
+    }
+    fs::write(
+        opts.context.join("Dockerfile"),
+        "FROM scratch\nCOPY src/**/*.txt /out/\n",
+    )?;
+    for (case, rules) in [
+        ("exclude", "src/omit.txt\n"),
+        ("include", "src/*\n!src/keep.txt\n!src/nested/also.txt\n"),
+    ] {
+        fs::write(opts.context.join(".dockerignore"), rules)?;
+        let root = dir.path().join(case);
+        build(opts.clone()).await?.materialize_rootfs(&root)?;
+        assert!(!root.join("out/omit.txt").exists());
+        assert_eq!(fs::read(root.join("out/keep.txt"))?, b"keep.txt");
+        assert_eq!(fs::read(root.join("out/also.txt"))?, b"nested/also.txt");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn wildcard_and_local_add_filter_sources_without_affecting_later_copies() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let opts = options(dir.path())?;

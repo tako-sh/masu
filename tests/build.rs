@@ -540,6 +540,49 @@ async fn add_extracts_local_tar_archives_into_the_destination_directory() {
 }
 
 #[tokio::test]
+async fn add_keeps_hardlinks_local_to_each_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    let store = dir.path().join("store");
+    fs::create_dir_all(&context).unwrap();
+    for (name, contents) in [("a", "apple"), ("b", "blueberry")] {
+        let archive = File::create(context.join(format!("{name}.tar"))).unwrap();
+        let mut tar = tar::Builder::new(archive);
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_size(contents.len() as u64);
+        tar.append_data(&mut header, name, contents.as_bytes())
+            .unwrap();
+        header.set_entry_type(tar::EntryType::Link);
+        header.set_size(0);
+        tar.append_link(&mut header, "shared", name).unwrap();
+        tar.finish().unwrap();
+    }
+
+    for (first, last) in [("a", "b"), ("b", "a")] {
+        fs::write(
+            context.join("Dockerfile"),
+            format!("FROM scratch\nADD {first}.tar {last}.tar /out/\n"),
+        )
+        .unwrap();
+        let image = build(options(&context, &store)).await.unwrap();
+        let root = dir.path().join(format!("image-{last}"));
+        image.materialize_rootfs(&root).unwrap();
+        let out = root.join("out");
+        let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
+        assert_eq!(read("a"), "apple");
+        assert_eq!(read("b"), "blueberry");
+        // Only the last archive's hard link should survive the path collision.
+        assert_eq!(read("shared"), read(last));
+        fs::write(out.join("shared"), "updated").unwrap();
+        assert_eq!(read(last), "updated");
+        assert_ne!(read(first), "updated");
+    }
+}
+
+#[tokio::test]
 async fn copy_from_literal_stage_uses_its_contents_on_cold_and_warm_builds() {
     let dir = tempfile::tempdir().unwrap();
     let context = dir.path().join("project");
