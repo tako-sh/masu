@@ -113,14 +113,16 @@ pub(crate) fn append(file: &File, data: &[u8]) -> Result<()> {
     file.write_all_at(&positions, 8)
 }
 
-fn read(file: &File, position: Option<u64>) -> Result<(Vec<u8>, u64, bool)> {
+fn read(file: &File, position: Option<u64>, limit: u64) -> Result<(Vec<u8>, u64, bool)> {
     file.lock_shared()?;
     let _unlock = Unlock(file);
     let cursor = Cursor::read(file)?;
+    let end = cursor.end.min(limit);
+    // A wrap can retire the entire snapshot. Only count gaps up to its end.
     let position = position
-        .unwrap_or_else(|| cursor.end.saturating_sub(BATCH))
-        .max(cursor.first);
-    let size = cursor.end.saturating_sub(position).min(BATCH) as usize;
+        .unwrap_or_else(|| end.saturating_sub(BATCH))
+        .max(cursor.first.min(end));
+    let size = end.saturating_sub(position).min(BATCH) as usize;
     let (at, split) = cursor.segments(position, size);
     let mut data = vec![0; size];
     file.read_exact_at(&mut data[..split], at)?;
@@ -163,8 +165,9 @@ async fn change(events: Option<&AsyncFd<File>>) -> Result<()> {
 pub(crate) async fn stream(path: &Path, follow: bool) -> Result<DuplexStream> {
     let file = Arc::new(open(path, false)?);
     let events = if follow { watch(path).ok() } else { None };
-    let snapshot =
-        |file: Arc<File>, position| tokio::task::spawn_blocking(move || read(&file, position));
+    let snapshot = |file: Arc<File>, position| {
+        tokio::task::spawn_blocking(move || read(&file, position, u64::MAX))
+    };
     // Subscribe before taking the first snapshot to avoid missing an exit.
     let mut batch = snapshot(file.clone(), None).await??;
     let (reader, mut writer) = tokio::io::duplex(8192);
@@ -192,17 +195,25 @@ pub(crate) async fn stream(path: &Path, follow: bool) -> Result<DuplexStream> {
 // Scan a fixed snapshot backwards, releasing the ring lock between
 // batches. Writers may retire a prefix during the scan. Never seek below
 // the new first byte, nor count concurrent appends against the tail.
-fn tail_start(file: &File, mut lines: usize) -> Result<u64> {
+fn snapshot_range(file: &File, mut lines: Option<usize>) -> Result<std::ops::Range<u64>> {
     let mut end = None;
+    let mut limit = u64::MAX;
     let mut last = true;
     let mut buffer = Vec::new();
     loop {
         file.lock_shared()?;
         let unlock = Unlock(file);
         let cursor = Cursor::read(file)?;
-        let limit = end.unwrap_or(cursor.end);
-        if lines == 0 || cursor.first >= limit {
-            return Ok(limit.max(cursor.first));
+        let Some(lines) = lines.as_mut() else {
+            return Ok(0..cursor.end);
+        };
+        let end = *end.get_or_insert(cursor.end);
+        limit = limit.min(end);
+        if *lines == 0 {
+            return Ok(end..end);
+        }
+        if cursor.first >= limit {
+            return Ok(cursor.first.min(end)..end);
         }
         let start = limit.saturating_sub(BATCH).max(cursor.first);
         let size = (limit - start) as usize;
@@ -213,17 +224,17 @@ fn tail_start(file: &File, mut lines: usize) -> Result<u64> {
         drop(unlock);
         for (offset, &byte) in buffer.iter().enumerate().rev() {
             if byte == b'\n' && !last {
-                lines -= 1;
-                if lines == 0 {
-                    return Ok(start + offset as u64 + 1);
+                *lines -= 1;
+                if *lines == 0 {
+                    return Ok(start + offset as u64 + 1..end);
                 }
             }
             last = false;
         }
         if start == cursor.first {
-            return Ok(start);
+            return Ok(start..end);
         }
-        end = Some(start);
+        limit = start;
     }
 }
 
@@ -240,12 +251,15 @@ pub(super) async fn copy_until(
     let subscribe_at = tokio::time::Instant::now() + std::time::Duration::from_millis(3);
     let mut subscription = None;
     let mut skipped = 0;
-    let mut cursor = match tail {
-        Some(lines) => {
-            let source = file.clone();
-            tokio::task::spawn_blocking(move || tail_start(&source, lines)).await??
-        }
-        None => 0,
+    // Non-following readers start finished. A live reader must still drain
+    // any writes up to exit, even if the command exits during the tail scan.
+    let snapshot = *done.borrow();
+    let (mut cursor, limit) = if snapshot || tail.is_some() {
+        let source = file.clone();
+        let range = tokio::task::spawn_blocking(move || snapshot_range(&source, tail)).await??;
+        (range.start, if snapshot { range.end } else { u64::MAX })
+    } else {
+        (0, u64::MAX)
     };
     loop {
         // Read the completion flag first so an exit racing the read always
@@ -253,13 +267,13 @@ pub(super) async fn copy_until(
         let finished = *done.borrow_and_update();
         let source = file.clone();
         let (data, end, linked) =
-            tokio::task::spawn_blocking(move || read(&source, Some(cursor))).await??;
+            tokio::task::spawn_blocking(move || read(&source, Some(cursor), limit)).await??;
         // The ring can retire unread bytes before the first read or while
         // the destination is blocked. Count only gaps, not bytes delivered.
         skipped += end - data.len() as u64 - cursor;
         output.write_all(&data).await?;
         cursor = end;
-        if data.len() == BATCH as usize {
+        if data.len() == BATCH as usize && cursor < limit {
             continue;
         }
         output.flush().await?;
@@ -357,6 +371,49 @@ async fn finished_copy_reads_more_than_one_batch_and_preserves_ring_order() {
     assert_eq!(output.len(), BATCH as usize + 10);
     assert_eq!(output[..10], [1; 10]);
     assert!(output[10..].iter().all(|byte| *byte == 2));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn snapshot_stops_at_its_initial_end_even_if_the_ring_wraps() {
+    for tail in [None, Some(1)] {
+        for wrap in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("log");
+            let file = create(&path, 2 * BATCH).unwrap();
+            append(&file, b"older\n").unwrap();
+            append(&file, &vec![b'x'; BATCH as usize + 8]).unwrap();
+            let (_, done) = tokio::sync::watch::channel(true);
+            let (mut reader, writer) = tokio::io::duplex(1024);
+            let copy = copy_until(&path, writer, done, tail);
+            let consume = async {
+                // Stall the first batch until the writer has advanced the ring.
+                let mut output = vec![reader.read_u8().await.unwrap()];
+                if wrap {
+                    append(&file, &vec![b'y'; 3 * BATCH as usize]).unwrap();
+                } else {
+                    append(&file, b"later\n").unwrap();
+                }
+                reader.read_to_end(&mut output).await.unwrap();
+                output
+            };
+            let (skipped, output) = tokio::join!(copy, consume);
+            let mut expected = if tail.is_some() {
+                vec![]
+            } else {
+                b"older\n".to_vec()
+            };
+            expected.extend_from_slice(&vec![b'x'; BATCH as usize + 8]);
+            let lost = if wrap {
+                expected.len() - BATCH as usize
+            } else {
+                0
+            };
+            assert_eq!(skipped.unwrap(), lost as u64);
+            assert_eq!(output.len(), expected.len() - lost);
+            assert_eq!(output, expected[..output.len()]);
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

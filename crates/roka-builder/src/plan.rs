@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use crate::builder::{BuildOptions, NamedBaseImage};
+use crate::builder::BuildOptions;
 use crate::dockerfile::{self, Instruction};
 use crate::platform::Platform;
 use crate::reference::ImageRef;
@@ -17,6 +17,7 @@ pub enum BaseSpec {
 
 #[derive(Clone, Debug)]
 pub struct StagePlan {
+    from_line: usize,
     pub index: usize,
     pub name: Option<String>,
     pub base: BaseSpec,
@@ -46,7 +47,6 @@ impl Plan {
                         opts.platform.clone(),
                         &stages,
                         &opts.named_contexts,
-                        &opts.named_context_bases,
                     )?;
                     if let Some(name) = &name
                         && stages.iter().any(|s| {
@@ -61,6 +61,7 @@ impl Plan {
                         )));
                     }
                     stages.push(StagePlan {
+                        from_line: instruction.line,
                         index: stages.len(),
                         name,
                         base,
@@ -68,10 +69,10 @@ impl Plan {
                     });
                 }
                 "arg" if stages.is_empty() => {
-                    if let Some((name, Some(value))) =
-                        parse_arg(&instruction.args, &global, opts, Some(&global))?
-                    {
-                        global.insert(name, value);
+                    for arg in arg_declarations(&instruction.args) {
+                        if let Some((name, value)) = parse_arg(arg, &global, opts, &global)? {
+                            global.insert(name, value);
+                        }
                     }
                 }
                 _ => {
@@ -104,30 +105,57 @@ impl Plan {
             if !required[stage.index] {
                 continue;
             }
-            if let BaseSpec::Stage(parent) = stage.base {
-                required[parent] = true;
-            }
-            for instruction in &stage.instructions {
-                for source in instruction_sources(instruction)
-                    .map_err(|e| e.context(format!("Dockerfile line {}", instruction.line)))?
+            // An ONBUILD source is a dependency of the child, only when
+            // the parent is actually used as a base. Never pull it when
+            // exporting the parent itself.
+            let triggers: Vec<_> = match &stage.base {
+                BaseSpec::Stage(index) => {
+                    required[*index] = true;
+                    stages[*index]
+                        .instructions
+                        .iter()
+                        .filter(|i| i.keyword == "onbuild")
+                        .map(|i| (i.line, i.args.as_str()))
+                        .collect()
+                }
+                BaseSpec::NamedContext(name) => opts
+                    .named_context_bases
+                    .get(name)
+                    .and_then(|base| base.config["config"]["OnBuild"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item.as_str())
+                    .map(|text| (stage.from_line, text.trim_start()))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let triggers = triggers.into_iter().filter_map(|(line, text)| {
+                text.split_once(char::is_whitespace)
+                    .map(|(keyword, args)| (line, keyword, args.trim_start()))
+            });
+            let commands = stage
+                .instructions
+                .iter()
+                .map(|i| (i.line, i.keyword.as_str(), i.args.as_str()));
+            for (line, keyword, args) in triggers.chain(commands) {
+                for source in instruction_sources(keyword, args)
+                    .map_err(|e| e.context(format!("Dockerfile line {line}")))?
                 {
                     if let Some(index) = find_stage(&stages, &source) {
                         if index >= stage.index {
                             return Err(BuildError::new(format!(
-                                "Dockerfile line {}: source '{source}' must refer to an earlier build stage",
-                                instruction.line
+                                "Dockerfile line {line}: source '{source}' must refer to an earlier build stage"
                             )));
                         }
                         required[index] = true;
                     } else if !opts.named_contexts.contains_key(&source) {
-                        if instruction.keyword == "run" || source.parse::<usize>().is_ok() {
+                        if keyword.eq_ignore_ascii_case("run") || source.parse::<usize>().is_ok() {
                             return Err(BuildError::new(format!(
-                                "Dockerfile line {}: '{source}' is not an earlier stage or named context",
-                                instruction.line
+                                "Dockerfile line {line}: '{source}' is not an earlier stage or named context"
                             )));
                         }
                         let reference = ImageRef::parse(&source).map_err(|e| {
-                            e.context(format!("Dockerfile line {}: COPY --from", instruction.line))
+                            e.context(format!("Dockerfile line {line}: COPY --from"))
                         })?;
                         external.push(reference);
                     }
@@ -282,15 +310,15 @@ fn find_stage(stages: &[StagePlan], raw: &str) -> Option<usize> {
     })
 }
 
-fn instruction_sources(instruction: &Instruction) -> Result<Vec<String>> {
+fn instruction_sources(keyword: &str, args: &str) -> Result<Vec<String>> {
     let mut sources = Vec::new();
-    match instruction.keyword.as_str() {
+    match keyword.to_ascii_lowercase().as_str() {
         "copy" | "add" => {
-            let prefix = dockerfile::copy_prefix(&instruction.args, instruction.keyword == "copy")?;
+            let prefix = dockerfile::copy_prefix(args, keyword.eq_ignore_ascii_case("copy"))?;
             sources.extend(prefix.from);
         }
         "run" => {
-            let mut rest = instruction.args.trim_start();
+            let mut rest = args.trim_start();
             while let Some((flag, value)) = dockerfile::next_run_flag(&mut rest)? {
                 if flag == "--mount"
                     && let Some(from) = dockerfile::mount_options(value)?.from
@@ -341,7 +369,6 @@ fn parse_from(
     platform: Platform,
     stages: &[StagePlan],
     named_contexts: &BTreeMap<String, std::path::PathBuf>,
-    named_bases: &BTreeMap<String, NamedBaseImage>,
 ) -> Result<(BaseSpec, Option<String>)> {
     let words = dockerfile::expand_words(args, global)?;
     if words.is_empty() {
@@ -400,33 +427,37 @@ fn parse_from(
     }) {
         BaseSpec::Stage(stage.index)
     } else if named_contexts.contains_key(&source) {
-        if named_bases.contains_key(&source) {
-            BaseSpec::NamedContext(source.clone())
-        } else {
-            return Err(BuildError::unsupported(format!(
-                "unsupported FROM named build context '{source}': image configuration is unavailable"
-            )));
-        }
+        BaseSpec::NamedContext(source.clone())
     } else {
         BaseSpec::Registry(ImageRef::parse(&source)?)
     };
     Ok((base, name))
 }
 
+// Split before expansion: a default may reference an earlier declaration in
+// the same instruction, and a build-arg value must never add declarations.
+pub fn arg_declarations(mut args: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        args = args.trim_start();
+        if args.is_empty() {
+            return None;
+        }
+        let end = dockerfile::find_unquoted_space(args).unwrap_or(args.len());
+        let (arg, rest) = args.split_at(end);
+        args = rest;
+        Some(arg)
+    })
+}
+
 pub fn parse_arg(
-    args: &str,
+    arg: &str,
     vars: &BTreeMap<String, String>,
     opts: &BuildOptions,
-    fallback: Option<&BTreeMap<String, String>>,
-) -> Result<Option<(String, Option<String>)>> {
-    let args = args.trim();
-    if args.is_empty() {
-        return Err(BuildError::new("ARG requires a name"));
-    }
-    let (name, default) = match args.split_once('=') {
-        Some((name, value)) => (name.trim().to_string(), Some(value.trim())),
-        None => (args.to_string(), None),
-    };
+    global: &BTreeMap<String, String>,
+) -> Result<Option<(String, String)>> {
+    let (name, default) = arg
+        .split_once('=')
+        .map_or((arg, None), |(k, v)| (k, Some(v)));
     if name.is_empty()
         || !name
             .bytes()
@@ -434,19 +465,14 @@ pub fn parse_arg(
     {
         return Err(BuildError::new(format!("invalid ARG name '{name}'")));
     }
-    if let Some(value) = opts.build_args.get(&name) {
-        return Ok(Some((name, Some(value.clone()))));
-    }
-    if let Some(default) = default {
-        let value = dockerfile::expand_value(default, vars)?;
-        return Ok(Some((name, Some(value))));
-    }
-    if let Some(fallback) = fallback
-        && let Some(value) = fallback.get(&name)
-    {
-        return Ok(Some((name, Some(value.clone()))));
-    }
-    Ok(Some((name, None)))
+    let value = if let Some(value) = opts.build_args.get(name) {
+        Some(value.clone())
+    } else if let Some(default) = default {
+        Some(dockerfile::expand_value(default, vars)?)
+    } else {
+        global.get(name).cloned()
+    };
+    Ok(value.map(|value| (name.to_owned(), value)))
 }
 
 #[cfg(test)]
@@ -563,6 +589,25 @@ mod tests {
     }
 
     #[test]
+    fn resolves_multi_arg_defaults_in_order_before_from() {
+        let text = r#"ARG IMAGE=alpine VER=latest BASE="$IMAGE:$VER" NOTE='two words'
+FROM $BASE
+"#;
+        let mut opts = options(text);
+        opts.build_args.insert("VER".into(), "3.22".into());
+        let plan = Plan::parse(dockerfile::parse(text).unwrap(), &opts).unwrap();
+        assert_eq!(plan.global_args["NOTE"], "two words");
+        assert_eq!(
+            plan.registry_bases[0].canonical_name(),
+            "docker.io/library/alpine:3.22"
+        );
+        for invalid in ["ARG A=ok =bad", "ARG A=ok B=\"missing"] {
+            let text = format!("{invalid}\nFROM scratch\n");
+            assert!(Plan::parse(dockerfile::parse(&text).unwrap(), &opts).is_err());
+        }
+    }
+
+    #[test]
     fn resolves_global_args_stage_names_and_targets() {
         let text = r#"
 ARG BASE=alpine:3.22
@@ -593,7 +638,7 @@ COPY --from=build /out /out
             .insert("base".into(), std::env::temp_dir());
         opts.named_context_bases.insert(
             "base".into(),
-            NamedBaseImage {
+            crate::NamedBaseImage {
                 config: serde_json::json!({
                     "config": {"Env": ["APP=base"]},
                     "history": [],
@@ -608,6 +653,15 @@ COPY --from=build /out /out
         .unwrap();
         assert!(matches!(plan.stages[0].base, BaseSpec::NamedContext(ref name) if name == "base"));
         assert!(plan.registry_bases.is_empty());
+
+        opts.named_context_bases.get_mut("base").unwrap().config["config"]["OnBuild"] =
+            serde_json::json!(["COPY --from=assets /asset /asset"]);
+        let plan = Plan::parse(
+            dockerfile::parse("FROM scratch AS assets\nFROM base\n").unwrap(),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(plan.required, [true, true]);
 
         let err = Plan::parse(
             dockerfile::parse("FROM --platform=linux/amd64 alpine AS build\n").unwrap(),

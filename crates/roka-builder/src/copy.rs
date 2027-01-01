@@ -5,6 +5,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use crate::chmod::Chmod;
 use crate::dockerignore::{DockerIgnore, component_match};
 use crate::layer::{self, LinkTracker};
 use crate::tarwrite::TarWriter;
@@ -16,8 +17,13 @@ pub struct CopyMode<'a> {
     pub linked: bool,
     /// Force an owner for every copied entry (--chown).
     pub owner: Option<(u64, u64)>,
-    /// Force a file mode for every copied entry (--chmod).
-    pub mode: Option<u32>,
+    /// Apply a file mode to each source entry (--chmod).
+    pub mode: Option<&'a Chmod>,
+    /// A symbolic mode applies to copied entries inside the destination,
+    /// leaving the destination directory itself at its existing/default mode.
+    pub directory_mode: Option<(&'a str, u32)>,
+    /// Matched source suffix after the --parents pivot.
+    pub parents: Option<&'a str>,
     /// Preserve source ownership for COPY --from when IDs can be mapped.
     pub preserve_owner: bool,
     /// Context-relative ignore rules, including named contexts.
@@ -65,6 +71,24 @@ pub fn expand_source(root: &Path, raw: &str, follow_final: bool) -> Result<Vec<E
             })
         })
         .collect()
+}
+
+/// COPY --parents retains the matched logical path, including symlink
+/// aliases. A /./ pivot discards the prefix used to locate the source.
+pub fn preserved_path(raw: &str, logical: &str) -> Result<String> {
+    let Some((prefix, _)) = raw.split_once("/./") else {
+        return Ok(logical.to_owned());
+    };
+    let mut remaining = logical;
+    for part in prefix.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        if part == "**" {
+            return Err(BuildError::new(
+                "recursive wildcard before COPY --parents pivot",
+            ));
+        }
+        remaining = remaining.split_once('/').map_or("", |(_, rest)| rest);
+    }
+    Ok(remaining.to_owned())
 }
 
 fn child_path(parent: &str, child: &str) -> String {
@@ -381,6 +405,7 @@ pub(crate) fn emit_link_parents(
     writer: &mut TarWriter<impl std::io::Write>,
     dest: &str,
     owner: Option<(u64, u64)>,
+    mode: u32,
     seen: &mut Option<BTreeMap<String, bool>>,
 ) -> Result<()> {
     layer::validate_dest_path(dest)?;
@@ -396,7 +421,7 @@ pub(crate) fn emit_link_parents(
         writer.add_empty(&crate::tarwrite::Entry {
             path: parent.to_owned(),
             kind: crate::tarwrite::EntryKind::Directory,
-            mode: 0o755,
+            mode,
             uid,
             gid,
             ..Default::default()
@@ -470,15 +495,55 @@ impl<W: std::io::Write> Tree<'_, W> {
             }
             None => (0, 0),
         };
-        layer::append_fs_entry(
-            self.writer,
-            source,
-            meta,
-            dest,
-            owner,
-            self.mode.mode,
-            self.links,
-        )
+        let mode = match self.mode.directory_mode {
+            Some((root, bits)) if meta.is_dir() && dest == root => Some(bits),
+            _ => self.mode.mode.map(|m| m.apply(meta.mode(), meta.is_dir())),
+        };
+        layer::append_fs_entry(self.writer, source, meta, dest, owner, mode, self.links)
+    }
+
+    // Preserve directory permissions along each selected path. Resolve
+    // aliases inside the source root, while retaining their logical names.
+    // Select only the ancestors themselves, never their other children.
+    fn emit_parents(&mut self, logical: &str, dest: &str, suffix: &str) -> Result<bool> {
+        let src_root = logical.strip_suffix(suffix).expect("logical source suffix");
+        let dst_root = dest.strip_suffix(suffix).expect("destination suffix");
+        if self.mode.linked {
+            let first = suffix.split('/').next().unwrap_or_default();
+            let mode = match self.mode.mode {
+                Some(Chmod::Octal(bits)) => *bits,
+                _ => 0o755,
+            };
+            emit_link_parents(
+                self.writer,
+                &dest[..dst_root.len() + first.len()],
+                self.mode.owner,
+                mode,
+                self.seen,
+            )?;
+        }
+        for (end, _) in suffix.match_indices('/') {
+            let parent = &dest[..dst_root.len() + end];
+            if let Some(&directory) = self.seen.as_ref().and_then(|paths| paths.get(parent)) {
+                if !directory {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let rel = &logical[..src_root.len() + end];
+            let path = resolve_path_below(self.root, rel, true, false)?
+                .ok_or_else(|| BuildError::new("COPY parent disappeared"))?;
+            let path = self.root.join(path);
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_dir() {
+                return Err(BuildError::new("COPY parent must be a directory"));
+            }
+            self.append(&path, &meta, parent)?;
+            if let Some(paths) = self.seen {
+                paths.insert(parent.to_owned(), true);
+            }
+        }
+        Ok(true)
     }
 
     fn emit(
@@ -561,8 +626,14 @@ impl<W: std::io::Write> Tree<'_, W> {
                 }
                 None => {
                     // An include rule can bring back a child without its parent.
-                    if mode.linked && (depth == 0 || mode.has_includes()) {
-                        emit_link_parents(self.writer, dest, mode.owner, self.seen)?;
+                    if depth == 0
+                        && let Some(suffix) = mode.parents
+                    {
+                        if !self.emit_parents(logical_rel, dest, suffix)? {
+                            return Ok(());
+                        }
+                    } else if mode.linked && (depth == 0 || mode.has_includes()) {
+                        emit_link_parents(self.writer, dest, mode.owner, 0o755, self.seen)?;
                     }
                     if let Some(pool) = readers.as_deref_mut() {
                         pool.push(self, source.clone(), dest, Some(meta))?;

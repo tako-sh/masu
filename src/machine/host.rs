@@ -138,12 +138,39 @@ fn local_args(cmd: &mut Command) -> io::Result<()> {
             if !args.context.is_dir() || args.context.parent().is_none() {
                 return Err(Error::other("expected a project directory"));
             }
+            args.resolve_secrets()?;
+            for (_, path) in &mut args.build_context {
+                *path = path
+                    .canonicalize()?
+                    .strip_prefix(&args.context)
+                    .map_err(|_| {
+                        Error::other(
+                            "named contexts must be inside the shared project directory on macOS",
+                        )
+                    })?
+                    .to_owned();
+            }
             if let Some(file) = &mut args.file {
                 let absolute = args.context.join(&*file).canonicalize()?;
                 *file = absolute
                     .strip_prefix(&args.context)
                     .map_err(|_| Error::other("Dockerfile must be inside the build context"))?
                     .to_owned();
+            }
+            if !args.secret_values.is_empty() {
+                // Secrets are byte arrays in JSON. Check their encoded size before
+                // starting the VM, including room for the controller's path rewrite.
+                let prefix = format!("/mnt/roka/project-{}-{}/", u32::MAX, u64::MAX);
+                let overhead = br#"{"Execute":{"Build":}}"#.len()
+                    + prefix.len() * (1 + args.build_context.len());
+                let limit = MAX_FRAME.saturating_sub(overhead);
+                if args.secret_values.values().map(Vec::len).sum::<usize>() > limit
+                    || serde_json::to_vec(args)?.len() > limit
+                {
+                    return Err(Error::other(
+                        "build request including encoded --secret values exceeds the macOS VM's 1 MiB limit",
+                    ));
+                }
             }
         }
         _ => {}
@@ -423,7 +450,13 @@ fn project_share(context: &mut PathBuf) -> (String, PathBuf) {
 async fn submit(client: &mut UnixStream, ports: &Mutex<Ports>) -> io::Result<()> {
     let mut cmd: Command = timeout(Duration::from_secs(5), receive(client)).await??;
     let share = match &mut cmd {
-        Command::Build(args) => Some(project_share(&mut args.context)),
+        Command::Build(args) => {
+            let share = project_share(&mut args.context);
+            for (_, path) in &mut args.build_context {
+                *path = args.context.join(&*path);
+            }
+            Some(share)
+        }
         Command::Load { input, .. } => {
             let share = project_share(input);
             input.push("image.tar");
@@ -762,6 +795,40 @@ mod tests {
         std::os::unix::fs::symlink("../private", project.join("outside")).unwrap();
         args.file = Some("outside".into());
         assert!(local_args(&mut command).is_err());
+    }
+
+    #[test]
+    fn build_secrets_forward_only_requested_bytes_and_respect_the_frame_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("app");
+        fs::create_dir(&project).unwrap();
+        let file = root.path().join("outside-project");
+        let command = || {
+            Cli::try_parse_from([
+                "roka",
+                "build",
+                project.to_str().unwrap(),
+                "--secret",
+                &format!("id=key,src={}", file.display()),
+            ])
+            .unwrap()
+            .command
+        };
+        fs::write(&file, [0, 128, 255]).unwrap();
+        let mut cmd = command();
+        local_args(&mut cmd).unwrap();
+        let encoded = serde_json::to_string(&cmd).unwrap();
+        assert!(!encoded.contains("outside-project"));
+        let Command::Build(args) = serde_json::from_str(&encoded).unwrap() else {
+            panic!()
+        };
+        assert_eq!(args.secret_values["key"], [0, 128, 255]);
+        fs::write(&file, vec![255; MAX_FRAME / 4]).unwrap();
+        let error = local_args(&mut command()).unwrap_err().to_string();
+        assert!(
+            error.contains("--secret") && error.contains("1 MiB"),
+            "{error}"
+        );
     }
 
     #[test]

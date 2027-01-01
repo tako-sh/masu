@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::copy::{self, CopyMode};
 use crate::copy_stream::{CopyData, CopyHint, CopyTarget, CopyWriter};
+use crate::dockerignore::DockerIgnore;
 use crate::layer::{self, LinkTracker};
 use crate::store::{CacheKind, Layer, LayerCompression, Store};
 use crate::tarwrite::{Entry, TarWriter};
@@ -119,6 +120,16 @@ impl LayerBuilder {
         compression: LayerCompression,
         no_cache: bool,
     ) -> Result<Layer> {
+        self.build_filtered(store, compression, no_cache, None)
+    }
+
+    pub(crate) fn build_filtered(
+        &self,
+        store: &Store,
+        compression: LayerCompression,
+        no_cache: bool,
+        ignore: Option<&DockerIgnore>,
+    ) -> Result<Layer> {
         let inputs = self.ordered()?;
         // The encoder creates a temporary blob immediately. A recursive walk
         // through the store could read its own output and unrelated cache data.
@@ -154,7 +165,7 @@ impl LayerBuilder {
         };
         let emit = |probe| {
             let out = CopyWriter::new(target, probe, !no_cache, &previous)?;
-            write_inputs(&inputs, out)
+            write_inputs(&inputs, out, ignore)
         };
         let mut scratch = emit(!previous.is_empty())?;
         let diff_id = scratch.diff_id();
@@ -191,9 +202,14 @@ impl LayerBuilder {
     }
 }
 
-fn write_inputs<W: Write>(inputs: &BTreeMap<&str, &Input>, out: W) -> Result<W> {
+fn write_inputs<W: Write>(
+    inputs: &BTreeMap<&str, &Input>,
+    out: W,
+    ignore: Option<&DockerIgnore>,
+) -> Result<W> {
     let mut writer = TarWriter::new(out);
-    let mut seen = (inputs.len() > 1).then(BTreeMap::new);
+    let mut seen =
+        (inputs.len() > 1 || ignore.is_some_and(DockerIgnore::has_includes)).then(BTreeMap::new);
     let mut emitted = 0;
     for (&dest, &input) in inputs {
         // Parents sort before children. A single directory tree has unique
@@ -208,7 +224,7 @@ fn write_inputs<W: Write>(inputs: &BTreeMap<&str, &Input>, out: W) -> Result<W> 
         }
         match input {
             Input::Data(bytes, mode) => {
-                copy::emit_link_parents(&mut writer, dest, None, &mut seen)?;
+                copy::emit_link_parents(&mut writer, dest, None, 0o755, &mut seen)?;
                 writer.write_file(
                     &Entry {
                         path: dest.to_owned(),
@@ -248,9 +264,11 @@ fn write_inputs<W: Write>(inputs: &BTreeMap<&str, &Input>, out: W) -> Result<W> 
                     &CopyMode {
                         linked: true,
                         owner: None,
-                        mode: *mode,
+                        mode: mode.map(crate::chmod::Chmod::Octal).as_ref(),
+                        directory_mode: None,
+                        parents: None,
                         preserve_owner: false,
-                        ignore: None,
+                        ignore,
                         exclude: None,
                     },
                     IdMap2 { uids: 1, gids: 1 },
@@ -260,7 +278,7 @@ fn write_inputs<W: Write>(inputs: &BTreeMap<&str, &Input>, out: W) -> Result<W> 
             }
         }
     }
-    if emitted == 0 {
+    if emitted == 0 && ignore.is_none() {
         return Err(BuildError::new("empty filesystem layer"));
     }
     Ok(writer.finish()?)
@@ -273,7 +291,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     fn render(layer: LayerBuilder) -> Result<Vec<u8>> {
-        write_inputs(&layer.ordered()?, Vec::new())
+        write_inputs(&layer.ordered()?, Vec::new(), None)
     }
 
     #[test]

@@ -1347,6 +1347,8 @@ dependencies = [
  "futures-util",
  "hex",
  "libc",
+ "percent-encoding",
+ "regex",
  "reqwest",
  "roka-dns",
  "rustix",

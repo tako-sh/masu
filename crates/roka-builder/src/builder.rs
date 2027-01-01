@@ -16,16 +16,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tempfile::{NamedTempFile, SpooledData};
 
+use crate::chmod::{Chmod, parse_octal_mode};
 use crate::copy;
 use crate::copy_stream::{CopyData, CopyHint, CopyTarget, CopyWriter};
 use crate::dockerfile::{self, Instruction};
 use crate::dockerignore::DockerIgnore as IgnoreRules;
 use crate::exec::{self, MountSpec};
 use crate::layer::{self, LinkTracker, TarBuilder};
-use crate::plan::{BaseSpec, Plan, parse_arg};
+use crate::plan::{BaseSpec, Plan, arg_declarations, parse_arg};
 use crate::platform::Platform;
 use crate::reference::ImageRef;
 use crate::registry::{BaseImage, RegistryClient};
+use crate::remote_add;
 use crate::store::{CacheKind, Layer, LayerCompression, Store};
 use crate::tarwrite::TarWriter;
 use crate::unpack::{self, IdMap2};
@@ -69,7 +71,7 @@ pub struct BuildOptions {
     /// Extra image labels from the build front-end (Compose build.labels).
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
-    /// Named local build contexts for `COPY --from=<name>` and `RUN` mounts.
+    /// Named local build contexts for `FROM`, `COPY --from=<name>` and `RUN` mounts.
     #[serde(default)]
     pub named_contexts: BTreeMap<String, PathBuf>,
     /// Image metadata for named contexts that refer to a built service image.
@@ -495,10 +497,16 @@ async fn build_core(
             });
         }
     }
+    let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let handle = std::thread::Builder::new()
             .name("roka-builder".into())
-            .spawn(move || run_build(opts, plan, store, context, dockerfile, bases, deferred))
+            .spawn(move || {
+                // ADD downloads run on the caller's runtime, including scratch
+                // builds where no registry client is needed.
+                let _guard = runtime.enter();
+                run_build(opts, plan, store, context, dockerfile, bases, deferred)
+            })
             .map_err(|e| BuildError::new(format!("start image builder thread: {e}")))?;
         handle
             .join()
@@ -819,6 +827,7 @@ struct DeferredPulls {
 
 struct CopyDestination {
     path: String,
+    directory_mode: u32,
     key: Option<String>,
     last_used: Option<SystemTime>,
     previous: Vec<CopyHint>,
@@ -951,17 +960,10 @@ fn take_onbuild(config: &mut Map<String, Value>) -> Result<Vec<Instruction>> {
                 trigger.keyword.to_ascii_uppercase()
             )));
         }
-        if !trigger.heredocs.is_empty() {
-            return Err(BuildError::unsupported(
-                "ONBUILD triggers cannot contain heredocs",
-            ));
-        }
         triggers.push(Instruction {
             line: 0,
             dependency_step: false,
-            keyword: trigger.keyword.clone(),
-            args: trigger.args.clone(),
-            heredocs: Vec::new(),
+            ..trigger.clone()
         });
     }
     Ok(triggers)
@@ -1384,11 +1386,23 @@ impl<'a> Engine<'a> {
                 state.history = history;
             }
             BaseSpec::NamedContext(name) => {
-                let base = self.opts.named_context_bases.get(name).ok_or_else(|| {
-                    BuildError::unsupported(format!(
-                        "unsupported FROM named build context '{name}': image metadata is unavailable"
-                    ))
-                })?;
+                let Some(base) = self.opts.named_context_bases.get(name) else {
+                    // Local contexts have a filesystem but no image config.
+                    let root = &self.named_contexts[name];
+                    let ignore = load_context_ignore(root)?;
+                    let layer = crate::LayerBuilder::new()
+                        .directory(root, "/")
+                        .build_filtered(
+                            &self.store,
+                            self.opts.compression,
+                            self.opts.no_cache,
+                            Some(&ignore),
+                        )?;
+                    state.config = scratch_config();
+                    state.layers.push(layer);
+                    self.record_history(&mut state, "from", true);
+                    return Ok(state);
+                };
                 let (mut config, history) = base_config(&base.config);
                 state.onbuild = take_onbuild(&mut config)?;
                 state.layers = base.layers.clone();
@@ -1524,12 +1538,14 @@ impl<'a> Engine<'a> {
         }
         match keyword {
             "arg" => {
-                let vars = self.vars(stage);
-                if let Some((name, value)) =
-                    parse_arg(&instruction.args, &vars, self.opts, Some(&plan.global_args))?
-                    && let Some(value) = value
-                {
-                    stage.args.insert(name, value);
+                let mut vars = self.vars(stage);
+                for arg in arg_declarations(&instruction.args) {
+                    if let Some((name, value)) =
+                        parse_arg(arg, &vars, self.opts, &plan.global_args)?
+                    {
+                        vars.insert(name.clone(), value.clone());
+                        stage.args.insert(name, value);
+                    }
                 }
                 Ok(())
             }
@@ -1627,17 +1643,19 @@ impl<'a> Engine<'a> {
     }
 
     fn exec_onbuild(&self, stage: &mut StageState, instruction: &Instruction) -> Result<()> {
-        let trigger = instruction.args.trim();
-        let parsed = dockerfile::parse(trigger)?;
+        // Keep the original delimiter quoting and defer expansion to the
+        // child stage, just as for any other ONBUILD instruction.
+        let mut trigger = instruction.args.trim().to_owned();
+        for heredoc in &instruction.heredocs {
+            trigger.push('\n');
+            trigger.push_str(&heredoc.content);
+            trigger.push_str(&heredoc.marker);
+        }
+        let parsed = dockerfile::parse(&trigger)?;
         if parsed.len() != 1 {
             return Err(BuildError::new("ONBUILD requires exactly one instruction"));
         }
         let trigger_instruction = &parsed[0];
-        if !trigger_instruction.heredocs.is_empty() {
-            return Err(BuildError::unsupported(
-                "ONBUILD triggers cannot contain heredocs",
-            ));
-        }
         if matches!(
             trigger_instruction.keyword.as_str(),
             "from" | "onbuild" | "maintainer"
@@ -1653,7 +1671,7 @@ impl<'a> Engine<'a> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        triggers.push(Value::String(trigger.to_string()));
+        triggers.push(Value::String(trigger));
         stage
             .config
             .insert("OnBuild".into(), Value::Array(triggers));
@@ -1910,6 +1928,8 @@ impl<'a> Engine<'a> {
             linked: false,
             owner: None,
             mode: None,
+            directory_mode: None,
+            parents: None,
             preserve_owner: false,
             ignore: Some(&self.ignore),
             exclude: None,
@@ -2112,11 +2132,6 @@ impl<'a> Engine<'a> {
         let vars = self.vars(stage);
         let (flags, rest) = parse_copy_flags(&instruction.args, &vars, !is_add)?;
         let exclude = IgnoreRules::from_excludes(&flags.exclude)?;
-        if !flags.exclude.is_empty() && !instruction.heredocs.is_empty() {
-            return Err(BuildError::unsupported(
-                "--exclude with inline sources is not supported",
-            ));
-        }
         let args = if rest.trim_start().starts_with('[') {
             dockerfile::parse_json_strings(rest.trim(), instruction.line)?
                 .into_iter()
@@ -2134,18 +2149,36 @@ impl<'a> Engine<'a> {
         }
         let sources = &args[..args.len() - 1];
         let dest_raw = &args[args.len() - 1];
-        if is_add {
-            for source in sources {
-                if source.contains("://") || source.starts_with("git@") {
+        if flags.checksum.is_some() && (sources.len() != 1 || !remote_add::is_http(&sources[0])) {
+            return Err(BuildError::new(
+                "ADD --checksum requires a single HTTP(S) source",
+            ));
+        }
+        for source in sources {
+            if source.contains("://")
+                || (is_add && source.starts_with("git@") && source.contains(':'))
+            {
+                if !is_add {
+                    return Err(BuildError::new(
+                        "COPY requires local sources, use ADD for URLs",
+                    ));
+                }
+                if !remote_add::is_http(source)
+                    || source
+                        .split(['#', '?'])
+                        .next()
+                        .is_some_and(|s| s.trim_end_matches('/').ends_with(".git"))
+                {
                     return Err(BuildError::unsupported(
-                        "remote ADD sources are not supported",
+                        "unsupported ADD source, expected a local path or HTTP(S) file",
                     ));
                 }
             }
         }
         let cwd = self.workdir(stage);
         let joined = exec::join_image_path(&cwd, dest_raw)?;
-        let mut as_dir = dest_raw.ends_with('/')
+        let mut as_dir = flags.parents
+            || dest_raw.ends_with('/')
             || dest_raw == "."
             || dest_raw == "./"
             || (!flags.link && joined == cwd)
@@ -2175,6 +2208,7 @@ impl<'a> Engine<'a> {
         }
         let fresh = output && stage.fresh_child(&cwd, &joined);
         let into_workdir = !stage.pending.is_empty()
+            && !flags.parents
             && joined == cwd
             && !flags.link
             && flags.chown.is_none()
@@ -2209,6 +2243,9 @@ impl<'a> Engine<'a> {
                 flags.chown,
                 flags.chmod,
             ]);
+            if flags.parents {
+                input = json!(["copy-parents-v1", input]);
+            }
             // Keep existing keys for unfiltered stage copies. Filtered copies
             // depend on the expanded patterns in their original order.
             if !flags.exclude.is_empty() {
@@ -2223,8 +2260,11 @@ impl<'a> Engine<'a> {
         {
             return Ok(());
         }
-        let destination = self.copy_destination(stage, &joined, &mut as_dir, flags.link)?;
+        let symbolic = matches!(flags.chmod, Some(Chmod::Symbolic(_)));
+        let destination =
+            self.copy_destination(stage, &joined, &mut as_dir, flags.link, symbolic)?;
         let base_rel = &destination.path;
+        let directory_mode = symbolic.then_some((base_rel.as_str(), destination.directory_mode));
         let (source_root, preserve_owner, source_ignore) = if let Some(from) = &flags.from {
             if let Some(index) = plan.find_stage(from) {
                 let root = self.stage_root(stages, index)?;
@@ -2252,16 +2292,49 @@ impl<'a> Engine<'a> {
             Some(raw) => Some(self.resolve_chown(stage, raw)?),
             None => None,
         };
-        let modes = flags.chmod;
-        let mut heredoc_temp: Option<tempfile::TempDir> = None;
+        let modes = flags.chmod.as_ref();
+        let staged_sources = (!instruction.heredocs.is_empty()
+            || sources.iter().any(|source| remote_add::is_http(source)))
+        .then(|| tempfile::tempdir_in(&self.workspace_path))
+        .transpose()?;
         enum CopySource {
             File(copy::ExpandedSource),
-            Heredoc(copy::ExpandedSource),
+            Staged(copy::ExpandedSource),
             Archive(PathBuf),
         }
         let mut copy_sources = Vec::new();
         let mut used_heredocs = vec![false; instruction.heredocs.len()];
-        for source in sources {
+        for (position, source) in sources.iter().enumerate() {
+            if is_add && remote_add::is_http(source) {
+                let dir = staged_sources.as_ref().expect("temporary source directory");
+                let path = format!("download-{position}");
+                let file = dir.path().join(&path);
+                let unpack = flags.unpack.unwrap_or(false);
+                let name = tokio::runtime::Handle::current().block_on(remote_add::download(
+                    source,
+                    flags.checksum.as_deref(),
+                    &file,
+                    as_dir && !unpack,
+                ))?;
+                if unpack {
+                    if !unpack::is_tar_archive(&file)? {
+                        return Err(BuildError::new("ADD --unpack requires a tar archive"));
+                    }
+                    copy_sources.push(CopySource::Archive(file));
+                } else {
+                    if !exclude.is_empty() {
+                        return Err(BuildError::new(
+                            "ADD --exclude requires a directory or archive for HTTP(S) sources",
+                        ));
+                    }
+                    copy_sources.push(CopySource::Staged(copy::ExpandedSource {
+                        path,
+                        logical: name.clone().unwrap_or_default(),
+                        name,
+                    }));
+                }
+                continue;
+            }
             let heredoc = instruction
                 .heredocs
                 .iter()
@@ -2276,10 +2349,10 @@ impl<'a> Engine<'a> {
                 });
             if let Some((index, heredoc)) = heredoc {
                 used_heredocs[index] = true;
-                if heredoc_temp.is_none() {
-                    heredoc_temp = Some(tempfile::tempdir_in(&self.workspace_path)?);
+                if exclude.excluded(Path::new(&heredoc.marker)) {
+                    continue;
                 }
-                let dir = heredoc_temp.as_ref().expect("heredoc workspace");
+                let dir = staged_sources.as_ref().expect("temporary source directory");
                 let content = if heredoc.expand {
                     dockerfile::expand_heredoc(&heredoc.content, &vars)?
                 } else {
@@ -2289,17 +2362,21 @@ impl<'a> Engine<'a> {
                 let path = index.to_string();
                 fs::write(dir.path().join(&path), content)?;
                 fs::set_permissions(dir.path().join(&path), fs::Permissions::from_mode(0o644))?;
-                copy_sources.push(CopySource::Heredoc(copy::ExpandedSource {
+                copy_sources.push(CopySource::Staged(copy::ExpandedSource {
                     path,
                     logical: heredoc.marker.clone(),
                     name: Some(heredoc.marker.clone()),
                 }));
                 continue;
             }
-            for expanded in copy::expand_source(&source_root, source, flags.from.is_some())? {
+            for mut expanded in copy::expand_source(&source_root, source, flags.from.is_some())? {
+                if flags.parents {
+                    expanded.name = Some(copy::preserved_path(source, &expanded.logical)?);
+                }
                 // Wildcards select top-level entries too. A literal directory
                 // defines the root for its own descendants' patterns.
-                if !exclude.is_empty()
+                if !flags.parents
+                    && !exclude.is_empty()
                     && !expanded.logical.is_empty()
                     && exclude.excluded(Path::new(copy::filename_of(&expanded.logical)?))
                     && (source.contains(['*', '?', '['])
@@ -2308,16 +2385,12 @@ impl<'a> Engine<'a> {
                     continue;
                 }
                 let item = if is_add
+                    && flags.unpack != Some(false)
                     && !source_ignore
                         .as_ref()
-                        .is_some_and(|rules| rules.excluded(Path::new(&expanded.path)))
+                        .is_some_and(|rules| rules.excluded(Path::new(&expanded.logical)))
                     && unpack::is_tar_archive(&source_root.join(&expanded.path))?
                 {
-                    if !flags.exclude.is_empty() {
-                        return Err(BuildError::unsupported(
-                            "ADD --exclude with tar archives is not supported",
-                        ));
-                    }
                     CopySource::Archive(source_root.join(expanded.path))
                 } else {
                     CopySource::File(expanded)
@@ -2396,14 +2469,17 @@ impl<'a> Engine<'a> {
                     .as_ref()
                     .is_some_and(IgnoreRules::has_includes)
                     || exclude.has_includes());
-            let mut seen = (overlapping || sparse).then(BTreeMap::new);
+            let mut seen = (overlapping || sparse || flags.parents).then(BTreeMap::new);
             // The first source to emit a destination owns it. Walk backwards
             // across every source kind so the last argument takes precedence.
             for item in copy_sources.iter().rev() {
                 let (item_root, expanded) = match item {
                     CopySource::File(source) => (source_root.as_path(), source),
-                    CopySource::Heredoc(source) => (
-                        heredoc_temp.as_ref().expect("heredoc workspace").path(),
+                    CopySource::Staged(source) => (
+                        staged_sources
+                            .as_ref()
+                            .expect("temporary source directory")
+                            .path(),
                         source,
                     ),
                     CopySource::Archive(path) => {
@@ -2411,12 +2487,14 @@ impl<'a> Engine<'a> {
                         fs::set_permissions(extract_dir.path(), fs::Permissions::from_mode(0o755))?;
                         unpack::extract_archive(path, extract_dir.path(), self.ids)?;
                         let mode = copy::CopyMode {
-                            linked: false,
+                            linked: flags.link,
                             owner,
                             mode: modes,
+                            directory_mode,
+                            parents: None,
                             preserve_owner: true,
                             ignore: None,
-                            exclude: None,
+                            exclude: (!exclude.is_empty()).then_some((&exclude, "")),
                         };
                         // The next archive can reuse these inodes as soon as
                         // extract_dir drops. Only destinations span archives.
@@ -2435,7 +2513,7 @@ impl<'a> Engine<'a> {
                         continue;
                     }
                 };
-                let is_heredoc = matches!(item, CopySource::Heredoc(_));
+                let is_staged = matches!(item, CopySource::Staged(_));
                 let rel = &expanded.path;
                 let source_path = item_root.join(rel);
                 let meta = fs::symlink_metadata(&source_path)
@@ -2446,7 +2524,12 @@ impl<'a> Engine<'a> {
                         "COPY source changed to a directory while reading it",
                     ));
                 }
-                let dest_rel = if is_dir || rel.is_empty() {
+                let dest_rel = if flags.parents
+                    && let Some(name) = &expanded.name
+                    && !name.is_empty()
+                {
+                    copy::join_dest(base_rel, name)?
+                } else if is_dir || rel.is_empty() {
                     base_rel.clone()
                 } else if as_dir {
                     let name = match &expanded.name {
@@ -2467,17 +2550,30 @@ impl<'a> Engine<'a> {
                 } else if !is_dir {
                     return Err(BuildError::new("destination path is empty"));
                 }
+                let parents = expanded
+                    .name
+                    .as_deref()
+                    .filter(|name| flags.parents && !name.is_empty());
+                let exclude_root = match parents {
+                    Some(name) => expanded
+                        .logical
+                        .strip_suffix(name)
+                        .expect("logical source suffix"),
+                    None => &expanded.logical,
+                };
                 let mode = copy::CopyMode {
                     linked: flags.link,
+                    parents,
                     owner,
                     mode: modes,
-                    preserve_owner: preserve_owner && !is_heredoc,
-                    ignore: if is_heredoc {
+                    directory_mode,
+                    preserve_owner: preserve_owner && !is_staged,
+                    ignore: if is_staged {
                         None
                     } else {
                         source_ignore.as_ref()
                     },
-                    exclude: (!exclude.is_empty()).then_some((&exclude, expanded.logical.as_str())),
+                    exclude: (!exclude.is_empty()).then_some((&exclude, exclude_root)),
                 };
                 copy::emit_source(
                     &mut builder,
@@ -2553,7 +2649,7 @@ impl<'a> Engine<'a> {
             self.materialize_stage(stage)?;
         }
         let data = scratch.materialize(&diff_id, || emit(false))?;
-        drop(heredoc_temp);
+        drop(staged_sources);
         match data {
             CopyData::Compressed(encoder) => {
                 self.append_copy(
@@ -2588,11 +2684,14 @@ impl<'a> Engine<'a> {
         joined: &str,
         as_dir: &mut bool,
         linked: bool,
+        symbolic: bool,
     ) -> Result<CopyDestination> {
         // This receipt only certifies the absence of symlink resolution
         // and implicit directory adjustments in this exact parent tree.
         // Optional prefix hints never authorize skipping source reads.
-        let key = (!self.opts.no_cache).then(|| {
+        // The hint omits existing directory permissions, which symbolic
+        // --chmod preserves when merging into a destination.
+        let key = (!self.opts.no_cache && (linked || !symbolic)).then(|| {
             if linked {
                 self.opts
                     .compression
@@ -2607,6 +2706,7 @@ impl<'a> Engine<'a> {
         {
             return Ok(CopyDestination {
                 path: rel.to_owned(),
+                directory_mode: 0o755,
                 key: Some(key.clone()),
                 last_used: Some(used),
                 previous,
@@ -2619,6 +2719,7 @@ impl<'a> Engine<'a> {
         if linked || (stage.layers.is_empty() && stage.tree.is_none()) {
             return Ok(CopyDestination {
                 path: rel.to_owned(),
+                directory_mode: 0o755,
                 key,
                 last_used: None,
                 previous: Vec::new(),
@@ -2630,15 +2731,19 @@ impl<'a> Engine<'a> {
         let root = &stage.tree.as_ref().expect("materialized").root;
         let resolved = copy::resolve_path_below(root, rel, true, true)?.unwrap_or_default();
         let was_dir = *as_dir;
-        match fs::symlink_metadata(root.join(&resolved)) {
-            Ok(meta) if meta.is_dir() => *as_dir = true,
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        let directory_mode = match fs::symlink_metadata(root.join(&resolved)) {
+            Ok(meta) if meta.is_dir() => {
+                *as_dir = true;
+                meta.permissions().mode() & 0o7777
+            }
+            Ok(_) => 0o755,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o755,
             Err(e) => return Err(e.into()),
-        }
+        };
         Ok(CopyDestination {
             key: key.filter(|_| was_dir == *as_dir && resolved == rel),
             path: resolved,
+            directory_mode,
             last_used: None,
             previous: Vec::new(),
         })
@@ -3098,41 +3203,26 @@ impl<'a> Engine<'a> {
             _ => self.opts.network == NetworkMode::None || parsed.network == Some(true),
         };
         let mounts = self.parse_run_mounts(&parsed.mounts, stage, plan)?;
+        // Resolve once so the command sees exactly the inputs we hashed.
+        // Inject secret environment values only after the cache lookup.
+        let mut secrets = BTreeMap::new();
         let mut mount_key = Vec::new();
         let mut cacheable = !self.opts.no_cache;
         for mount in &mounts {
+            let key = mount.cache_key(stages)?;
             match &mount.kind {
-                RunMountKind::Secret { id, required, mode } => {
-                    let digest = match self.opts.secrets.get(id) {
-                        Some(path) => match fs::read(path) {
-                            Ok(bytes) => crate::store::sha256_hex(&bytes),
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                if *required {
-                                    return Err(BuildError::new(format!(
-                                        "required build secret '{id}' was not found"
-                                    )));
-                                }
-                                "missing".to_string()
-                            }
-                            Err(e) => {
-                                return Err(BuildError::new(format!(
-                                    "read build secret '{id}': {e}"
-                                )));
-                            }
-                        },
-                        None => {
-                            if *required {
-                                return Err(BuildError::new(format!(
-                                    "required build secret '{id}' was not provided"
-                                )));
-                            }
-                            "missing".to_string()
-                        }
-                    };
-                    mount_key.push(json!(["secret", mount.target, id, required, digest, mode]));
+                RunMountKind::Secret { id, required, .. }
+                | RunMountKind::SecretEnv { id, required } => {
+                    if !secrets.contains_key(id)
+                        && let Some(bytes) = self.read_secret(id, *required)?
+                    {
+                        secrets.insert(id.clone(), bytes);
+                    }
+                    let digest = secrets.get(id).map(|bytes| crate::store::sha256_hex(bytes));
+                    mount_key.push(json!([key, digest]));
                 }
                 _ => {
-                    mount_key.push(mount.cache_key(stages)?);
+                    mount_key.push(key);
                     if matches!(
                         mount.kind,
                         RunMountKind::BindContext { .. } | RunMountKind::BindNamedContext { .. }
@@ -3216,9 +3306,9 @@ impl<'a> Engine<'a> {
         }
         self.materialize_stage(stage)?;
         let run_user = self.resolve_run_user(stage, &user_setting)?;
-        let env = self.env_for_run(stage, run_user.as_ref(), true);
+        let mut env = self.env_for_run(stage, run_user.as_ref(), true);
         let tree_root = stage.tree.as_ref().expect("materialized").root.clone();
-        let (mount_specs, keeps) = self.build_run_mounts(&mounts, stages, &self.workspace_path)?;
+        let (mount_specs, keeps) = self.build_run_mounts(&mounts, stages, &secrets, &mut env)?;
         let capture = if self.opts.capture_output {
             Some(tempfile::NamedTempFile::new_in(&self.workspace_path)?)
         } else {
@@ -3478,6 +3568,33 @@ impl<'a> Engine<'a> {
         }))
     }
 
+    fn read_secret(&self, id: &str, required: bool) -> Result<Option<Vec<u8>>> {
+        use std::io::Read;
+        const LIMIT: u64 = 16 * 1024 * 1024;
+        let Some(path) = self.opts.secrets.get(id) else {
+            return if required {
+                Err(BuildError::new(format!(
+                    "required build secret '{id}' was not provided"
+                )))
+            } else {
+                Ok(None)
+            };
+        };
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => return Ok(None),
+            Err(e) => return Err(BuildError::new(format!("read build secret '{id}': {e}"))),
+        };
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(BuildError::new(format!(
+                "build secret '{id}' exceeds 16 MiB"
+            )));
+        }
+        Ok(Some(bytes))
+    }
+
     fn parse_run_mounts(
         &self,
         mounts: &[BTreeMap<String, String>],
@@ -3486,34 +3603,8 @@ impl<'a> Engine<'a> {
     ) -> Result<Vec<RunMount>> {
         let mut out: Vec<RunMount> = Vec::new();
         let mut seen_targets: BTreeSet<String> = BTreeSet::new();
-        for options in mounts {
-            let kind = options.get("type").map(String::as_str).unwrap_or("bind");
-            if kind == "ssh" {
-                return Err(BuildError::unsupported(
-                    "RUN --mount=type=ssh requires BuildKit",
-                ));
-            }
-            let secret_id = if kind == "secret" {
-                let id = options
-                    .get("id")
-                    .cloned()
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| BuildError::new("secret mounts require id"))?;
-                if id.contains('/') || id.contains('\0') {
-                    return Err(BuildError::new(format!("invalid secret id '{id}'")));
-                }
-                Some(id)
-            } else {
-                None
-            };
-            let target_raw = match options.get("target") {
-                Some(target) => target.clone(),
-                None => match &secret_id {
-                    Some(id) => format!("/run/secrets/{id}"),
-                    None => return Err(BuildError::new("RUN --mount requires target")),
-                },
-            };
-            let target_raw = target_raw.as_str();
+        let mut seen_env = BTreeSet::new();
+        let mut reserve_target = |target_raw: &str| -> Result<String> {
             if !target_raw.starts_with('/') {
                 return Err(BuildError::new(format!(
                     "RUN --mount target must be absolute: '{target_raw}'"
@@ -3537,6 +3628,111 @@ impl<'a> Engine<'a> {
                     "duplicate RUN --mount target '{target}'"
                 )));
             }
+            Ok(target)
+        };
+        for options in mounts {
+            let kind = options.get("type").map(String::as_str).unwrap_or("bind");
+            if kind == "ssh" {
+                return Err(BuildError::unsupported(
+                    "RUN --mount=type=ssh requires BuildKit",
+                ));
+            }
+            let parse_id = |key: &str| -> Result<Option<u32>> {
+                let Some(raw) = options.get(key) else {
+                    return Ok(None);
+                };
+                let value = raw
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|v| *v != u32::MAX)
+                    .ok_or_else(|| {
+                        BuildError::new(format!("invalid {kind} mount {key} '{raw}'"))
+                    })?;
+                Ok(Some(value))
+            };
+            if kind == "secret" {
+                if options.contains_key("id") && options.contains_key("source") {
+                    return Err(BuildError::new(
+                        "secret mounts cannot specify both id and source",
+                    ));
+                }
+                for key in options.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "type"
+                            | "id"
+                            | "source"
+                            | "target"
+                            | "env"
+                            | "required"
+                            | "mode"
+                            | "uid"
+                            | "gid"
+                            | "readonly"
+                    ) {
+                        return Err(BuildError::new(format!(
+                            "invalid secret mount option '{key}'"
+                        )));
+                    }
+                }
+                let id = options
+                    .get("id")
+                    .or_else(|| options.get("source"))
+                    .map(String::as_str)
+                    .or_else(|| Path::new(options.get("target")?).file_name()?.to_str())
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| BuildError::new("secret mounts require id, source or target"))?;
+                if matches!(id, "." | "..") || id.contains(['/', '\0']) {
+                    return Err(BuildError::new(format!("invalid secret id '{id}'")));
+                }
+                let required = options
+                    .get("required")
+                    .map_or(Ok(false), |v| parse_bool(v))?;
+                let mode = options
+                    .get("mode")
+                    .map_or(Ok(0o400), |v| parse_octal_mode(v))?;
+                let uid = parse_id("uid")?.unwrap_or(0);
+                let gid = parse_id("gid")?.unwrap_or(0);
+                if let Some(env) = options.get("env") {
+                    validate_key(env)?;
+                    if !seen_env.insert(env) {
+                        return Err(BuildError::new(format!(
+                            "duplicate RUN secret environment variable '{env}'"
+                        )));
+                    }
+                    out.push(RunMount {
+                        target: env.clone(),
+                        kind: RunMountKind::SecretEnv {
+                            id: id.to_owned(),
+                            required,
+                        },
+                    });
+                    // An env-only secret has no implicit file mount.
+                    if !options.contains_key("target") {
+                        continue;
+                    }
+                }
+                let target = options
+                    .get("target")
+                    .cloned()
+                    .unwrap_or_else(|| format!("/run/secrets/{id}"));
+                out.push(RunMount {
+                    target: reserve_target(&target)?,
+                    kind: RunMountKind::Secret {
+                        id: id.to_owned(),
+                        required,
+                        mode,
+                        uid,
+                        gid,
+                    },
+                });
+                continue;
+            }
+            let target = reserve_target(
+                options
+                    .get("target")
+                    .ok_or_else(|| BuildError::new("RUN --mount requires target"))?,
+            )?;
             let mount = match kind {
                 "cache" => {
                     if options.contains_key("from") || options.contains_key("source") {
@@ -3565,18 +3761,6 @@ impl<'a> Engine<'a> {
                     let mode = match options.get("mode") {
                         Some(value) => parse_octal_mode(value)?,
                         None => 0o755,
-                    };
-                    let parse_id = |key: &str| -> Result<Option<u64>> {
-                        let Some(raw) = options.get(key) else {
-                            return Ok(None);
-                        };
-                        let value: u64 = raw.parse().map_err(|_| {
-                            BuildError::new(format!("invalid cache mount {key} '{raw}'"))
-                        })?;
-                        if value > 4_294_967_295 {
-                            return Err(BuildError::new(format!("cache mount {key} out of range")));
-                        }
-                        Ok(Some(value))
                     };
                     let uid = parse_id("uid")?;
                     let gid = parse_id("gid")?;
@@ -3637,31 +3821,9 @@ impl<'a> Engine<'a> {
                         },
                     }
                 }
-                "secret" => {
-                    if options.contains_key("from")
-                        || options.contains_key("source")
-                        || options.contains_key("env")
-                    {
-                        return Err(BuildError::unsupported(
-                            "secret mounts support only id, target, required, and mode",
-                        ));
-                    }
-                    let id = secret_id.expect("secret id");
-                    let required = options
-                        .get("required")
-                        .map_or(Ok(false), |v| parse_bool(v))?;
-                    let mode = match options.get("mode") {
-                        Some(value) => parse_octal_mode(value)?,
-                        None => 0o400,
-                    };
-                    RunMount {
-                        target,
-                        kind: RunMountKind::Secret { id, required, mode },
-                    }
-                }
                 "tmpfs" => {
                     for key in options.keys() {
-                        if !matches!(key.as_str(), "type" | "target") {
+                        if !matches!(key.as_str(), "type" | "target" | "size") {
                             return Err(BuildError::unsupported(format!(
                                 "unsupported tmpfs mount option '{key}'"
                             )));
@@ -3669,7 +3831,12 @@ impl<'a> Engine<'a> {
                     }
                     RunMount {
                         target,
-                        kind: RunMountKind::Tmpfs,
+                        kind: RunMountKind::Tmpfs {
+                            size: options
+                                .get("size")
+                                .map(|v| parse_tmpfs_size(v))
+                                .transpose()?,
+                        },
                     }
                 }
                 other => {
@@ -3715,8 +3882,10 @@ impl<'a> Engine<'a> {
         &self,
         mounts: &[RunMount],
         stages: &mut [Option<StageState>],
-        workspace: &Path,
+        secrets: &BTreeMap<String, Vec<u8>>,
+        env: &mut Vec<String>,
     ) -> Result<(Vec<MountSpec>, RunKeeps)> {
+        let workspace = &self.workspace_path;
         let mut specs = Vec::new();
         let mut keeps = RunKeeps::default();
         let mut cache_locks = BTreeMap::new();
@@ -3733,12 +3902,8 @@ impl<'a> Engine<'a> {
                     let apply_owner = |path: &Path| -> Result<()> {
                         fs::set_permissions(path, fs::Permissions::from_mode(*mode))?;
                         if uid.is_some() || gid.is_some() {
-                            std::os::unix::fs::chown(
-                                path,
-                                uid.map(|v| v as u32),
-                                gid.map(|v| v as u32),
-                            )
-                            .map_err(|e| BuildError::new(format!("chown cache mount: {e}")))?;
+                            std::os::unix::fs::chown(path, *uid, *gid)
+                                .map_err(|e| BuildError::new(format!("chown cache mount: {e}")))?;
                         }
                         Ok(())
                     };
@@ -3831,27 +3996,41 @@ impl<'a> Engine<'a> {
                         MountSpec::bind(host, mount.target.clone(), *read_only)
                     });
                 }
-                RunMountKind::Secret { id, mode, .. } => {
-                    let Some(path) = self.opts.secrets.get(id) else {
+                RunMountKind::SecretEnv { id, .. } => {
+                    let Some(bytes) = secrets.get(id) else {
                         continue;
                     };
-                    if !path.is_file() {
+                    let value = std::str::from_utf8(bytes)
+                        .ok()
+                        .filter(|v| !v.contains('\0'))
+                        .ok_or_else(|| BuildError::new(format!(
+                            "secret '{id}' must be UTF-8 without NUL to use as an environment variable"
+                        )))?;
+                    let name = &mount.target;
+                    env.retain(|entry| entry.split_once('=').is_none_or(|(k, _)| k != name));
+                    env.push(format!("{name}={value}"));
+                }
+                RunMountKind::Secret {
+                    id, mode, uid, gid, ..
+                } => {
+                    let Some(bytes) = secrets.get(id) else {
                         continue;
+                    };
+                    if u64::from(*uid) >= self.ids.uids || u64::from(*gid) >= self.ids.gids {
+                        return Err(BuildError::new(
+                            "secret mount owner is outside the mapped UID/GID range",
+                        ));
                     }
-                    let bytes = fs::read(path)
-                        .map_err(|e| BuildError::new(format!("read build secret '{id}': {e}")))?;
-                    if bytes.len() > 16 * 1024 * 1024 {
-                        return Err(BuildError::new(format!(
-                            "build secret '{id}' exceeds 16 MiB"
-                        )));
-                    }
-                    let temp = tempfile::tempdir_in(workspace)?;
+                    let temp = tempfile::Builder::new()
+                        .permissions(fs::Permissions::from_mode(0o700))
+                        .tempdir_in(workspace)?;
                     let secret_path = temp.path().join("secret");
-                    fs::write(&secret_path, &bytes)?;
-                    fs::set_permissions(
-                        &secret_path,
-                        fs::Permissions::from_mode((*mode & 0o777).max(0o400)),
-                    )?;
+                    fs::write(&secret_path, bytes)?;
+                    fs::set_permissions(&secret_path, fs::Permissions::from_mode(*mode & 0o777))?;
+                    if *uid != 0 || *gid != 0 {
+                        std::os::unix::fs::chown(&secret_path, Some(*uid), Some(*gid))
+                            .map_err(|e| BuildError::new(format!("chown secret mount: {e}")))?;
+                    }
                     keeps.temps.push(temp);
                     specs.push(MountSpec::bind_file(
                         secret_path,
@@ -3859,8 +4038,8 @@ impl<'a> Engine<'a> {
                         true,
                     ));
                 }
-                RunMountKind::Tmpfs => {
-                    specs.push(MountSpec::tmpfs(mount.target.clone()));
+                RunMountKind::Tmpfs { size } => {
+                    specs.push(MountSpec::tmpfs(mount.target.clone(), *size));
                 }
             }
         }
@@ -3901,8 +4080,8 @@ enum RunMountKind {
         sharing: Sharing,
         read_only: bool,
         mode: u32,
-        uid: Option<u64>,
-        gid: Option<u64>,
+        uid: Option<u32>,
+        gid: Option<u32>,
     },
     BindStage {
         stage: usize,
@@ -3922,8 +4101,16 @@ enum RunMountKind {
         id: String,
         required: bool,
         mode: u32,
+        uid: u32,
+        gid: u32,
     },
-    Tmpfs,
+    SecretEnv {
+        id: String,
+        required: bool,
+    },
+    Tmpfs {
+        size: Option<u64>,
+    },
 }
 
 impl RunMount {
@@ -3973,12 +4160,43 @@ impl RunMount {
                 source,
                 read_only,
             } => json!(["bind-named-context", self.target, read_only, name, source]),
-            RunMountKind::Secret { id, required, mode } => {
-                json!(["secret", self.target, id, required, mode])
+            RunMountKind::Secret {
+                id,
+                required,
+                mode,
+                uid,
+                gid,
+            } => {
+                json!(["secret", self.target, id, required, mode, uid, gid])
             }
-            RunMountKind::Tmpfs => json!(["tmpfs", self.target]),
+            RunMountKind::SecretEnv { id, required } => {
+                json!(["secret-env", self.target, id, required])
+            }
+            RunMountKind::Tmpfs { size } => json!(["tmpfs", self.target, size]),
         })
     }
+}
+
+// Docker's tmpfs sizes use powers of 1024, including for MB and GB.
+fn parse_tmpfs_size(raw: &str) -> Result<u64> {
+    let invalid = || BuildError::new(format!("invalid tmpfs size '{raw}'"));
+    let end = raw
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(raw.len());
+    let power = match raw[end..].to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 1,
+        "m" | "mb" | "mib" => 2,
+        "g" | "gb" | "gib" => 3,
+        "t" | "tb" | "tib" => 4,
+        "p" | "pb" | "pib" => 5,
+        _ => return Err(invalid()),
+    };
+    let bytes = raw[..end].parse::<f64>().map_err(|_| invalid())? * 1024_f64.powi(power);
+    if bytes >= i64::MAX as f64 {
+        return Err(invalid());
+    }
+    Ok(bytes as u64)
 }
 
 struct ParsedRun {
@@ -4072,11 +4290,15 @@ fn parse_run_prefix(args: &str, vars: &BTreeMap<String, String>) -> Result<Parse
     })
 }
 
+#[derive(Default)]
 struct CopyFlags {
     link: bool,
+    parents: bool,
+    unpack: Option<bool>,
+    checksum: Option<String>,
     from: Option<String>,
     chown: Option<String>,
-    chmod: Option<u32>,
+    chmod: Option<Chmod>,
     exclude: Vec<String>,
 }
 
@@ -4087,49 +4309,56 @@ fn parse_copy_flags<'a>(
 ) -> Result<(CopyFlags, &'a str)> {
     let prefix = dockerfile::copy_prefix(args, allow_from)?;
     let mut flags = CopyFlags {
-        link: false,
         from: prefix.from,
-        chown: None,
-        chmod: None,
-        exclude: Vec::new(),
+        ..Default::default()
     };
+    let command = if allow_from { "COPY" } else { "ADD" };
     for body in prefix.flags {
-        if body == "link" && allow_from {
-            flags.link = true;
-            continue;
-        }
-        if matches!(body, "link" | "parents" | "keep-git-dir") {
-            return Err(BuildError::unsupported(format!(
-                "COPY flag --{body} is not supported"
-            )));
-        }
-        let (name, value) = body
-            .split_once('=')
-            .ok_or_else(|| BuildError::new(format!("COPY flag '--{body}' requires a value")))?;
-        let value = dockerfile::expand_value(value, vars)?;
+        let (name, raw) = body.split_once('=').unwrap_or((body, "true"));
+        let value = dockerfile::expand_value(raw, vars)?;
+        let requires_value = || {
+            if body == name || value.is_empty() {
+                Err(BuildError::new(format!(
+                    "{command} --{name} requires a value"
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        let boolean = || {
+            value
+                .parse::<bool>()
+                .map_err(|_| BuildError::new(format!("{command} --{name} expects true or false")))
+        };
         match name {
-            "link" if allow_from => {
-                flags.link = value
-                    .parse()
-                    .map_err(|_| BuildError::new("COPY --link expects true or false"))?;
+            "link" => flags.link = boolean()?,
+            "parents" if allow_from => flags.parents = boolean()?,
+            "unpack" if !allow_from => flags.unpack = Some(boolean()?),
+            "checksum" if !allow_from => {
+                requires_value()?;
+                if flags.checksum.replace(value).is_some() {
+                    return Err(BuildError::new("duplicate ADD --checksum"));
+                }
             }
             "chown" => {
-                if value.is_empty() {
-                    return Err(BuildError::new("COPY --chown requires a value"));
-                }
+                requires_value()?;
                 flags.chown = Some(value);
             }
             "chmod" => {
-                flags.chmod = Some(parse_octal_mode(&value)?);
+                requires_value()?;
+                flags.chmod = Some(Chmod::parse(&value)?);
             }
-            "exclude" => flags.exclude.push(value),
-            "link" | "parents" | "keep-git-dir" | "checksum" | "unpack" => {
-                return Err(BuildError::unsupported(format!(
-                    "COPY flag --{name} is not supported"
-                )));
+            "exclude" => {
+                requires_value()?;
+                flags.exclude.push(value);
+            }
+            "keep-git-dir" if !allow_from => {
+                return Err(BuildError::unsupported(
+                    "ADD --keep-git-dir requires a Git source",
+                ));
             }
             other => {
-                return Err(BuildError::new(format!("unknown COPY flag --{other}")));
+                return Err(BuildError::new(format!("unknown {command} flag --{other}")));
             }
         }
     }
@@ -4185,21 +4414,6 @@ fn validate_key(key: &str) -> Result<()> {
         return Err(BuildError::new(format!("invalid key '{key}'")));
     }
     Ok(())
-}
-
-fn parse_octal_mode(raw: &str) -> Result<u32> {
-    let raw = raw.trim();
-    if raw.is_empty() || raw.len() > 4 || !raw.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-        return Err(BuildError::new(format!(
-            "expected an octal file mode, got '{raw}'"
-        )));
-    }
-    let value = u32::from_str_radix(raw, 8)
-        .map_err(|_| BuildError::new(format!("invalid octal mode '{raw}'")))?;
-    if value > 0o7777 {
-        return Err(BuildError::new(format!("file mode out of range: '{raw}'")));
-    }
-    Ok(value)
 }
 
 fn parse_bool(value: &str) -> Result<bool> {
@@ -4823,7 +5037,7 @@ mod tests {
         .unwrap();
         assert_eq!(flags.from.as_deref(), Some("build"));
         assert_eq!(flags.chown.as_deref(), Some("1000:1000"));
-        assert_eq!(flags.chmod, Some(0o755));
+        assert_eq!(flags.chmod, Some(Chmod::Octal(0o755)));
         assert_eq!(rest, "/out/ /app/");
 
         let run = parse_run_prefix(
@@ -4860,7 +5074,85 @@ mod tests {
                 .link
         );
         assert!(parse_copy_flags("--link=typo a b", &vars, true).is_err());
-        assert!(parse_copy_flags("--link a b", &vars, false).is_err());
+        assert!(parse_copy_flags("--link a b", &vars, false).unwrap().0.link);
+    }
+
+    #[test]
+    fn run_secrets_are_ephemeral_and_env_only_mounts_have_no_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut opts = BuildOptions::new(dir.path());
+        let input = dir.path().join("input");
+        fs::write(&input, "private value")?;
+        opts.secrets.insert("token".into(), input);
+        let plan = Plan::parse(
+            dockerfile::parse("FROM scratch\nENV KEY=original\n")?,
+            &opts,
+        )?;
+        let store = Store::new(dir.path().join("store"))?.begin_build()?;
+        let workspace = store.workdir()?;
+        let engine = Engine {
+            cancelled: AtomicBool::new(false),
+            opts: &opts,
+            store,
+            workspace_path: workspace.path().to_path_buf(),
+            context: dir.path().to_owned(),
+            ignore: IgnoreRules::default(),
+            ids: IdMap2::detect(),
+            overlay: false,
+            bases: HashMap::new(),
+            deferred: None,
+            named_contexts: HashMap::new(),
+        };
+        let mut stage = engine.initial_stage(&plan.stages[0], &[])?;
+        engine.execute_instruction(&mut stage, &plan.stages[0].instructions[0], &mut [], &plan)?;
+        let parse = |args: &str| {
+            let parsed = parse_run_prefix(args, &BTreeMap::new())?;
+            engine.parse_run_mounts(&parsed.mounts, &stage, &plan)
+        };
+        let mounts = parse(
+            "--mount=type=secret,id=token,env=KEY,required \
+             --mount=type=secret,target=/private/token,env=OTHER,mode=0440,uid=0,gid=0 \
+             --mount=type=secret,source=token \
+             --mount=type=secret,id=absent,env=UNSET \
+             --mount=type=tmpfs,dst=/work,size=1.5MiB true",
+        )?;
+        assert!(engine.read_secret("absent", false)?.is_none());
+        assert!(engine.read_secret("absent", true).is_err());
+        let secrets =
+            BTreeMap::from([("token".into(), engine.read_secret("token", true)?.unwrap())]);
+        let mut env = engine.env_for_run(&stage, None, true);
+        let (specs, keep) = engine.build_run_mounts(&mounts, &mut [], &secrets, &mut env)?;
+        assert!(env.contains(&"KEY=private value".into()));
+        assert!(env.contains(&"OTHER=private value".into()));
+        assert!(!env.contains(&"KEY=original".into()));
+        assert!(!env.iter().any(|v| v.starts_with("UNSET=")));
+        assert_eq!(engine.vars(&stage)["KEY"], "original");
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[0].target, "/private/token");
+        assert_eq!(specs[1].target, "/run/secrets/token");
+        assert!(specs[0].read_only && specs[1].read_only);
+        assert_eq!(specs[2].tmpfs_size, Some(1572864));
+        let file = specs[0].source.as_ref().unwrap();
+        assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o440);
+        assert_eq!(fs::read(file)?, b"private value");
+        drop(keep);
+        assert!(!file.exists());
+        for invalid in [
+            "type=secret,id=..",
+            "type=secret,id=a,source=b",
+            "type=secret,id=a,env=BAD=NAME",
+            "type=secret,id=a,uid=4294967295",
+            "type=secret,id=a,gid=-1",
+            "type=tmpfs,target=/work,size=1bogus",
+            "type=tmpfs,target=/work,size=-5",
+            "type=tmpfs,target=/work,size=99999999999999999999T",
+        ] {
+            assert!(
+                parse(&format!("--mount={invalid} true")).is_err(),
+                "{invalid}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -4907,7 +5199,8 @@ mod tests {
                     },
                 };
                 let mounts = [mount("/z", first), mount("/a", second)];
-                let result = engine.build_run_mounts(&mounts, &mut [], &engine.workspace_path);
+                let result =
+                    engine.build_run_mounts(&mounts, &mut [], &BTreeMap::new(), &mut Vec::new());
                 let _ = send.send(result);
             });
             let (specs, keeps) = receive

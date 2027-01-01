@@ -13,6 +13,8 @@ harness = false
 [dependencies]
 tokio.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+percent-encoding = "2"
+regex = "1"
 futures-util = "0.3"
 serde.workspace = true
 serde_json.workspace = true

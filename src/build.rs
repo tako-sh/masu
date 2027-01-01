@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -21,7 +20,7 @@ pub(crate) fn prepare_runtime(image: &roka_builder::BuiltImage, cwd: &str, clean
     }
 }
 
-pub async fn run(args: BuildArgs) -> Result<()> {
+pub async fn run(mut args: BuildArgs) -> Result<()> {
     let destination = args.push.as_deref().map(ImageRef::parse).transpose()?;
     if destination
         .as_ref()
@@ -38,18 +37,6 @@ pub async fn run(args: BuildArgs) -> Result<()> {
         .transpose()?;
     if tag.as_ref().is_some_and(|r| r.digest.is_some()) {
         return Err("A build tag cannot include a digest".into());
-    }
-    let mut build_args = BTreeMap::new();
-    for entry in &args.build_arg {
-        let (key, value) = entry
-            .split_once('=')
-            .ok_or_else(|| roka_builder::BuildError::new("--build-arg expects KEY=VALUE"))?;
-        if key.is_empty() {
-            return Err(roka_builder::BuildError::new(
-                "--build-arg has an empty name",
-            ));
-        }
-        build_args.insert(key.to_string(), value.to_string());
     }
     let platforms = match &args.platform {
         Some(raw) => raw
@@ -68,9 +55,50 @@ pub async fn run(args: BuildArgs) -> Result<()> {
         }
     };
     let mut opts = BuildOptions::new(&args.context);
+    args.resolve_secrets()?;
+    for (name, path) in args.build_context {
+        if opts
+            .named_contexts
+            .insert(name.clone(), path.canonicalize()?)
+            .is_some()
+        {
+            return Err(format!("duplicate --build-context '{name}'").into());
+        }
+    }
+    // The namespace helper receives only paths. Keep the private directory
+    // alive for all requested platforms and outside the COPY context.
+    let secret_dir = if args.secret_values.is_empty() {
+        None
+    } else {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let temp = dir.path().canonicalize()?;
+        if temp.starts_with(args.context.canonicalize()?)
+            || opts
+                .named_contexts
+                .values()
+                .any(|path| temp.starts_with(path))
+        {
+            return Err("set TMPDIR outside the build context when using --secret".into());
+        }
+        Some(dir)
+    };
+    if let Some(dir) = &secret_dir {
+        for (index, (id, bytes)) in args.secret_values.into_iter().enumerate() {
+            let path = dir.path().join(index.to_string());
+            std::fs::write(&path, bytes)?;
+            opts.secrets.insert(id, path);
+        }
+    }
     opts.dockerfile = args.file.clone();
     opts.target = args.target.clone();
-    opts.build_args = build_args;
+    opts.build_args = args
+        .build_arg
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|v| (name, v)))
+        .collect();
     opts.no_cache = args.no_cache;
     opts.compression = match args.compression {
         Compression::Zstd => LayerCompression::Zstd,

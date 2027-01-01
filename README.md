@@ -34,7 +34,7 @@ For a project with a Compose file, run `roka compose up -d --build --wait`. See 
 | Rust embedding               |     ✅     |         ❌          |     ❌     |     ❌      |
 | Apple Silicon macOS          |     ✅     |         ✅          |     ✅     |     ✅      |
 | Rootless on Linux            |     ✅     |      Optional       |     ✅     |      —      |
-| Dockerfile builds            |   Mostly   |         ✅          |     ✅     |     ✅      |
+| Dockerfile builds            |     ✅     |         ✅          |     ✅     |     ✅      |
 | Multi-platform images        | Push only  |         ✅          |     ✅     |     ✅      |
 | Compose                      |  [Partial](crates/roka-compose/README.md#compatibility)  |         ✅          |     ✅     |     ✅      |
 | Kubernetes                   |     ❌     |       Desktop       |  Partial   |     ✅      |

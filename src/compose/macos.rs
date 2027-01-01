@@ -35,11 +35,10 @@ pub(crate) async fn run(mut args: Box<Compose>) -> Result<ExitCode> {
                 file: spec.dockerfile,
                 platform: service.platform.clone(),
                 target: spec.target,
-                build_arg: spec
-                    .args
-                    .into_iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect(),
+                build_arg: spec.args.into_iter().map(|(k, v)| (k, Some(v))).collect(),
+                build_context: vec![],
+                secret: vec![],
+                secret_values: Default::default(),
                 no_cache: spec.no_cache,
                 pull: spec.pull,
                 network: spec.network,

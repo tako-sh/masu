@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
-    CACHE_DIRS, CacheUsage, Layer, Store, allocated, free_disk_bytes, min_free_bytes, tree_size,
-    validate_digest, write_json_atomic,
+    CACHE_DIRS, CachePrune, CacheUsage, Layer, Store, allocated, free_disk_bytes, min_free_bytes,
+    tree_size, validate_digest, write_json_atomic,
 };
 use crate::Result;
 use crate::copy_stream::CopyHint;
@@ -535,12 +535,45 @@ impl Store {
         self.collect(max_bytes, false)
     }
 
+    // Entry::remove detaches a tree before attempting recursive deletion.
+    // Only a later helper may have permission to finish that deletion.
+    fn retired_cache_size(&self) -> Result<(u64, bool)> {
+        let mut bytes = 0u64;
+        let mut unreadable = false;
+        for entry in fs::read_dir(self.root.join("tmp"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(suffix) = name.as_encoded_bytes().strip_prefix(RETIRED.as_bytes()) else {
+                continue;
+            };
+            // clean_scratch also retires abandoned build workspaces.
+            if suffix.starts_with(b"build-") || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            match tree_size(&entry.path()) {
+                Ok(size) => bytes = bytes.saturating_add(size),
+                // Only a helper may be able to inspect this tree. Do not
+                // prevent cleanup of unrelated entries or the helper retry.
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => unreadable = true,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok((bytes, unreadable))
+    }
+
+    /// Measurable blocks allocated to live and retired cache entries, in bytes.
+    pub fn root_size(&self) -> Result<u64> {
+        Ok(self
+            .live_cache_size()?
+            .saturating_add(self.retired_cache_size()?.0))
+    }
+
     /// Preview a zero-budget collection without retiring leases, changing
     /// timestamps or refreshing usage markers. No scan runs on cache hits.
     pub fn cache_usage(&self) -> Result<CacheUsage> {
         let _guard = self.exclusive_gc()?;
         let active = self.active_pins(false)?;
-        let allocated_bytes = self.root_size()?;
+        let live = self.live_cache_size()?;
         let mut retained = 0u64;
         for kind in CACHE_DIRS {
             let dir = self.root.join(kind);
@@ -566,18 +599,29 @@ impl Store {
             }
         }
         Ok(CacheUsage {
-            allocated_bytes,
-            reclaimable_bytes: allocated_bytes.saturating_sub(retained),
+            allocated_bytes: live.saturating_add(self.retired_cache_size()?.0),
+            reclaimable_bytes: live.saturating_sub(retained),
         })
     }
 
     /// Recheck live build and export leases, collect unused cache entries,
     /// and return the measured decrease in allocated cache bytes.
     pub fn prune_cache(&self) -> Result<u64> {
+        Ok(self.prune_cache_report()?.removed_bytes)
+    }
+
+    /// Prune unused cache entries and report any outstanding deletions.
+    pub fn prune_cache_report(&self) -> Result<CachePrune> {
         let _guard = self.exclusive_gc()?;
         let before = self.root_size()?;
         self.collect_locked(0, false)?;
-        Ok(before.saturating_sub(self.root_size()?))
+        let (pending_bytes, pending_unreadable) = self.retired_cache_size()?;
+        let after = self.live_cache_size()?.saturating_add(pending_bytes);
+        Ok(CachePrune {
+            removed_bytes: before.saturating_sub(after),
+            pending_bytes,
+            pending_unreadable,
+        })
     }
 
     // New step receipts debit the available headroom without extending
@@ -1347,6 +1391,87 @@ mod tests {
         assert!(store.blob_exists(&layer));
         drop(reader);
         assert_eq!(fs::read_dir(store.blobs_dir()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn retired_cache_counts_until_removed_and_workspaces_stay_excluded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let baseline = store.root_size().unwrap();
+        let retired = store.root.join("tmp/retired-old");
+        let workspace = store.root.join("tmp/build-example");
+        let abandoned = store.root.join("tmp/retired-build-abandoned");
+        for path in [&retired, &workspace, &abandoned] {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("data"), [1; 8192]).unwrap();
+        }
+        let pending = tree_size(&retired).unwrap();
+        let usage = store.cache_usage().unwrap();
+        assert_eq!(usage.allocated_bytes, baseline + pending);
+        assert_eq!(usage.reclaimable_bytes, 0);
+        assert!(retired.exists() && workspace.exists());
+        assert_eq!(store.prune_cache().unwrap(), pending);
+        assert!(!retired.exists());
+        assert_eq!(store.root_size().unwrap(), baseline);
+    }
+
+    #[test]
+    fn inaccessible_retired_trees_do_not_block_other_cache_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let retired = store.root.join("tmp/retired-old");
+        fs::create_dir(&retired).unwrap();
+        fs::write(retired.join("data"), [1; 8192]).unwrap();
+        fs::set_permissions(&retired, fs::Permissions::from_mode(0o000)).unwrap();
+        let other = layer(&store, 1);
+        let usage = store.cache_usage().unwrap();
+        let report = store.prune_cache_report().unwrap();
+        if retired.exists() {
+            fs::set_permissions(&retired, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(report.pending_unreadable);
+            assert_eq!(report.removed_bytes, usage.reclaimable_bytes);
+        }
+        assert!(!store.blob_exists(&other));
+    }
+
+    #[test]
+    fn prune_credits_only_blocks_removed_from_a_read_only_mount() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let baseline = store.root_size().unwrap();
+        let mount = store.cache_mount_path("deps");
+        let nested = mount.join("files");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("data"), [1; 16384]).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o555)).unwrap();
+        let before = store.root_size().unwrap();
+        let report = store.prune_cache_report().unwrap();
+        assert!(!mount.exists());
+        // A privileged runner may have been able to delete the whole tree.
+        let mut pending = 0;
+        for item in fs::read_dir(store.root.join("tmp")).unwrap() {
+            let path = item.unwrap().path();
+            pending += tree_size(&path).unwrap();
+            fs::set_permissions(
+                path.join("retired/files"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        assert_eq!(report.pending_bytes, pending);
+        assert_eq!(
+            report.removed_bytes,
+            before.saturating_sub(baseline + pending)
+        );
+        assert_eq!(
+            store.cache_usage().unwrap().allocated_bytes,
+            baseline + pending
+        );
+        assert_eq!(store.prune_cache().unwrap(), pending);
     }
 
     #[test]
