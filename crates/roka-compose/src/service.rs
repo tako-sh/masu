@@ -162,7 +162,11 @@ pub(crate) fn create(
                 if let Some(opts) = volume.get("volume") {
                     keys(opts, &["nocopy"])?;
                 }
-                let source = text(&volume["source"])?;
+                let source = text(
+                    volume
+                        .get("source")
+                        .ok_or("anonymous volumes are unsupported")?,
+                )?;
                 if model["volumes"].get(source).is_none() {
                     return Err(format!("undefined volume '{source}'"));
                 }

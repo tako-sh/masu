@@ -402,3 +402,46 @@ async fn a_serialized_operation_plan_cannot_bypass_missing_launch_inputs() -> Re
     assert!(error.contains("operation plan"), "{error}");
     Ok(())
 }
+
+#[test]
+fn port_override_replaces_the_same_binding_and_preserves_distinct_ports() -> Result<()> {
+    let base = ComposeFile::parse("services: {web: {image: app, ports: ['8080:80', '9090:80']}}")?;
+    let overlay = ComposeFile::parse(
+        "services: {web: {ports: [{name: http, target: 80, published: '8080'}]}}",
+    )?;
+    let project = Options::new("/test").resolve(&[base, overlay])?;
+    let ports = &project.service("web").unwrap()["ports"];
+    assert_eq!(ports[0]["name"], "http");
+    assert_eq!(ports[1]["published"], "9090");
+    assert_eq!(project.plan()?.services[0].request.ports.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn reset_command_and_entrypoint_restores_image_defaults() -> Result<()> {
+    let base = ComposeFile::parse(
+        "services: {web: {image: app, entrypoint: [sh], command: [sleep, '100']}}",
+    )?;
+    let overlay =
+        ComposeFile::parse("services: {web: {entrypoint: !reset [], command: !reset []}}")?;
+    let project = Options::new("/test").resolve(&[base, overlay])?;
+    let web = project.service("web").unwrap();
+    assert!(web["entrypoint"].is_null() && web["command"].is_null());
+    let program = &project.plan()?.services[0].request.program;
+    assert!(program.entrypoint.is_none() && program.command.is_empty());
+    assert!(plan("services: {web: {image: app, command: []}}").is_err());
+    Ok(())
+}
+
+#[test]
+fn inactive_anonymous_volume_is_ignored_but_an_active_one_is_rejected() -> Result<()> {
+    let files = [ComposeFile::parse(
+        "services: {web: {image: web}, debug: {image: dev, profiles: [dev], volumes: ['/var/run']}}",
+    )?];
+    let mut options = Options::new("/test");
+    assert_eq!(options.resolve(&files)?.plan()?.services.len(), 1);
+    options.profiles.push("dev".into());
+    let err = options.resolve(&files)?.plan().err().unwrap();
+    assert!(err.contains("anonymous volumes"), "{err}");
+    Ok(())
+}

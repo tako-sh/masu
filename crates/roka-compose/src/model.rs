@@ -86,6 +86,12 @@ fn decode(
         Yaml::Tagged(tag) if tag.tag == "override" || tag.tag == "reset" => {
             replacements.insert(path.clone());
             if tag.tag == "reset" {
+                // An empty command explicitly clears the image default. A
+                // reset restores the default, even when written as !reset [].
+                if matches!(path.as_slice(), [root, _, key] if root == "services" && matches!(key.as_str(), "command" | "entrypoint"))
+                {
+                    return Ok(Value::Null);
+                }
                 return Ok(match tag.value {
                     Yaml::Sequence(_) => json!([]),
                     Yaml::Mapping(_) => json!({}),
@@ -375,11 +381,18 @@ fn merge(
             && let (Some(list), Value::Array(_)) = (base.as_array_mut(), &overlay)
             && let Value::Array(values) = overlay
         {
+            let identity: &[&str] = match field {
+                "volumes" | "secrets" | "configs" => &["target"],
+                "ports" if matches!(path.as_slice(), [root, _, _] if root == "services") => {
+                    &["host_ip", "target", "published", "protocol"]
+                }
+                _ => &[],
+            };
             for item in values {
-                if matches!(field, "volumes" | "secrets" | "configs")
+                if !identity.is_empty()
                     && let Some(idx) = list
                         .iter()
-                        .position(|prev| prev["target"] == item["target"])
+                        .position(|prev| identity.iter().all(|&key| prev[key] == item[key]))
                 {
                     list[idx] = item;
                 } else if !matches!(field, "ports" | "expose" | "cap_drop") || !list.contains(&item)
@@ -538,7 +551,12 @@ fn normalize(s: &mut Value, dir: &Path, env: &Environment) -> Result<()> {
                 if let Some(raw) = mount.as_str() {
                     let mut parts = raw.split(':');
                     let source = parts.next().unwrap();
-                    let target = parts.next().ok_or("anonymous volumes are unsupported")?;
+                    let Some(target) = parts.next() else {
+                        // Preserve the mount target for merging. The engine
+                        // rejects anonymous volumes only for planned services.
+                        *mount = json!({"type":"volume","target":source});
+                        continue;
+                    };
                     let ro = match (parts.next(), parts.next()) {
                         (Some("ro"), None) => true,
                         (None | Some("rw"), None) => false,
