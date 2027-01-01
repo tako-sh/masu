@@ -1,6 +1,7 @@
 mod archive;
 mod cli;
 mod compose;
+mod domain;
 #[cfg(target_os = "linux")]
 mod image;
 mod import;
@@ -38,6 +39,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     finish(match cli.command {
         Command::Desktop => desktop(),
+        Command::Domain(action) => domain::run(action),
         Command::Import(args) => args
             .prepare()
             .and_then(|(command, _archive)| execute(command)),
@@ -204,6 +206,7 @@ async fn dispatch(
                 client::save_image(&reference, &mut stdout).await?;
             }
         }
+        Command::Domain(_) => return Err("domain requires a local invocation".into()),
         Command::Desktop => return Err("desktop requires a local invocation".into()),
         Command::Import(_) => return Err("import requires a local invocation".into()),
         Command::Load { input, tag } => {

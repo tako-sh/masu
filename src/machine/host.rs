@@ -288,6 +288,25 @@ pub(crate) async fn run(mut cmd: Command) -> crate::Result<ExitCode> {
     Ok(status)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) async fn running() -> crate::Result<Vec<roka_oci::client::TaskSummary>> {
+    let mut stream = connect(&directory()?).await?;
+    stream.write_u8(SUBMIT).await?;
+    send(
+        &mut stream,
+        &Command::Ps {
+            all: false,
+            json: true,
+        },
+    )
+    .await?;
+    let mut output = Vec::new();
+    if display(&mut stream, &mut output, &mut tokio::io::stderr()).await? != ExitCode::SUCCESS {
+        return Err("could not list containers in the VM".into());
+    }
+    Ok(serde_json::from_slice(&output)?)
+}
+
 async fn display(
     reader: &mut (impl AsyncRead + Unpin),
     stdout: &mut (impl AsyncWrite + Unpin),

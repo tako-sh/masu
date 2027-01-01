@@ -30,6 +30,12 @@ You can [import images and volumes](docs/import.md) from Docker or OrbStack, or 
 
 On [Linux](systemd/README.md#published-ports-and-host-access), publish UDP ports with `-p 5353:53/udp` and configure `host.docker.internal` with `ROKA_HOST_GATEWAY`. On [Apple Silicon](macos/README.md), use `--platform linux/amd64` for emulation and `roka machine reclaim` to trim unused disk blocks.
 
+## Local domains
+
+Run `roka domain serve` to route common published web ports at `http://<container>.localhost:8088`. Select a container and its internal port with `roka domain serve web:80`. Add `--mdns` to share named containers on the LAN at `https://web.local:8443` and show the certificate QR code.
+
+For `https://web.test`, stop the gateway, run `roka domain setup` once (uses sudo), then restart it. This installs a local CA, a `.test` resolver and port forwarding. Use `--dry-run` to preview or `--remove` to uninstall.
+
 ## Embed in Rust
 
 Use [roka-compose](https://docs.rs/roka-compose) to read Compose files, [roka-builder](https://docs.rs/roka-builder) to build images, and [roka-oci](https://docs.rs/roka-oci) to run and monitor containers. The libraries work without the Roka CLI.

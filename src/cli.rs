@@ -55,6 +55,10 @@ pub(crate) enum Command {
         #[serde(skip)]
         output: Option<PathBuf>,
     },
+    /// Serve published web ports on local development domains
+    #[command(subcommand)]
+    #[serde(skip)]
+    Domain(crate::domain::Action),
     /// Manage local containers in a desktop window (requires Python 3 with Tk)
     #[serde(skip)]
     Desktop,
