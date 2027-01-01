@@ -445,3 +445,24 @@ fn inactive_anonymous_volume_is_ignored_but_an_active_one_is_rejected() -> Resul
     assert!(err.contains("anonymous volumes"), "{err}");
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn partial_teardown_rejects_project_volume_deletion_before_contacting_the_engine()
+-> Result<()> {
+    let project = Options::new("/example").resolve(&[ComposeFile::parse(
+        "services: {web: {image: web}, db: {image: pg, volumes: ['data:/db']}}\nvolumes: {data: {}}",
+    )?])?;
+    let web = ["web".into()];
+    let mut selected = project.plan()?;
+    selected.select(&web, false)?;
+    for plan in [
+        selected,
+        project.plan_for(&web, false)?,
+        project.operation_plan(&web)?,
+    ] {
+        let error = plan.down(true, false, None).await.unwrap_err();
+        assert!(error.contains("full Compose plan"), "{error}");
+    }
+    Ok(())
+}

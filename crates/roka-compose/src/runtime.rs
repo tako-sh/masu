@@ -430,9 +430,22 @@ impl Plan {
         Ok(())
     }
 
-    /// Delete owned containers. Volumes require explicit opt-in and are
-    /// restricted to declared project volumes, even with orphan removal.
+    /// Delete owned containers. Removing declared project volumes requires
+    /// a full project plan, even with orphan removal.
     pub async fn down(&self, volumes: bool, orphans: bool, timeout: Option<u64>) -> Result<()> {
+        // The volume declarations are project-wide. A volume belonging to an
+        // unselected service can be idle and therefore removable on this host.
+        if volumes && !self.volumes.is_empty() {
+            let selected: BTreeSet<_> = self.services.iter().map(|s| s.name.as_str()).collect();
+            if self
+                .dependency_graph()
+                .order()
+                .iter()
+                .any(|s| !selected.contains(s.as_str()))
+            {
+                return Err("removing project volumes requires a full Compose plan".into());
+            }
+        }
         let _lock = self.lock().await?;
         let mut list = containers(&self.name).await?;
         list.sort_by_key(|c| self.services.iter().position(|s| s.name == c.service));

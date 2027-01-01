@@ -208,4 +208,6 @@ async fn start(plan: &Plan) -> roka_compose::Result<()> {
 
 For inspection, image operations and existing containers, `project.operation_plan(&[])?` validates the project without reading mounted secret or config contents. Pass service names to restrict it. An operation plan rejects `up`. The CLI uses this mode for `config`, `ps`, `stop` and `down`. It still needs the Compose files and project-level interpolation inputs.
 
+On a partial plan, call `down(false, false, None)` to remove the selected containers. Volume deletion applies to the whole project and requires a full plan.
+
 The plan also provides `build`, `pull`, `ps`, `stop`, `start` and `down`. The CLI handles Mac VM transport. Parsing, resolution and plan inspection work on both platforms.
