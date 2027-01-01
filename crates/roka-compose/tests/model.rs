@@ -346,3 +346,59 @@ networks: {front: {}, back: {}}
     }
     Ok(())
 }
+
+#[test]
+fn deferred_env_keeps_the_graph_and_reads_only_selected_inputs() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("first.env"),
+        "HOST_NAME=api.internal\nTAG=first\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("second.env"),
+        "URL=http://$HOST_NAME:8080\nCOPY=$TAG\n",
+    )
+    .unwrap();
+    let mut options = Options::new(root.path());
+    options.environment.insert("TAG".into(), "shell".into());
+    let project = options.resolve_deferred(&[ComposeFile::parse(
+        r#"
+services:
+  web: {image: app, env_file: [first.env, second.env], depends_on: [db]}
+  db: {image: postgres, env_file: unavailable.env}
+"#,
+    )?])?;
+    let names = ["web".into()];
+    let plan = project.plan_for(&names, false)?;
+    assert_eq!(plan.dependency_graph().order(), ["db", "web"]);
+    let vars = &plan.services[0].request.env;
+    assert!(vars.contains(&("URL".into(), "http://api.internal:8080".into())));
+    assert!(vars.contains(&("COPY".into(), "shell".into())));
+    assert_eq!(plan.external_dependencies().count(), 1);
+    assert!(project.plan_for(&names, true).is_err());
+    assert!(project.plan().is_err());
+    assert!(
+        project
+            .operation_plan(&[])?
+            .services
+            .iter()
+            .all(|s| s.request.env.is_empty())
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_serialized_operation_plan_cannot_bypass_missing_launch_inputs() -> Result<()> {
+    let project = Options::new("/example").resolve(&[ComposeFile::parse(
+        "services: {web: {image: demo, secrets: [token]}}\nsecrets: {token: {environment: TOKEN}}",
+    )?])?;
+    assert!(project.plan().is_err());
+    let wire = serde_json::to_vec(&project.operation_plan(&[])?).unwrap();
+    let plan: Plan = serde_json::from_slice(&wire).unwrap();
+    assert!(plan.services[0].request.secrets.is_empty());
+    let error = plan.up(Default::default()).await.unwrap_err();
+    assert!(error.contains("operation plan"), "{error}");
+    Ok(())
+}

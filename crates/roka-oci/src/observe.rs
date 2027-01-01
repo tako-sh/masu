@@ -122,7 +122,8 @@ pub enum Condition {
 }
 
 impl Condition {
-    pub(crate) fn satisfied(self, status: &TaskHealth) -> Result<bool, String> {
+    /// Check a snapshot. Pending conditions return false, terminal failures return an error.
+    pub fn satisfied(self, status: &TaskHealth) -> Result<bool, String> {
         match status.state {
             TaskState::Removed | TaskState::Stopping => Err("task stopped or removed".into()),
             TaskState::Exited if self == Self::Completed && status.exit_code == Some(0) => Ok(true),

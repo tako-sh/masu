@@ -51,7 +51,7 @@ The second command against Redis should return `1` on a fresh project. `down` ke
 
 ## Using existing files
 
-Roka searches the current directory and its parents for `compose.yaml`, `compose.yml`, `docker-compose.yaml` or `docker-compose.yml` and an optional override file. To select the files yourself, use `COMPOSE_FILE` or repeated `-f` arguments in merge order. Use `-f -` to read stdin.
+Roka searches the current directory and its parents for `compose.yaml`, `compose.yml`, `docker-compose.yaml` or `docker-compose.yml` and an optional override file. Repeated `-f` flags take precedence over `COMPOSE_FILE` in the shell, then `COMPOSE_FILE` in the invocation's `.env` or explicit `--env-file` files. If this selects another project directory, its `.env` supplies lower-priority defaults unless `--env-file` was given. Use `-f -` to read stdin.
 
 ```sh
 roka compose -f compose.yaml -f compose.dev.yaml -p checkout1 up -d
@@ -63,8 +63,8 @@ roka compose ps -a --format json
 ```
 
 - The first file's directory is the base for relative paths. Override it with `--project-directory`. Set a unique `-p` for separate checkouts. Otherwise the project name comes from `COMPOSE_PROJECT_NAME`, top-level `name` or the directory name.
-- The CLI loads the project `.env` or explicit `--env-file` files. Shell variables take precedence. Interpolation applies to values before merging. Use `$$` for a literal dollar. Service `environment` overrides `env_file`. Treat `config` output as sensitive because it can include expanded values.
-- `up` follows logs until exit or Ctrl+C. `-d` detaches. `--wait` implies detach and waits for running or healthy services and successful completion of required jobs. Naming a service includes its dependencies unless you use `--no-deps`. Use `--profile` or `COMPOSE_PROFILES` for optional services.
+- The CLI loads the project `.env` or explicit `--env-file` files. Shell variables take precedence. Interpolation applies to values before merging. Use `$$` for a literal dollar. Service `env_file` entries are read in order so later files can reference earlier entries. Service `environment` overrides `env_file`. Treat `config` output as sensitive because it can include expanded values.
+- `up` follows logs until exit or Ctrl+C. `-d` detaches. `--wait` implies detach and waits for running or healthy services and successful completion of required jobs. Roka watches the whole group until it can confirm the same replicas are ready together. A lost watch, removal or restart during this check fails the wait. Naming a service includes its dependencies unless you use `--no-deps`. Use `--profile` or `COMPOSE_PROFILES` for optional services.
 - `build` builds local contexts. `pull` refreshes registry-only services. On Linux, `up` reuses available images by default. On macOS it submits local builds through the VM's build cache. Use `--build` to rebuild or `--no-build` to require an existing local build.
 - Repeating `up` preserves matching containers and replaces changed services. Use `--force-recreate` to replace all selected containers. `--remove-orphans` on `up` or `down` removes services deleted from the file. Failed startup can leave containers available for inspection. Use `ps -a` and `logs` to diagnose them.
 - `stop`, `start` and `restart` operate on existing containers. `exec` runs a noninteractive command. Use `roka exec -it NAME sh` for a terminal.
@@ -165,7 +165,7 @@ let project = options.resolve(&[file])?;
 let host: Option<&str> = project.metadata().at("/services/web/x-routing/host")?;
 ```
 
-`Options::resolve` accepts multiple files and uses only explicitly supplied variables. It reads referenced service environment files. Treat resolved values as sensitive.
+`Options::resolve` accepts multiple files and uses only explicitly supplied variables. It reads referenced service environment files. When different machines provide different files, call `options.resolve_deferred(&files)?` with the engine enabled. This preserves `env_file` references until `plan` or `plan_for` and reads only the selected services’ files. Treat resolved values as sensitive.
 
 ### Assign services to machines
 
@@ -205,5 +205,7 @@ async fn start(plan: &Plan) -> roka_compose::Result<()> {
     Ok(())
 }
 ```
+
+For inspection, image operations and existing containers, `project.operation_plan(&[])?` validates the project without reading mounted secret or config contents. Pass service names to restrict it. An operation plan rejects `up`. The CLI uses this mode for `config`, `ps`, `stop` and `down`. It still needs the Compose files and project-level interpolation inputs.
 
 The plan also provides `build`, `pull`, `ps`, `stop`, `start` and `down`. The CLI handles Mac VM transport. Parsing, resolution and plan inspection work on both platforms.

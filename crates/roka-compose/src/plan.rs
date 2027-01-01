@@ -96,6 +96,7 @@ pub struct Plan {
     pub services: Vec<PlannedService>,
     pub volumes: Vec<String>,
     graph: DependencyGraph,
+    pub(crate) launch: bool,
     // Disabled profiles and unselected services are never orphans.
     pub(crate) declared: BTreeSet<String>,
 }
@@ -110,7 +111,11 @@ pub(crate) fn scope(project: &str) -> String {
 }
 
 impl Plan {
-    pub(crate) fn new(project: &Project, selection: Option<(&[String], bool)>) -> Result<Self> {
+    pub(crate) fn new(
+        project: &Project,
+        selection: Option<(&[String], bool)>,
+        launch: bool,
+    ) -> Result<Self> {
         let name = project.name()?;
         project_name(name)?;
         let model = &project.model;
@@ -173,6 +178,7 @@ impl Plan {
                 key,
                 &definitions[key],
                 graph.dependencies(key).unwrap(),
+                launch,
             )
             .map_err(|e| format!("services.{key}: {e}"))?;
             entry.completion_required = jobs.contains(key);
@@ -207,6 +213,7 @@ impl Plan {
             services,
             volumes,
             graph,
+            launch,
             declared: definitions
                 .keys()
                 .chain(&project.inactive_services)
@@ -300,7 +307,24 @@ impl PlannedService {
         name: &str,
         s: &Value,
         edges: &BTreeMap<String, Dependency>,
+        launch: bool,
     ) -> Result<Self> {
+        let mut resolved;
+        let s = if s.get("env_file").is_some() {
+            resolved = s.clone();
+            if launch {
+                let env = project
+                    .deferred_env
+                    .as_ref()
+                    .ok_or("use resolve_deferred for env_file references")?;
+                crate::model::service_env(&mut resolved, &project.directory, env)?;
+            } else {
+                resolved.as_object_mut().unwrap().remove("env_file");
+            }
+            &resolved
+        } else {
+            s
+        };
         let build = s.get("build").map(Build::parse).transpose()?;
         let image = match s.get("image") {
             Some(value) => text(value)?.to_owned(),
@@ -310,7 +334,7 @@ impl PlannedService {
         if image.is_empty() {
             return Err("empty image".into());
         }
-        let request = service::create(project, name, s, &image)?;
+        let request = service::create(project, name, s, &image, launch)?;
         let replicas = s
             .get("scale")
             .or_else(|| s.pointer("/deploy/replicas"))

@@ -7,7 +7,13 @@ use crate::{
 use roka_oci::service::{Limits, Mount, Network, Program, PublishedPort, Secret, Service};
 use std::{path::Path, time::Duration};
 
-pub(crate) fn create(project: &Project, name: &str, s: &Value, image: &str) -> Result<Service> {
+pub(crate) fn create(
+    project: &Project,
+    name: &str,
+    s: &Value,
+    image: &str,
+    launch: bool,
+) -> Result<Service> {
     keys(
         s,
         &[
@@ -236,13 +242,28 @@ pub(crate) fn create(project: &Project, name: &str, s: &Value, image: &str) -> R
                 source.get("content"),
                 source.get("file"),
             ) {
-                (Some(var), None, None) => project
-                    .resource_env
-                    .get(text(var)?)
-                    .ok_or("missing resource environment variable")?
-                    .clone(),
-                (None, Some(content), None) => text(content)?.into(),
-                (None, None, Some(path)) => read(&project.directory.join(text(path)?))?,
+                (Some(var), None, None) => {
+                    let key = text(var)?;
+                    launch
+                        .then(|| {
+                            project
+                                .resource_env
+                                .get(key)
+                                .cloned()
+                                .ok_or("missing resource environment variable")
+                        })
+                        .transpose()?
+                }
+                (None, Some(content), None) => {
+                    let value = text(content)?;
+                    launch.then(|| value.to_owned())
+                }
+                (None, None, Some(path)) => {
+                    let path = text(path)?;
+                    launch
+                        .then(|| read(&project.directory.join(path)))
+                        .transpose()?
+                }
                 _ => return Err(format!("expected one source for {kind}.{key}")),
             };
             let path = text(&mount["target"])?;
@@ -257,17 +278,22 @@ pub(crate) fn create(project: &Project, name: &str, s: &Value, image: &str) -> R
                     .parse::<u32>()
                     .map_err(|_| "invalid secret mount permissions".to_string())
             };
-            service.secrets.push(Secret {
-                target: path.into(),
-                value,
-                uid: owner("uid")?,
-                gid: owner("gid")?,
-                mode: mount
-                    .get("mode")
-                    .map(|m| mount_mode(m, 0o777))
-                    .transpose()?
-                    .unwrap_or(0o444),
-            });
+            let uid = owner("uid")?;
+            let gid = owner("gid")?;
+            let mode = mount
+                .get("mode")
+                .map(|m| mount_mode(m, 0o777))
+                .transpose()?
+                .unwrap_or(0o444);
+            if let Some(value) = value {
+                service.secrets.push(Secret {
+                    target: path.into(),
+                    value,
+                    uid,
+                    gid,
+                    mode,
+                });
+            }
         }
     }
     service.program = Program {

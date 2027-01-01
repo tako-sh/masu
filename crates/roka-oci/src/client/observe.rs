@@ -126,7 +126,9 @@ impl Watch {
             .map_err(|_| "timed out waiting for readiness")?
     }
 
-    async fn wait_until(
+    /// Wait without a per-task timeout, retaining the subscription for further
+    /// observation. Callers coordinating several tasks can use a shared deadline.
+    pub async fn wait_until(
         &mut self,
         condition: Condition,
         stable_for: Duration,

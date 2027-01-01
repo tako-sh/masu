@@ -131,6 +131,8 @@ pub struct Project {
     pub(crate) inactive_services: BTreeSet<String>,
     #[cfg(feature = "engine")]
     pub(crate) resource_env: Environment,
+    #[cfg(feature = "engine")]
+    pub(crate) deferred_env: Option<Environment>,
 }
 
 impl Project {
@@ -146,7 +148,7 @@ impl Project {
     }
     #[cfg(feature = "engine")]
     pub fn plan(&self) -> Result<crate::Plan> {
-        crate::Plan::new(self, None)
+        crate::Plan::new(self, None, true)
     }
 
     /// Compile just this machine's services. With include_dependencies set to
@@ -157,7 +159,15 @@ impl Project {
         if names.is_empty() {
             return Err("no services selected".into());
         }
-        crate::Plan::new(self, Some((names, include_dependencies)))
+        crate::Plan::new(self, Some((names, include_dependencies)), true)
+    }
+
+    /// Validate the model for configuration, image and existing-container
+    /// operations without loading mounted secrets, configs or deferred env files.
+    /// Empty names select the project. This plan cannot be used with up.
+    #[cfg(feature = "engine")]
+    pub fn operation_plan(&self, names: &[String]) -> Result<crate::Plan> {
+        crate::Plan::new(self, (!names.is_empty()).then_some((names, false)), false)
     }
 
     pub fn yaml(&self) -> Result<String> {
@@ -198,7 +208,21 @@ impl Options {
         .resolve(&[ComposeFile::read(path)?])
     }
 
+    /// Resolve all active services, including their environment files.
     pub fn resolve(&self, files: &[ComposeFile]) -> Result<Project> {
+        self.resolve_inner(files, false)
+    }
+
+    /// Keep service env_file references in the model until plan or plan_for.
+    /// This lets each machine read only the files for its assigned services.
+    /// Interpolation, profile filtering and dependency resolution still see
+    /// the full project. The supplied environment stays on the caller's machine.
+    #[cfg(feature = "engine")]
+    pub fn resolve_deferred(&self, files: &[ComposeFile]) -> Result<Project> {
+        self.resolve_inner(files, true)
+    }
+
+    fn resolve_inner(&self, files: &[ComposeFile], defer_env: bool) -> Result<Project> {
         let dir = std::path::absolute(&self.directory).map_err(|e| e.to_string())?;
         let mut env = self.environment.clone();
         let name = if let Some(name) = self
@@ -268,7 +292,9 @@ impl Options {
                     }
                 }
             }
-            service_env(s, &dir, &env).map_err(|e| format!("services.{key}: {e}"))?;
+            if !defer_env {
+                service_env(s, &dir, &env).map_err(|e| format!("services.{key}: {e}"))?;
+            }
             if (s["networks"].is_null() || s["networks"].as_object().is_some_and(Map::is_empty))
                 && s["network_mode"].is_null()
             {
@@ -321,6 +347,8 @@ impl Options {
             inactive_services: excluded,
             #[cfg(feature = "engine")]
             resource_env,
+            #[cfg(feature = "engine")]
+            deferred_env: defer_env.then_some(env),
         })
     }
 }
@@ -398,7 +426,7 @@ fn properties(value: &Value, inherit: Option<&Environment>) -> Result<Value> {
     Ok(Value::Object(result))
 }
 
-fn service_env(s: &mut Value, dir: &Path, env: &Environment) -> Result<()> {
+pub(crate) fn service_env(s: &mut Value, dir: &Path, env: &Environment) -> Result<()> {
     let Some(files) = s
         .as_object_mut()
         .ok_or("invalid service")?
@@ -406,7 +434,7 @@ fn service_env(s: &mut Value, dir: &Path, env: &Environment) -> Result<()> {
     else {
         return Ok(());
     };
-    let mut entries = Map::new();
+    let mut entries = Environment::new();
     for file in array(&files)? {
         let path = if file.is_object() {
             crate::keys(file, &["path", "required"])?;
@@ -417,10 +445,14 @@ fn service_env(s: &mut Value, dir: &Path, env: &Environment) -> Result<()> {
         if file["required"] == false && !path.try_exists().map_err(|e| e.to_string())? {
             continue;
         }
-        for (k, v) in read_env_file(path, env)? {
-            entries.insert(k, json!(v));
-        }
+        let mut scope = entries.clone();
+        scope.extend(env.clone());
+        entries.extend(read_env_file(path, &scope)?);
     }
+    let mut entries: Map<_, _> = entries
+        .into_iter()
+        .map(|(k, v)| (k, Value::String(v)))
+        .collect();
     if let Some(values) = s["environment"].as_object() {
         entries.extend(values.clone());
     }

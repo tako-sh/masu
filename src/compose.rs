@@ -200,15 +200,41 @@ impl Compose {
         let inherited: Environment = std::env::vars_os()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect();
-        if self.files.is_empty()
-            && let Some(paths) = inherited.get("COMPOSE_FILE")
-        {
-            self.files = std::env::split_paths(paths).collect();
+        // Compose loads the invocation's dotenv before discovery. With an
+        // explicit -f the first file already establishes the project directory.
+        let base = self
+            .project_directory
+            .as_deref()
+            .or_else(|| self.files.first().and_then(|p| p.parent()))
+            .map_or_else(|| cwd.clone(), |p| cwd.join(p))
+            .canonicalize()?;
+        let mut env = Environment::new();
+        if self.env_file.is_empty() {
+            let path = base.join(".env");
+            if path.try_exists()? {
+                env = read_env_file(path, &inherited)?;
+            }
+        } else {
+            for path in &self.env_file {
+                let mut scope = env.clone();
+                scope.extend(inherited.clone());
+                env.extend(read_env_file(path, &scope)?);
+            }
         }
+        env.extend(inherited);
         if self.files.is_empty() {
-            self.files = discover(&std::path::absolute(
-                self.project_directory.as_ref().unwrap_or(&cwd),
-            )?)?;
+            self.files = if let Some(paths) = env.get("COMPOSE_FILE") {
+                let separator = env
+                    .get("COMPOSE_PATH_SEPARATOR")
+                    .map(String::as_str)
+                    .unwrap_or(":");
+                if separator.is_empty() || paths.split(separator).any(str::is_empty) {
+                    return Err("empty Compose file path or separator".into());
+                }
+                paths.split(separator).map(PathBuf::from).collect()
+            } else {
+                discover(&base)?
+            };
         }
         let mut files = vec![];
         for path in &self.files {
@@ -223,18 +249,15 @@ impl Compose {
             .take()
             .unwrap_or_else(|| cwd.join(self.files[0].parent().unwrap_or(Path::new("."))));
         let mut options = Options::new(dir.canonicalize()?);
-        if self.env_file.is_empty() {
+        // A redirected project can provide defaults, but must not override
+        // the caller's dotenv or redirect discovery a second time.
+        if self.env_file.is_empty() && options.directory != base {
             let path = options.directory.join(".env");
             if path.try_exists()? {
-                self.env_file.push(path);
+                options.environment = read_env_file(path, &env)?;
             }
         }
-        for path in &self.env_file {
-            let mut scope = options.environment.clone();
-            scope.extend(inherited.clone());
-            options.environment.extend(read_env_file(path, &scope)?);
-        }
-        options.environment.extend(inherited);
+        options.environment.extend(env);
         options.name = self.project_name.take();
         options.profiles = std::mem::take(&mut self.profile);
         if let Some(profiles) = options.environment.get("COMPOSE_PROFILES") {
@@ -270,7 +293,11 @@ impl Compose {
                 }
             }
         }
-        let mut project = options.resolve(&files)?;
+        let mut project = if matches!(self.action, Action::Config { .. }) {
+            options.resolve(&files)?
+        } else {
+            options.resolve_deferred(&files)?
+        };
         if let Action::Up { scale, .. } = &self.action {
             for setting in scale {
                 let (service, count) =
@@ -282,7 +309,9 @@ impl Compose {
                     serde_json::json!(count.parse::<u32>().map_err(|_| "invalid replica count")?);
             }
         }
-        let mut plan = if services.is_empty() {
+        let mut plan = if !matches!(self.action, Action::Up { .. }) {
+            project.operation_plan(services)?
+        } else if services.is_empty() {
             project.plan()?
         } else {
             project.plan_for(services, deps)?

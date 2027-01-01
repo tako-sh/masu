@@ -61,6 +61,17 @@ services:
     assert_eq!(value["services"]["web"]["environment"]["VERSION"], "shell");
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ReplicaChange {
+    Exit,
+    Unhealthy,
+    Restart,
+    Replace,
+    Remove,
+    Disconnect,
+    HealthEvent,
+}
+
 // Exercise the native builder and CLI against a temporary supervisor protocol
 // endpoint. Use the real spec parser to check each launch request.
 #[derive(Default)]
@@ -71,6 +82,7 @@ struct Supervisor {
     volumes: BTreeSet<String>,
     events: Vec<String>,
     unhealthy: bool,
+    change: Option<ReplicaChange>,
 }
 
 impl Supervisor {
@@ -131,7 +143,8 @@ impl Supervisor {
                     id.clone(),
                     json!({
                         "id":id,"name":spec.name,"state":"running","exit_code":0,
-                        "health":health,"labels":spec.labels,"ports":spec.network.ports
+                        "health":health,"labels":spec.labels,"ports":spec.network.ports,
+                        "started_at":10,"restart_count":0
                     }),
                 );
                 write_log(
@@ -207,28 +220,87 @@ impl Supervisor {
         }
     }
 
-    async fn run(&mut self, home: &Path, socket: &UnixListener, args: &[&str]) -> String {
+    async fn output(
+        &mut self,
+        home: &Path,
+        socket: &UnixListener,
+        args: &[&str],
+    ) -> std::process::Output {
+        let mut watches: Vec<(String, UnixStream)> = vec![];
         let mut cmd = cli(home);
         cmd.current_dir(home)
             .env_remove("COMPOSE_FILE")
             .env_remove("COMPOSE_PROJECT_NAME")
             .args(["compose", "-p", "test"])
             .args(args);
-        let output=timeout(Duration::from_secs(20),async {
-            let child=cmd.output();
+        timeout(Duration::from_secs(20), async {
+            let child = cmd.output();
             tokio::pin!(child);
             loop {
-                tokio::select! {
+                let (mut stream, msg) = tokio::select! {
                     output = &mut child => break output.unwrap(),
-                    (mut stream,msg) = request(socket) => {
-                        let result=if let Some(image)=msg["Image"].as_str() && !self.tags.contains_key(image) {
-                            json!({"Err":"image not found"})
-                        } else {json!({"Ok":self.handle(home,msg)})};
-                        reply(&mut stream,result).await;
+                    request = request(socket) => request,
+                };
+                let watch = msg["Watch"].as_str().map(str::to_owned);
+                let mut result = if let Some(image) = msg["Image"].as_str()
+                    && !self.tags.contains_key(image)
+                {
+                    json!({"Err":"image not found"})
+                } else {
+                    json!({"Ok":self.handle(home,msg)})
+                };
+                if watch.is_some()
+                    && watches.len() == 1
+                    && let Some(change) = self.change.take()
+                {
+                    let (id, mut first) = watches.pop().unwrap();
+                    // Change the earlier replica after its ready snapshot. The
+                    // inventory cases deliberately delay notification until
+                    // after handoff. Stream cases leave the second task pending.
+                    let task = self.tasks.get_mut(&id).unwrap();
+                    match change {
+                        ReplicaChange::Exit => {
+                            task["state"] = json!("exited");
+                            task["exit_code"] = json!(42);
+                        }
+                        ReplicaChange::Unhealthy => task["health"] = json!("unhealthy"),
+                        ReplicaChange::Restart => task["restart_count"] = json!(1),
+                        ReplicaChange::Replace => task["id"] = json!("f".repeat(64)),
+                        ReplicaChange::Remove => {
+                            self.tasks.remove(&id);
+                        }
+                        ReplicaChange::Disconnect | ReplicaChange::HealthEvent => {
+                            result["Ok"]["status"]["health"] = json!("starting");
+                            reply(&mut stream, result).await;
+                            watches.push((watch.unwrap(), stream));
+                            if matches!(change, ReplicaChange::HealthEvent) {
+                                let mut status =
+                                    self.handle(home, json!({"Watch":id}))["status"].clone();
+                                status["health"] = json!("unhealthy");
+                                reply(
+                                    &mut first,
+                                    json!({"Ok":{"kind":"health_changed","status":status}}),
+                                )
+                                .await;
+                                watches.push((id, first));
+                            }
+                            continue;
+                        }
                     }
+                    watches.push((id, first));
+                }
+                reply(&mut stream, result).await;
+                if let Some(id) = watch {
+                    watches.push((id, stream));
                 }
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn run(&mut self, home: &Path, socket: &UnixListener, args: &[&str]) -> String {
+        let output = self.output(home, socket, args).await;
         if self.unhealthy {
             assert!(!output.status.success());
             assert!(
@@ -462,4 +534,215 @@ async fn malformed_or_ambiguous_names_fail_before_connecting_to_the_engine() {
             "{output:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn dotenv_selects_files_before_discovery_and_respects_precedence() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    fs::create_dir(home.join("project")).unwrap();
+    fs::write(
+        home.join(".env"),
+        "COMPOSE_FILE=project/prod.yaml\nTAG=outer\n",
+    )
+    .unwrap();
+    fs::write(
+        home.join("project/.env"),
+        "COMPOSE_FILE=missing.yaml\nTAG=inner\nDEFAULT=project\n",
+    )
+    .unwrap();
+    fs::write(
+        home.join("project/prod.yaml"),
+        "services: {web: {image: 'prod:${TAG}', environment: [DEFAULT]}}",
+    )
+    .unwrap();
+    fs::write(
+        home.join("override.yaml"),
+        "services: {web: {image: override}}",
+    )
+    .unwrap();
+    fs::write(
+        home.join("compose.yaml"),
+        "services: {web: {image: default}}",
+    )
+    .unwrap();
+    fs::write(home.join("shell.yaml"), "services: {web: {image: shell}}").unwrap();
+    fs::write(home.join("cli.yaml"), "services: {web: {image: cli}}").unwrap();
+    fs::write(
+        home.join("files.env"),
+        "COMPOSE_PATH_SEPARATOR=|\nCOMPOSE_FILE=project/prod.yaml|override.yaml\n",
+    )
+    .unwrap();
+    for (args, shell_file, expected) in [
+        (vec![], None, "prod:outer"),
+        (vec![], Some("shell.yaml"), "shell"),
+        (vec!["-f", "cli.yaml"], Some("shell.yaml"), "cli"),
+        (vec!["--env-file", "files.env"], None, "override"),
+    ] {
+        let mut cmd = cli(home);
+        cmd.current_dir(home).env_clear();
+        if let Some(file) = shell_file {
+            cmd.env("COMPOSE_FILE", file);
+        }
+        let out = cmd
+            .args(["compose", "-p", "pick"])
+            .args(args)
+            .args(["config", "--format", "json"])
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let model: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let web = &model["services"]["web"];
+        assert_eq!(web["image"], expected);
+        if expected == "prod:outer" {
+            assert_eq!(web["environment"]["DEFAULT"], "project");
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_mounts_block_launch_but_never_inspection_or_shutdown() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    fs::create_dir(home.join("roka-oci")).unwrap();
+    let socket = UnixListener::bind(home.join("roka-oci/control.sock")).unwrap();
+    fs::write(
+        home.join("compose.yaml"),
+        "services: {web: {image: 'redis:7'}}",
+    )
+    .unwrap();
+    let mut engine = Supervisor::default();
+    engine.run(home, &socket, &["up", "-d"]).await;
+    fs::write(
+        home.join("compose.yaml"),
+        r#"
+services:
+  web:
+    image: redis:7
+    secrets: [token]
+    configs: [settings]
+secrets: {token: {file: ./missing-token}}
+configs: {settings: {file: ./missing-config}}
+"#,
+    )
+    .unwrap();
+    let config = engine
+        .run(home, &socket, &["config", "--format", "json"])
+        .await;
+    assert!(config.contains("missing-token"));
+    assert!(
+        engine
+            .run(home, &socket, &["ps"])
+            .await
+            .contains("test-web-1")
+    );
+    for path in ["missing-token", "missing-config"] {
+        let out = engine.output(home, &socket, &["up", "-d"]).await;
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(path),
+            "{out:?}"
+        );
+        if path == "missing-token" {
+            fs::write(home.join(path), "synthetic").unwrap();
+        }
+    }
+    engine.run(home, &socket, &["stop"]).await;
+    assert_eq!(engine.tasks.values().next().unwrap()["state"], "exited");
+    engine.run(home, &socket, &["down"]).await;
+    assert!(engine.tasks.is_empty());
+}
+
+#[tokio::test]
+async fn selected_startup_reads_env_files_only_for_local_services() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    fs::create_dir(home.join("roka-oci")).unwrap();
+    let socket = UnixListener::bind(home.join("roka-oci/control.sock")).unwrap();
+    fs::write(
+        home.join("compose.yaml"),
+        r#"
+services:
+  web: {image: 'redis:7', env_file: web.env, depends_on: [db]}
+  db: {image: 'redis:7', env_file: remote.env}
+"#,
+    )
+    .unwrap();
+    let mut engine = Supervisor::default();
+    let local = ["up", "-d", "--no-deps", "web"];
+    let out = engine.output(home, &socket, &local).await;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("web.env"));
+    fs::write(home.join("web.env"), "LOCAL=yes\n").unwrap();
+    engine.run(home, &socket, &local).await;
+    let out = engine.output(home, &socket, &["up", "-d", "web"]).await;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("remote.env"));
+    assert_eq!(engine.events, ["run web"]);
+    engine.run(home, &socket, &["down"]).await;
+    assert!(engine.tasks.is_empty());
+}
+
+#[tokio::test]
+async fn wait_checks_the_same_live_replicas_together_before_returning() {
+    use ReplicaChange::*;
+    for change in [
+        Exit,
+        Unhealthy,
+        Restart,
+        Replace,
+        Remove,
+        HealthEvent,
+        Disconnect,
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        fs::create_dir(home.join("roka-oci")).unwrap();
+        let socket = UnixListener::bind(home.join("roka-oci/control.sock")).unwrap();
+        fs::write(home.join("compose.yaml"),
+            "services: {db: {image: 'redis:7', scale: 2, healthcheck: {test: [CMD, redis-cli, ping]}}}").unwrap();
+        let mut engine = Supervisor {
+            change: Some(change),
+            ..Default::default()
+        };
+        let out = engine
+            .output(home, &socket, &["up", "--wait", "--wait-timeout", "3"])
+            .await;
+        assert!(engine.change.is_none(), "missed {change:?}");
+        assert!(!out.status.success(), "{change:?} was accepted");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("timed out"), "{change:?}: {stderr}");
+        match change {
+            HealthEvent => assert!(stderr.contains("unhealthy"), "{stderr}"),
+            Disconnect => assert!(stderr.contains("db:"), "{stderr}"),
+            Remove => assert!(stderr.contains("disappeared"), "{stderr}"),
+            _ => assert!(stderr.contains("changed"), "{stderr}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn unhealthy_replica_prevents_its_consumer_starting_even_without_wait() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    fs::create_dir(home.join("roka-oci")).unwrap();
+    let socket = UnixListener::bind(home.join("roka-oci/control.sock")).unwrap();
+    fs::write(
+        home.join("compose.yaml"),
+        r#"
+services:
+  db: {image: 'redis:7', scale: 2, healthcheck: {test: [CMD, redis-cli, ping]}}
+  web: {image: 'redis:7', depends_on: {db: {condition: service_healthy}}}
+"#,
+    )
+    .unwrap();
+    let mut engine = Supervisor {
+        change: Some(ReplicaChange::Unhealthy),
+        ..Default::default()
+    };
+    let out = engine.output(home, &socket, &["up", "-d", "web"]).await;
+    assert!(!out.status.success());
+    assert!(engine.change.is_none());
+    assert!(!engine.events.iter().any(|e| e == "run web"));
 }

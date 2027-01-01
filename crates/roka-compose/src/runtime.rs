@@ -7,7 +7,8 @@ use crate::{
     text,
 };
 use roka_builder::{BuildOptions, ImageRef, NetworkMode, Platform};
-use roka_oci::{client, service::Service};
+use roka_oci::{client, observe::Condition as Ready, service::Service};
+mod readiness;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -67,6 +68,10 @@ pub struct Container {
     hash: String,
     #[serde(skip)]
     grace: u64,
+    #[serde(skip)]
+    started_at: Option<i64>,
+    #[serde(skip)]
+    restart_count: Option<u64>,
 }
 
 impl Container {
@@ -96,7 +101,12 @@ impl Container {
             image: text(&labels["sh.roka.image"])?.into(),
             state: text(&v["state"])?.into(),
             health: v["health"].as_str().unwrap_or_default().into(),
-            exit_code: v["exit_code"].as_i64().unwrap_or_default() as i32,
+            exit_code: v["exit_code"]
+                .as_i64()
+                .and_then(|code| i32::try_from(code).ok())
+                .unwrap_or(if v["state"] == "exited" { -1 } else { 0 }),
+            started_at: v["started_at"].as_i64(),
+            restart_count: v["restart_count"].as_u64(),
             ports,
             hash: text(&labels[HASH])?.into(),
             grace: v["stop_timeout"].as_u64().unwrap_or(10),
@@ -262,6 +272,9 @@ impl Plan {
     /// Reconcile by service and replica, pinning and validating all images
     /// before replacing any container. A matching running task is left intact.
     pub async fn up(&self, options: UpOptions) -> Result<Vec<Container>> {
+        if !self.launch {
+            return Err("cannot start containers with an operation plan".into());
+        }
         let _lock = self.lock().await?;
         let mut desired = BTreeMap::new();
         let external: BTreeSet<_> = self
@@ -342,6 +355,7 @@ impl Plan {
             if service.replicas == 0 {
                 continue;
             }
+            let mut dependencies = BTreeMap::new();
             for (dep, condition) in &service.dependencies {
                 if external.contains(&(service.name.as_str(), dep.as_str())) {
                     continue;
@@ -349,9 +363,15 @@ impl Plan {
                 let ids = started
                     .get(dep.as_str())
                     .ok_or_else(|| format!("dependency {dep} has no replicas"))?;
-                if *condition != Condition::Started {
-                    wait(dep, ids, Some(*condition), deadline).await?;
-                }
+                let expected = match condition {
+                    Condition::Started => Ready::Started,
+                    Condition::Healthy => Ready::Healthy,
+                    Condition::Completed => Ready::Completed,
+                };
+                dependencies.insert(dep.as_str(), (ids.as_slice(), expected));
+            }
+            if !dependencies.is_empty() {
+                self.wait_group(&dependencies, deadline).await?;
             }
             let mut ids = vec![];
             for index in 1..=service.replicas {
@@ -365,17 +385,18 @@ impl Plan {
             started.insert(&service.name, ids);
         }
         if options.wait {
+            let mut targets = BTreeMap::new();
             for s in &self.services {
                 if let Some(ids) = started.get(s.name.as_str()) {
-                    wait(
-                        &s.name,
-                        ids,
-                        s.completion_required.then_some(Condition::Completed),
-                        deadline,
-                    )
-                    .await?;
+                    let expected = if s.completion_required {
+                        Ready::Completed
+                    } else {
+                        Ready::Ready
+                    };
+                    targets.insert(s.name.as_str(), (ids.as_slice(), expected));
                 }
             }
+            return self.wait_group(&targets, deadline).await;
         }
         self.ps().await
     }
@@ -451,29 +472,4 @@ async fn reconcile(request: Service, previous: Option<Container>, force: bool) -
         old.remove(None).await?;
     }
     client::run(request).await
-}
-
-// No explicit condition means --wait: healthy when a check exists, running otherwise.
-async fn wait(
-    name: &str,
-    ids: &[String],
-    condition: Option<Condition>,
-    deadline: Instant,
-) -> Result<()> {
-    use roka_oci::observe::Condition as Ready;
-    let expected = match condition {
-        Some(Condition::Started) => Ready::Started,
-        Some(Condition::Healthy) => Ready::Healthy,
-        Some(Condition::Completed) => Ready::Completed,
-        None => Ready::Ready,
-    };
-    for id in ids {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| format!("timed out waiting for {name}"))?;
-        client::wait_ready(id, expected, Duration::ZERO, remaining)
-            .await
-            .map_err(|error| format!("{name}: {error}"))?;
-    }
-    Ok(())
 }
