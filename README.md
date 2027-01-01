@@ -26,6 +26,34 @@ roka run --rm -p 8080:80 app
 
 For a project with a Compose file, run `roka compose up -d --build --wait`. See the [Compose guide and Rust API](crates/roka-compose/README.md) for supported settings and examples.
 
+## Health, events and resources
+
+```sh
+roka health web         # current task state, health, start time and restart count
+roka events web         # initial snapshot and live changes as JSON lines
+roka stats web worker   # one JSON sample keyed by task ID
+roka stats              # sample all running tasks
+```
+
+The [Rust client](crates/roka-oci/src/observe.rs) uses the supervisor socket directly.
+Use a full task ID to keep tracking the same container when names are reused.
+`client::health` reads the command health check. `client::probe_tcp` and
+`client::probe_http` test the target behind a published port once. HTTP probes
+support HEAD or GET, status policies and an optional echoed request header.
+Roka keeps these requests out of task records and events.
+
+`client::watch` returns the snapshot and a bounded stream of changes. Removal
+ends the stream. A lost connection or a slow consumer can cause a gap. Subscribe
+again for a fresh snapshot. `wait_for` can require a stable interval and fails
+on a gap or restart. `Ready` accepts running tasks without checks, `Healthy`
+requires a passing check, and `Completed` requires a zero exit code.
+
+`client::stats` reports cumulative CPU time, block I/O, network bytes and OOM
+kills, plus current memory, its limit and process count. Sample twice and use
+`cpu_millis_since` to get average CPU use in millicores. One core is 1000.
+Unavailable counters and unbounded memory limits are null. Stopped or missing
+tasks are omitted. Use the matching client and supervisor together (protocol 3).
+
 ## Features
 
 |                              |    Roka    |       Docker        |   Podman   |  OrbStack   |

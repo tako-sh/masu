@@ -5,7 +5,7 @@ use tokio::time::{Instant, sleep};
 
 #[derive(Default)]
 pub(super) struct State {
-    pub health: &'static str,
+    pub health: Health,
     pub restarting: bool,
     pub restarts: u64,
     generation: u64,
@@ -148,9 +148,9 @@ impl Instance {
         }
         state.restarting = false;
         state.health = if intent.running && Check::from(self).is_some() {
-            "starting"
+            Health::Starting
         } else {
-            ""
+            Health::Unconfigured
         };
         state.restarts = intent.restarts;
         state.generation += 1;
@@ -192,11 +192,13 @@ impl Instance {
         self.reset_monitor(intent);
         match self.task.start().await {
             Ok(status) => {
+                self.emit(EventKind::Started);
                 self.observe(intent, &status);
                 Ok(())
             }
             Err(e) => {
                 self.cancel_monitor()?;
+                self.emit(EventKind::StartFailed);
                 Err(e)
             }
         }
@@ -223,8 +225,11 @@ impl Instance {
                         .get("stop-timeout")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(10);
+                    item.emit(EventKind::Stopping);
                     if let Err(e) = item.task.stop(Duration::from_secs(grace)).await {
                         tracing::warn!(%e, id=%item.id, "Interrupted container stop failed");
+                    } else {
+                        item.emit(EventKind::Exited);
                     }
                 }
             });
@@ -249,7 +254,8 @@ impl Instance {
                 self.policy(),
                 status.exit_code.unwrap_or(-1),
             ) {
-                state.health = "";
+                state.health = Health::Unconfigured;
+                self.emit_locked(EventKind::Exited, &state);
                 return;
             }
             state.restarting = true;
@@ -273,7 +279,13 @@ impl Instance {
                             return;
                         }
                         state.restarting = intent.retry(item.record.job, item.policy(), exit);
-                        state.health = if state.restarting && check.is_some() {"starting"} else {""};
+                        state.health = if state.restarting && check.is_some() {
+                            Health::Starting
+                        } else {
+                            Health::Unconfigured
+                        };
+                        let kind = if state.restarting { EventKind::Restarting } else { EventKind::Exited };
+                        item.emit_locked(kind, &state);
                         if !state.restarting {
                             return;
                         }
@@ -291,12 +303,14 @@ impl Instance {
                     if let Err(e) = intent.save(&item.bundle) {
                         tracing::warn!(%e, id=%item.id, "Cannot reserve container restart");
                         item.monitor.lock().unwrap().restarting = false;
+                        item.emit(EventKind::StartFailed);
                         return;
                     }
                     item.monitor.lock().unwrap().restarts = intent.restarts;
                     match item.task.start().await {
                         Ok(_) => {
                             item.monitor.lock().unwrap().restarting = false;
+                            item.emit(EventKind::Started);
                             break;
                         }
                         Err(e) => {
@@ -326,14 +340,18 @@ impl Instance {
             if state.generation != generation {
                 return;
             }
+            let old = state.health;
             if healthy {
-                state.health = "healthy";
+                state.health = Health::Healthy;
                 failures = 0
-            } else if started.elapsed() >= check.start || state.health != "starting" {
+            } else if started.elapsed() >= check.start || state.health != Health::Starting {
                 failures += 1;
                 if failures >= check.retries {
-                    state.health = "unhealthy"
+                    state.health = Health::Unhealthy;
                 }
+            }
+            if state.health != old {
+                self.emit_locked(EventKind::HealthChanged, &state);
             }
         }
     }

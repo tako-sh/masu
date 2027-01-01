@@ -9,6 +9,7 @@ edition.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+httparse = "1"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
@@ -20,7 +21,7 @@ tar = { version = "0.4.46", default-features = false }
 tempfile = "3"
 libc = "0.2.183"
 roka-dns.workspace = true
-rustix = { version = "1.1", features = ["event", "fs", "mount", "process", "net", "pty", "termios", "thread"] }
+rustix = { version = "1.1", features = ["time", "event", "fs", "mount", "process", "net", "pty", "termios", "thread"] }
 oci-spec = { version = "0.10", default-features = false, features = ["image"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

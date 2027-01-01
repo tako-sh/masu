@@ -134,8 +134,18 @@ roka volume ls --json | jq -e 'index("records") == null'
 roka run -d --name greeting --network services --network-alias hello "$client" \
     /bin/busybox sh -c 'echo welcome > /index.html; exec /bin/busybox httpd -f -p 8080 -h /'
 test "$(roka run --rm --network services "$client" /bin/busybox wget -T 5 -qO- http://hello:8080/)" = welcome
+timeout 20 roka events greeting > "$work/events.jsonl" &
+watcher=$!
+for _ in {1..100}; do
+    if test -s "$work/events.jsonl"; then break; fi
+    sleep 0.05
+done
+test -s "$work/events.jsonl"
 roka stop -t 1 greeting
 roka rm greeting
+wait "$watcher"
+jq -se 'map(.kind) == ["snapshot","stopping","exited","removed"] and
+    (map(.status.id) | unique | length) == 1' "$work/events.jsonl"
 
 # An ordinary Compose file, three local builds, DNS, readiness,
 # published TCP and persistent data. No registry or Docker daemon required.
@@ -171,6 +181,8 @@ test "$(curl --noproxy '*' -fsS "http://$addr/")" = welcome
 test "$("${stack[@]}" exec -T reader /bin/busybox wget -T 5 -qO- http://web:8080/)" = welcome
 web_id=$("${stack[@]}" ps -q web)
 test -n "$web_id"
+roka health "$web_id" | jq -e --arg id "$web_id" '.id == $id and .state == "running" and .health == "healthy"'
+roka stats "$web_id" | jq -e --arg id "$web_id" '.[$id] | .cpu_usage_micros != null and .memory_bytes > 0'
 "${stack[@]}" up -d --no-build --wait --wait-timeout 30
 test "$("${stack[@]}" ps -q web)" = "$web_id"
 "${stack[@]}" exec -T web /bin/busybox sh -ec 'echo preserved > /data/index.html'

@@ -15,7 +15,7 @@ use std::{
     fs::File,
     time::Duration,
 };
-use tokio::time::{Instant, sleep};
+use tokio::time::Instant;
 
 const SLOT: &str = "com.docker.compose.container-number";
 const HASH: &str = "com.docker.compose.config-hash";
@@ -451,39 +451,20 @@ async fn wait(
     condition: Option<Condition>,
     deadline: Instant,
 ) -> Result<()> {
-    loop {
-        let mut ready = true;
-        for id in ids {
-            let info = tokio::time::timeout_at(deadline, client::inspect(id))
-                .await
-                .map_err(|_| format!("timed out waiting for {name}"))??;
-            let state = text(&info["state"])?;
-            let health = info["health"].as_str().unwrap_or_default();
-            if state == "exited" {
-                if condition == Some(Condition::Completed) && info["exit_code"] == 0 {
-                    continue;
-                }
-                return Err(format!("{name} exited with code {}", info["exit_code"]));
-            }
-            if state != "running" || condition == Some(Condition::Completed) {
-                ready = false;
-                continue;
-            }
-            match health {
-                "unhealthy" => return Err(format!("{name} is unhealthy")),
-                "" if condition == Some(Condition::Healthy) => {
-                    return Err(format!("{name} has no health check"));
-                }
-                "" | "healthy" => {}
-                _ => ready = false,
-            }
-        }
-        if ready {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(format!("timed out waiting for {name}"));
-        }
-        sleep(Duration::from_millis(100)).await;
+    use roka_oci::observe::Condition as Ready;
+    let expected = match condition {
+        Some(Condition::Started) => Ready::Started,
+        Some(Condition::Healthy) => Ready::Healthy,
+        Some(Condition::Completed) => Ready::Completed,
+        None => Ready::Ready,
+    };
+    for id in ids {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| format!("timed out waiting for {name}"))?;
+        client::wait_ready(id, expected, Duration::ZERO, remaining)
+            .await
+            .map_err(|error| format!("{name}: {error}"))?;
     }
+    Ok(())
 }

@@ -8,7 +8,7 @@ use tokio::{
 
 // Increment when the CLI and supervisor would disagree on launch semantics.
 // The package version and on-disk task format evolve independently.
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct RuntimeInfo {
@@ -71,6 +71,14 @@ pub(crate) enum Request {
     Remove(String),
     RemoveStopped(String),
     Inspect(String),
+    Health(String),
+    Watch(String),
+    Stats(Vec<String>),
+    ProbeHttp {
+        id: String,
+        host_port: u16,
+        probe: Box<crate::probe::HttpProbe>,
+    },
     ProbeTcp {
         id: String,
         host_port: u16,

@@ -76,6 +76,12 @@ pub(crate) enum Command {
     },
     /// Show the state of a container
     Inspect { container: String },
+    /// Print command health and lifecycle state as JSON
+    Health { container: String },
+    /// Stream a task snapshot and subsequent lifecycle events as JSON lines
+    Events { container: String },
+    /// Print cumulative resource counters for named tasks or all running tasks
+    Stats { containers: Vec<String> },
     /// Print the container's retained output
     Logs {
         container: String,

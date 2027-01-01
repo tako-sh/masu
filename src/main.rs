@@ -103,7 +103,8 @@ async fn run(mut command: Command) -> Result<ExitCode> {
     // Register before sending Launch. A signal received while the daemon
     // starts the task must stay queued until we know which ID to stop.
     let interrupt = (matches!(&command, Command::Run(args) if !args.detach)
-        || matches!(&command, Command::Compose(args) if args.foreground()))
+        || matches!(&command, Command::Compose(args) if args.foreground())
+        || matches!(&command, Command::Events { .. }))
     .then(|| signal(SignalKind::interrupt()))
     .transpose()?;
     let status = dispatch(command, io::stdout(), io::stderr(), async move {
@@ -220,6 +221,50 @@ async fn dispatch(
             stdout
                 .write_all(container::list(all, json).await?.as_bytes())
                 .await?
+        }
+        Command::Health { container } => {
+            let health = client::health(&id(&container).await?).await?;
+            stdout
+                .write_all(format!("{}\n", serde_json::to_string(&health)?).as_bytes())
+                .await?;
+        }
+        Command::Stats { containers } => {
+            let mut ids = Vec::new();
+            if containers.is_empty() {
+                ids.extend(client::ps(false).await?.into_iter().map(|task| task.id));
+            } else {
+                for name in containers {
+                    ids.push(id(&name).await?);
+                }
+            }
+            let stats = client::stats(&ids).await?;
+            stdout
+                .write_all(format!("{}\n", serde_json::to_string(&stats)?).as_bytes())
+                .await?;
+        }
+        Command::Events { container } => {
+            let mut events = client::watch(&id(&container).await?).await?;
+            let mut event = roka_oci::observe::Event {
+                kind: roka_oci::observe::EventKind::Snapshot,
+                status: events.current().clone(),
+            };
+            tokio::pin!(interrupt);
+            loop {
+                stdout
+                    .write_all(format!("{}\n", serde_json::to_string(&event)?).as_bytes())
+                    .await?;
+                stdout.flush().await?;
+                tokio::select! {
+                    next = events.next_event() => match next? {
+                        Some(next) => event = next,
+                        None => break,
+                    },
+                    signal = &mut interrupt => {
+                        signal?;
+                        break;
+                    }
+                }
+            }
         }
         Command::Inspect { container } => {
             let info = client::inspect(&id(&container).await?).await?;

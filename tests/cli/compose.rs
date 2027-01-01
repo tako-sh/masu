@@ -75,7 +75,7 @@ struct Supervisor {
 impl Supervisor {
     fn handle(&mut self, home: &Path, message: Value) -> Value {
         if message == "RuntimeInfo" {
-            return json!({"backend":"roka-run","version":"0.1.1","protocol":2});
+            return json!({"backend":"roka-run","version":"0.1.1","protocol":3});
         }
         if message == "Volumes" {
             return json!(self.volumes);
@@ -156,6 +156,17 @@ impl Supervisor {
                         .collect::<Vec<_>>()
                 )
             }
+            "Watch" => {
+                let task = &self.tasks[v.as_str().unwrap()];
+                self.events
+                    .push(format!("watch {}", task["name"].as_str().unwrap()));
+                let health = if task["health"] == "" {
+                    json!("unconfigured")
+                } else {
+                    task["health"].clone()
+                };
+                json!({"kind":"snapshot","status":{"id":v,"state":task["state"],"health":health,"exit_code":null,"started_at":10,"restart_count":0}})
+            }
             "Inspect" => {
                 let task = &self.tasks[v.as_str().unwrap()];
                 self.events
@@ -219,7 +230,7 @@ impl Supervisor {
         if self.unhealthy {
             assert!(!output.status.success());
             assert!(
-                String::from_utf8_lossy(&output.stderr).contains("db is unhealthy"),
+                String::from_utf8_lossy(&output.stderr).contains("db: task is unhealthy"),
                 "{output:?}"
             );
         } else {
@@ -263,7 +274,7 @@ async fn native_build_health_order_reuse_and_project_cleanup() {
     engine.run(home, &socket, up).await;
     assert_eq!(
         &engine.events[..3],
-        ["run db", "inspect test-db-1", "run api"]
+        ["run db", "watch test-db-1", "run api"]
     );
     let original = engine.tasks.clone();
     assert_eq!(engine.volumes.len(), 1);

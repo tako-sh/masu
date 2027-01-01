@@ -4,6 +4,8 @@ use std::path::PathBuf;
 pub mod client;
 #[cfg(target_os = "linux")]
 mod daemon;
+pub mod observe;
+pub mod probe;
 pub mod service;
 #[cfg(target_os = "linux")]
 pub mod supervision;

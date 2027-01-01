@@ -1,6 +1,9 @@
 //! The runtime, its namespace owner and the reverse proxy have separate lifetimes.
 //! Only the runtime holds image leases, controls the launcher and reconciles task bundles.
+mod events;
 mod monitor;
+mod stats;
+use crate::observe::{EventKind, Health, TaskState};
 
 use crate::{
     data_dir,
@@ -142,15 +145,15 @@ struct Record {
     auto_remove: bool,
 }
 
-fn task_state(status: &Status, restarting: bool) -> &'static str {
+fn task_state(status: &Status, restarting: bool) -> TaskState {
     if status.running {
-        "running"
+        TaskState::Running
     } else if restarting {
-        "restarting"
+        TaskState::Restarting
     } else if status.exit_code.is_some() {
-        "exited"
+        TaskState::Exited
     } else {
-        "created"
+        TaskState::Created
     }
 }
 
@@ -169,7 +172,7 @@ impl Record {
         Some(TaskSummary {
             id: id.into(),
             name: self.spec.name.clone(),
-            state: task_state(status, restarting).into(),
+            state: task_state(status, restarting).as_str().into(),
             image: self
                 .spec
                 .labels
@@ -192,6 +195,7 @@ struct Instance {
     control: Gate<()>,
     lifecycle: watch::Sender<u64>,
     monitor: Mutex<monitor::State>,
+    events: tokio::sync::broadcast::Sender<crate::observe::Event>,
 }
 
 // The runtime is already inside the rootless network namespace. Use the
@@ -263,6 +267,7 @@ impl Instance {
             control: Gate::new(()),
             lifecycle,
             monitor: Mutex::default(),
+            events: tokio::sync::broadcast::channel(64).0,
         }))
     }
 
@@ -277,7 +282,7 @@ impl Instance {
             "id":self.id,"name":spec.name,"image":self.image.id,"labels":spec.labels,
             "pid":status.pid,"running":status.running,"started_at":status.started_at,
             "exit_code":status.exit_code.unwrap_or_default(),"state":state,
-            "restart":spec.options.get("restart").map_or("no",String::as_str),"health":monitor.health,"restart_count":monitor.restarts,
+            "restart":spec.options.get("restart").map_or("no",String::as_str),"health":monitor.health.as_inspect_str(),"restart_count":monitor.restarts,
             "stop_timeout":spec.options.get("stop-timeout").and_then(|s|s.parse::<u64>().ok()).unwrap_or(10),
             "mounts":mounts,"ports":self.ports,"runtime":backend,
         })
@@ -293,9 +298,17 @@ impl Instance {
 
     async fn stop(&self, grace: u64) -> Result<()> {
         let _control = self.control.lock().await;
+        let active = self.task.inspect().running || self.monitor.lock().unwrap().restarting;
         self.bump_lifecycle();
         self.cancel_monitor()?;
-        self.task.stop(Duration::from_secs(grace)).await
+        if active {
+            self.emit(EventKind::Stopping);
+        }
+        let result = self.task.stop(Duration::from_secs(grace)).await;
+        if active && !self.task.inspect().running {
+            self.emit(EventKind::Exited);
+        }
+        result
     }
 }
 
@@ -424,6 +437,7 @@ impl Runtime {
         if record.exists() {
             fs::remove_file(record).map_err(error)?;
         }
+        item.emit(EventKind::Removed);
         self.inventory.lock().unwrap().unpublish(&item);
         if let Err(error) = self.clean(id, &item.bundle).await {
             self.quarantine(id, &item.bundle, Some(&item.record.spec.name));
@@ -721,6 +735,9 @@ impl Runtime {
             let inventory = self.inventory.lock().unwrap();
             match &request {
                 Request::Inspect(id)
+                | Request::Health(id)
+                | Request::ProbeHttp { id, .. }
+                | Request::ProbeTcp { id, .. }
                 | Request::Remove(id)
                 | Request::RemoveStopped(id)
                 | Request::Stop(id, _)
@@ -797,6 +814,51 @@ impl Runtime {
             Request::Inspect(id) => {
                 return Ok(self.find(&id).map_or(Value::Null, |item| item.inspect()));
             }
+            Request::Watch(_) => unreachable!("watch is streamed"),
+            Request::Health(id) => {
+                let item = self.task(&id)?;
+                let _guard = item.control.lock().await;
+                if !self
+                    .find(&id)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &item))
+                {
+                    return Err("task removed".into());
+                }
+                return Ok(json!(item.status()));
+            }
+            Request::Stats(ids) => return self.stats(ids).await,
+            Request::ProbeHttp {
+                id,
+                host_port,
+                probe,
+            } => {
+                let item = self.task(&id)?;
+                // Pin the task and its forwarding lease through the whole bounded
+                // request. Never send private headers to a recycled address.
+                let _guard = item.control.lock().await;
+                if !self
+                    .find(&id)
+                    .is_some_and(|current| Arc::ptr_eq(&item, &current))
+                {
+                    return Ok(Value::Bool(false));
+                }
+                let Some(port) = item
+                    .ports
+                    .iter()
+                    .find(|p| p.host == host_port && host_port != 0)
+                else {
+                    return Ok(Value::Bool(false));
+                };
+                let before = item.status();
+                if !before.ready() {
+                    return Ok(Value::Bool(false));
+                }
+                let ok = probe.check(item.ip, port.target).await?;
+                let after = item.status();
+                return Ok(Value::Bool(
+                    ok && after.ready() && before.same_process(&after),
+                ));
+            }
             Request::ProbeTcp { id, host_port } => {
                 let item = self.task(&id)?;
                 let (ip, ports, pid, mut lifecycle) = {
@@ -808,7 +870,7 @@ impl Runtime {
                         return Ok(Value::Bool(false));
                     }
                     let status = item.task.inspect();
-                    if !status.running {
+                    if !item.status().ready() || !status.running {
                         return Ok(Value::Bool(false));
                     }
                     (
@@ -835,7 +897,8 @@ impl Runtime {
                     current
                         && *lifecycle.borrow() == version
                         && status.running
-                        && status.pid == pid,
+                        && status.pid == pid
+                        && item.status().ready(),
                 ));
             }
             Request::MachineState => {
@@ -1033,6 +1096,9 @@ impl Runtime {
                 }
             };
         }
+        if let Request::Watch(id) = request {
+            return self.stream_events(id, stream).await;
+        }
         if let Request::ForwardPort(port) = request {
             return self.forward(&mut stream, port).await;
         }
@@ -1069,7 +1135,10 @@ impl Runtime {
         }
         // Drop abandoned observers promptly. Mutations run to completion even
         // if the proxy is upgraded while writing the reply.
-        let response = if matches!(request, Request::Wait(_)) {
+        let response = if matches!(
+            request,
+            Request::Wait(_) | Request::ProbeHttp { .. } | Request::Health(_)
+        ) {
             tokio::select! {response=self.handle(request)=>response,_=stream.read_u8()=>return Ok(())}
         } else {
             self.handle(request).await
@@ -1197,7 +1266,7 @@ mod tests {
         let full = record.summary(&id, &ports, &stopped, false, true).unwrap();
         assert_eq!(full.image, record.image_id);
         assert_eq!(full.state, "exited");
-        assert_eq!(task_state(&stopped, true), "restarting");
+        assert_eq!(task_state(&stopped, true), TaskState::Restarting);
     }
 
     #[test]

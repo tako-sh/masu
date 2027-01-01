@@ -1,9 +1,11 @@
 //! Control operations never invoke a shell or expose environment values on argv.
+mod observe;
 pub use crate::protocol::{ImageSummary, LaunchResult, PrunableImage, RuntimeInfo, TaskSummary};
 use crate::{
     protocol::{self, Reply, Request},
     run_dir,
 };
+pub use observe::{Watch, health, probe_http, stats, wait_ready, watch};
 use serde_json::Value;
 use std::{io, path::Path, time::Duration};
 use tokio::{
@@ -72,6 +74,8 @@ impl Recovery {
             | Request::MachineState
             | Request::Ps { .. }
             | Request::List(_)
+            | Request::Health(_)
+            | Request::Stats(_)
             | Request::Inspect(_)
             | Request::Volumes
             | Request::Images
@@ -115,6 +119,10 @@ async fn exchange<T: serde::de::DeserializeOwned>(
                         | Request::RuntimeInfo
                         | Request::Wait(_)
                         | Request::Inspect(_)
+                        | Request::Health(_)
+                        | Request::Watch(_)
+                        | Request::Stats(_)
+                        | Request::ProbeHttp { .. }
                         | Request::ProbeTcp { .. }
                         | Request::List(_)
                         | Request::Ps { .. }
@@ -184,7 +192,11 @@ async fn call_at<T: serde::de::DeserializeOwned>(
         | Request::PruneImages { .. }
         | Request::GcInstalls(..) => 600,
         Request::Stop(_, grace) => grace.saturating_add(30),
-        Request::CheckRuntimeWithTcp | Request::RuntimeInfo | Request::ProbeTcp { .. } => 5,
+        Request::CheckRuntimeWithTcp
+        | Request::RuntimeInfo
+        | Request::ProbeTcp { .. }
+        | Request::ProbeHttp { .. }
+        | Request::Health(_) => 5,
         _ => 60,
     };
     tokio::time::timeout(Duration::from_secs(timeout), operation)

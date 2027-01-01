@@ -266,7 +266,7 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     ]);
     let serve = async {
         respond(&socket, |msg| {
-            assert_eq!(msg["Launch"]["protocol"], 2);
+            assert_eq!(msg["Launch"]["protocol"], 3);
             assert_eq!(msg["Launch"]["auto_remove"], true);
             let request = &msg["Launch"]["service"];
             assert_eq!(request["image"], tag);
@@ -667,7 +667,7 @@ async fn doctor_checks_the_running_protocol_even_if_host_checks_fail() {
     let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
     std::os::unix::fs::symlink("/bin/sh", temp.path().join("skopeo")).unwrap();
     let damaged = "d".repeat(64);
-    for (protocol, degraded) in [(2, false), (1, false), (2, true)] {
+    for (protocol, degraded) in [(3, false), (2, false), (3, true)] {
         let mut cmd = cli(temp.path());
         cmd.arg("doctor").env("PATH", temp.path());
         let serve = respond(&socket, |msg| {
@@ -693,8 +693,8 @@ async fn doctor_checks_the_running_protocol_even_if_host_checks_fail() {
             assert!(report.contains("1 quarantined task"));
             assert!(report.contains(&damaged));
             assert!(report.contains("journalctl --user -u roka-runtime.service"));
-        } else if protocol == 2 {
-            assert!(report.contains("roka-run, protocol 2"));
+        } else if protocol == 3 {
+            assert!(report.contains("roka-run, protocol 3"));
             assert!(report.contains("ok    Supervisor"));
         } else {
             assert!(report.contains("Incompatible runtime"));
@@ -983,4 +983,57 @@ async fn build_accepts_local_named_contexts_and_inherited_arguments() {
     assert!(paths.iter().any(|p| p == "file"));
     assert!(paths.iter().any(|p| p == "inherited/fallback"));
     assert!(!paths.iter().any(|p| p == "hidden"));
+}
+
+#[tokio::test]
+async fn health_stats_and_events_resolve_once_and_use_the_exact_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("roka-oci");
+    fs::create_dir(&runtime).unwrap();
+    let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
+    let id = "a".repeat(64);
+    let status = json!({
+        "id": id, "state":"running", "health":"healthy", "exit_code":null,
+        "restart_count":0, "started_at":10
+    });
+    let stats = json!({id.clone(): roka_oci::observe::ResourceStats {
+        memory_bytes: Some(123), ..Default::default()
+    }});
+    let mut removed = status.clone();
+    removed["state"] = json!("removed");
+    let first = json!({"kind":"snapshot","status":status});
+    let last = json!({"kind":"removed","status":removed});
+    for (command, expected, lines) in [
+        ("health", json!({"Health":id}), vec![&status]),
+        ("stats", json!({"Stats":[id]}), vec![&stats]),
+        ("events", json!({"Watch":id}), vec![&first, &last]),
+    ] {
+        let serve = async {
+            respond(&socket, |req| {
+                assert_eq!(req, json!({"ResolveTask":"demo"}));
+                json!(id)
+            })
+            .await;
+            let (mut connection, req) = request(&socket).await;
+            assert_eq!(req, expected);
+            for line in &lines {
+                reply(&mut connection, json!({"Ok": line})).await;
+            }
+        };
+        let mut run = cli(temp.path());
+        run.args([command, "demo"]);
+        let (output, ()) = tokio::join!(run.output(), serve);
+        let output = output.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual: Vec<Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(actual.iter().collect::<Vec<_>>(), lines);
+    }
 }
