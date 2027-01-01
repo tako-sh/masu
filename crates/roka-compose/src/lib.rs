@@ -8,21 +8,28 @@
 //! let file = ComposeFile::parse("services:\n  api:\n    image: example\n    x-owner: team\n")?;
 //! assert_eq!(file.service("api").unwrap()["x-owner"], "team");
 //! let project = Options::new(".").resolve(&[file])?;
-//! let plan = project.plan()?;
-//! assert_eq!(plan.services[0].name, "api");
+//! assert_eq!(project.service("api").unwrap()["image"], "example");
 //! # Ok::<(), String>(())
 //! ```
+//!
+//! Use [`ComposeFile::metadata`] to read application-specific structs with Serde.
+//! Disable default features to omit the engine, builder and runtime dependencies.
 mod environment;
+mod metadata;
 mod model;
+#[cfg(feature = "engine")]
 mod plan;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "engine", target_os = "linux"))]
 mod runtime;
+#[cfg(feature = "engine")]
 mod service;
 
 pub use environment::{Environment, read_env_file};
+pub use metadata::Metadata;
 pub use model::{ComposeFile, Options, Project, extensions};
+#[cfg(feature = "engine")]
 pub use plan::{Build, Condition, Plan, PlannedService};
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "engine", target_os = "linux"))]
 pub use runtime::{BuildMode, Container, UpOptions, containers};
 pub use serde_json::Value;
 

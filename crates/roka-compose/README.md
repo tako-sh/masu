@@ -79,7 +79,47 @@ Unsupported settings include privileged containers, host networking, external re
 
 ## Rust API
 
-`ComposeFile` keeps the original text and a parsed view with YAML anchors expanded. It does not resolve variables, access referenced files or require a running engine. Inspect extensions here if your application needs to interpret its own metadata.
+### Read metadata in your application
+
+Disable default features for an in-process parser with no engine, builder, daemon or CLI dependency. For example, from a sibling checkout use
+
+```toml
+[dependencies]
+roka-compose = { path = "../roka/crates/roka-compose", default-features = false }
+serde = { version = "1", features = ["derive"] }
+```
+
+`ComposeFile` keeps the original text and a parsed view with YAML anchors expanded. Reading metadata does not resolve variables or access referenced files. Each application can define its own schema.
+
+```rust
+use roka_compose::{ComposeFile, Result};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Routing {
+    host: String,
+}
+
+fn routes() -> Result<()> {
+    let file = ComposeFile::read("compose.yaml")?;
+    let metadata = file.metadata();
+    let routes = metadata.service_extensions::<Routing>("x-routing")?;
+    for (service, route) in routes {
+        println!("{service} -> {}", route.host);
+    }
+    let owner: Option<&str> = metadata.at("/x-owner")?;
+    Ok(())
+}
+```
+
+The map includes only services that declare the key. Use `service_extensions::<Option<Routing>>` to keep an explicit `x-routing: null` as a present entry with value `None`. Malformed entries report the failing field without printing its value.
+
+Use `metadata.deserialize::<MyStack>()` for the whole document or `metadata.service::<MyService>("web")` for a single service. Serde's `#[serde(flatten)]` can capture additional fields in a map. `metadata.at::<T>(pointer)` reads any nested field by JSON Pointer. For a previously parsed JSON model, start with `Metadata::new(&model)`.
+
+### Inspect raw values and resolve a project
+
+Use `file.source()` for the original YAML, `file.value()` to borrow the parsed document or `file.into_value()` to take ownership. `project.metadata()` exposes the same typed API after merging, interpolation, profile selection and any edits. Resolution also works with default features disabled.
 
 ```rust
 use roka_compose::{ComposeFile, Options, extensions};
@@ -90,20 +130,21 @@ let top_level = file.value();
 if let Some(web) = file.service("web") {
     for (key, value) in extensions(web) {
         // The value is a serde_json::Value, including nested objects or null.
-        // A caller can deserialize its own extension with serde_json::from_value.
     }
 }
 
 let mut options = Options::new(".");
 options.name = Some("preview".into());
 options.environment.insert("TAG".into(), "dev".into());
-let mut project = options.resolve(&[file])?;
-let routes = project.model.pointer("/services/web/x-routing/routes");
-// The model can be edited before validation and conversion to OCI requests.
-let plan = project.plan()?;
+let project = options.resolve(&[file])?;
+let host: Option<&str> = project.metadata().at("/services/web/x-routing/host")?;
 ```
 
-`Options::resolve` accepts multiple files and uses only explicitly supplied variables. It reads referenced service environment files. `project.plan()` resolves mounted secret and config content and validates the supported runtime subset. The serializable plan contains sensitive values. It omits extension metadata.
+`Options::resolve` accepts multiple files and uses only explicitly supplied variables. It reads referenced service environment files. Treat resolved values as sensitive.
+
+### Run a project
+
+Enable the default `engine` feature for `project.plan()`. You can edit `project.model` before planning. Planning resolves mounted secret and config content and validates the supported runtime subset. The serializable plan contains sensitive values. It omits extension metadata.
 
 Linux applications can use the asynchronous methods directly with a Tokio runtime and a running Roka supervisor.
 

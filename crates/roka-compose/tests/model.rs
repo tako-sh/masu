@@ -1,3 +1,5 @@
+#![cfg(feature = "engine")]
+
 use roka_compose::{ComposeFile, Condition, Options, Plan, Result, extensions};
 use roka_oci::service::Mount;
 use serde_json::json;

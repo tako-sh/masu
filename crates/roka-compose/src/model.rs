@@ -1,5 +1,5 @@
 use crate::{
-    Environment, Plan, Result, Value, array, environment::interpolate, identifier, map, read,
+    Environment, Metadata, Result, Value, array, environment::interpolate, identifier, map, read,
     read_env_file, scalar, text,
 };
 use serde_json::{Map, json};
@@ -64,6 +64,14 @@ impl ComposeFile {
     pub fn value(&self) -> &Value {
         &self.value
     }
+    /// Take the parsed document without copying it or applying interpolation.
+    pub fn into_value(self) -> Value {
+        self.value
+    }
+    /// Inspect the authored document, including inactive services.
+    pub fn metadata(&self) -> Metadata<'_> {
+        Metadata::new(&self.value)
+    }
     pub fn service(&self, name: &str) -> Option<&Value> {
         self.value["services"].get(name)
     }
@@ -119,7 +127,9 @@ pub struct Options {
 pub struct Project {
     pub model: Value,
     pub directory: PathBuf,
+    #[cfg(feature = "engine")]
     pub(crate) inactive_services: BTreeSet<String>,
+    #[cfg(feature = "engine")]
     pub(crate) resource_env: Environment,
 }
 
@@ -130,8 +140,13 @@ impl Project {
     pub fn service(&self, name: &str) -> Option<&Value> {
         self.model["services"].get(name)
     }
-    pub fn plan(&self) -> Result<Plan> {
-        Plan::new(self)
+    /// Inspect the current merged, interpolated model, including caller edits.
+    pub fn metadata(&self) -> Metadata<'_> {
+        Metadata::new(&self.model)
+    }
+    #[cfg(feature = "engine")]
+    pub fn plan(&self) -> Result<crate::Plan> {
+        crate::Plan::new(self)
     }
     pub fn yaml(&self) -> Result<String> {
         serde_yaml_ng::to_string(&self.model).map_err(|_| "cannot render Compose YAML".into())
@@ -268,6 +283,7 @@ impl Options {
         if default_network && model["networks"]["default"].is_null() {
             model["networks"]["default"] = json!({});
         }
+        #[cfg(feature = "engine")]
         let resource_env = ["secrets", "configs"]
             .iter()
             .flat_map(|kind| model[kind].as_object().into_iter().flatten())
@@ -277,7 +293,9 @@ impl Options {
         Ok(Project {
             model,
             directory: dir,
+            #[cfg(feature = "engine")]
             inactive_services: excluded,
+            #[cfg(feature = "engine")]
             resource_env,
         })
     }

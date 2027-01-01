@@ -6,18 +6,23 @@ repository.workspace = true
 edition.workspace = true
 description = "Inspect Compose files and run multi-service projects with Roka"
 
+[features]
+default = ["engine"]
+engine = ["dep:roka-oci", "dep:roka-builder", "dep:tokio", "dep:sha2", "dep:hex"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+serde_path_to_error = "0.1"
 serde_yaml_ng = "0.10"
 shlex = "2"
-sha2.workspace = true
-hex.workspace = true
-roka-oci.workspace = true
+sha2 = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+roka-oci = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-roka-builder.workspace = true
-tokio.workspace = true
+roka-builder = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
