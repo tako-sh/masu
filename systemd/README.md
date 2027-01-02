@@ -28,7 +28,7 @@ Run the [install script](../README.md#install); it verifies checksum and runs `r
 
 ### Upgrade and rollback
 
-Keep the previous verified archive. Newer/older install scripts upgrade/roll back all commands and units together. Failed start or doctor check restores the previous release and restarts it; check the user journal and rerun last good package if restoration fails. Only the supervisor restarts; broker/anchor pick up versions at the next clean start. Avoid new tasks during restart. Storage persists; rolling back binaries does not revert application data. See `src/install.rs`.
+Keep the previous verified archive. Newer/older install scripts upgrade/roll back all commands and units together. Failed start or doctor check restores the previous release and restarts it; check the user journal and rerun last good package if restoration fails. The supervisor and network broker restart together. The namespace anchor stays running. Existing network connections may need to reconnect. Avoid new tasks during restart. Storage persists; rolling back binaries does not revert application data. See `src/install.rs`.
 
 ## Start the services
 
@@ -40,7 +40,7 @@ mkdir -p ~/.config/systemd/user
 install -m 644 systemd/*.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable roka-runtime.service
-systemctl --user restart roka-runtime.service
+systemctl --user restart roka-runtime-network.service roka-runtime.service
 roka doctor
 ```
 
@@ -68,7 +68,7 @@ Host binds are denied and ports bind loopback by default. Grants belong to the s
 Environment='ROKA_BIND_RULES=[{"source":"/srv/projects/*/files","target":"/src"},{"source":"/srv/output","target":"/out","writable":true}]'
 ```
 
-Each `*` matches one identifier; the first directory must be literal; host directories must exist and no path may contain symlinks; target `*` permits any destination (prefer exact). Named volumes and installer caches use separate runtime-managed storage. For a private IPv6 listener, set `ROKA_PEER_PORTS=8080,8443` on both `roka-runtime.service` and `roka-runtime-network.service`; ports must match, be >=1024 and use a unique-local host address. Labels cannot enable host access. Reload/restart affected services after drop-in changes. Protocol 2 upgrades require updating CLI, launcher, supervisor and embedding client together; see source for `Service.volume_project`, `Network::native` and prepared-layer install cache options.
+Each `*` matches one identifier; the first directory must be literal; host directories must exist and no path may contain symlinks; target `*` permits any destination (prefer exact). Named volumes and installer caches use separate runtime-managed storage. For a private IPv6 listener, set `ROKA_PEER_PORTS=8080,8443` on both `roka-runtime.service` and `roka-runtime-network.service`; ports must match, be >=1024 and use a unique-local host address. Labels cannot enable host access. Reload/restart affected services after drop-in changes. Roka 0.3 uses control protocol 4. Upgrade the CLI, runtime services and embedded Rust clients together.
 
 ## Troubleshooting
 

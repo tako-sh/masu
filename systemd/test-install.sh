@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the public archive installer on each native Linux runner. Reuse the
-# tested binaries until there is a previous release for cross-version tests.
+# Exercise reinstall and rollback under the current version with a live task.
 set -euo pipefail
 [[ $GITHUB_ACTIONS == true && $RUNNER_ENVIRONMENT == github-hosted ]]
 test "$(command -v roka)" = "$HOME/.local/bin/roka"

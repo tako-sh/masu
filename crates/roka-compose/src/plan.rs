@@ -72,6 +72,7 @@ pub enum ImageAction {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PlannedService {
     pub name: String,
     /// Template with an image reference. The engine pins a concrete image and

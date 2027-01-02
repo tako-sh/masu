@@ -232,18 +232,43 @@ async fn runtime_info_at(path: &Path) -> Result<RuntimeInfo, InstanceError> {
     Ok(info)
 }
 pub async fn create(service: crate::service::Service) -> Result<String, String> {
-    call(Request::Create(Box::new(service))).await
+    check_runtime().await?;
+    call(Request::Create {
+        protocol: protocol::VERSION,
+        service: Box::new(service),
+    })
+    .await
 }
-/// Launch once and distinguish a definitive rejection from a lost reply.
-pub async fn run_checked(service: crate::service::Service) -> Result<String, InstanceError> {
+
+async fn launch_at(
+    path: &Path,
+    service: crate::service::Service,
+    auto_remove: bool,
+) -> Result<LaunchResult, InstanceError> {
+    // A protocol 3 supervisor rejects the new UDP field during decoding,
+    // before it can report the protocol mismatch. Check before sending it.
+    if !service.udp_ports.is_empty() {
+        runtime_info_at(path).await?;
+    }
     call_at(
-        &run_dir().join("control.sock"),
-        Request::Run(Box::new(service)),
+        path,
+        Request::Launch {
+            protocol: protocol::VERSION,
+            service: Box::new(service),
+            auto_remove,
+        },
     )
     .await
 }
 
-/// Reserve and launch in a single mutation. Never retry a lost reply.
+/// Launch once and distinguish a definitive rejection from a lost reply.
+pub async fn run_checked(service: crate::service::Service) -> Result<String, InstanceError> {
+    match launch_at(&run_dir().join("control.sock"), service, false).await? {
+        LaunchResult::Started(id) => Ok(id),
+        LaunchResult::MissingTag => Err(InstanceError::MissingTag),
+    }
+}
+
 pub async fn run(service: crate::service::Service) -> Result<String, String> {
     run_checked(service).await.map_err(|e| e.to_string())
 }
@@ -252,12 +277,9 @@ pub async fn launch(
     service: crate::service::Service,
     auto_remove: bool,
 ) -> Result<LaunchResult, String> {
-    call(Request::Launch {
-        protocol: protocol::VERSION,
-        service: Box::new(service),
-        auto_remove,
-    })
-    .await
+    launch_at(&run_dir().join("control.sock"), service, auto_remove)
+        .await
+        .map_err(|e| e.to_string())
 }
 pub async fn start(id: &str) -> Result<(), String> {
     call(Request::Start(id.into())).await

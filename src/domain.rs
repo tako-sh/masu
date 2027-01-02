@@ -245,15 +245,10 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn task(name: &str, ports: Vec<(u16, u16)>) -> TaskSummary {
-        TaskSummary {
-            name: name.into(),
-            routing_labels: Default::default(),
-            ports,
-            udp_ports: vec![(9000, 80)],
-            id: "id".into(),
-            state: "running".into(),
-            image: "app".into(),
-        }
+        let mut summary = TaskSummary::new("id", name, "running", "app");
+        summary.ports = ports;
+        summary.udp_ports = vec![(9000, 80)];
+        summary
     }
 
     #[test]

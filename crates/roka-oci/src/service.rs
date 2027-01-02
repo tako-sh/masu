@@ -154,6 +154,7 @@ pub enum Installation {
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Service {
     pub image: String,
     pub name: Option<String>,

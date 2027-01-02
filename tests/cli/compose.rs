@@ -92,7 +92,7 @@ struct Supervisor {
 impl Supervisor {
     fn handle(&mut self, home: &Path, message: Value) -> Value {
         if message == "RuntimeInfo" {
-            return json!({"backend":"roka-run","version":"0.1.1","protocol":3});
+            return json!({"backend":"roka-run","version":"0.3.0","protocol":4});
         }
         if message == "Volumes" {
             return json!(self.volumes);
@@ -120,7 +120,10 @@ impl Supervisor {
                     .insert(v[1].as_str().unwrap().into(), v[0].as_str().unwrap().into());
                 Value::Null
             }
-            "Run" => {
+            "Launch" => {
+                assert_eq!(v["protocol"], 4);
+                assert_eq!(v["auto_remove"], false);
+                let v = &v["service"];
                 let req: roka_oci::service::Service = serde_json::from_value(v.clone()).unwrap();
                 let spec = roka_oci::spec::Spec::try_from(req).unwrap();
                 let service = &spec.labels["com.docker.compose.service"];
@@ -167,7 +170,7 @@ impl Supervisor {
                     format!("first\n{service} ready\n").as_bytes(),
                 );
                 write_log(home, &id, "stderr.log", 1024, b"");
-                json!(id)
+                json!({"Started":id})
             }
             "List" => {
                 assert_eq!(v[0], "sh.roka.compose=true");

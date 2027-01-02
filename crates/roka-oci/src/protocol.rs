@@ -8,7 +8,7 @@ use tokio::{
 
 // Increment when the CLI and supervisor would disagree on launch semantics.
 // The package version and on-disk task format evolve independently.
-pub(crate) const VERSION: u32 = 3;
+pub(crate) const VERSION: u32 = 4;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct RuntimeInfo {
@@ -27,6 +27,7 @@ pub enum LaunchResult {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct TaskSummary {
     pub id: String,
     pub name: String,
@@ -40,6 +41,26 @@ pub struct TaskSummary {
     /// Published UDP (host, target) port pairs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub udp_ports: Vec<(u16, u16)>,
+}
+
+impl TaskSummary {
+    /// Construct an inventory entry without published ports or routing labels.
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        state: impl Into<String>,
+        image: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            state: state.into(),
+            image: image.into(),
+            ports: Vec::new(),
+            udp_ports: Vec::new(),
+            routing_labels: Default::default(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -63,8 +84,10 @@ pub(crate) enum Request {
     // Require a controller that can check readiness inside the task network.
     CheckRuntimeWithTcp,
     RuntimeInfo,
-    Create(Box<crate::service::Service>),
-    Run(Box<crate::service::Service>),
+    Create {
+        protocol: u32,
+        service: Box<crate::service::Service>,
+    },
     Launch {
         protocol: u32,
         service: Box<crate::service::Service>,
@@ -244,10 +267,20 @@ mod tests {
             value: "private\nvalue".into(),
         });
         let (mut sender, mut receiver) = UnixStream::pair().unwrap();
-        send(&mut sender, &Request::Create(Box::new(service.clone())))
-            .await
-            .unwrap();
-        let Request::Create(decoded) = receive(&mut receiver).await.unwrap() else {
+        send(
+            &mut sender,
+            &Request::Create {
+                protocol: VERSION,
+                service: Box::new(service.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        let Request::Create {
+            protocol: VERSION,
+            service: decoded,
+        } = receive(&mut receiver).await.unwrap()
+        else {
             panic!("expected create")
         };
         assert_eq!(*decoded, service);

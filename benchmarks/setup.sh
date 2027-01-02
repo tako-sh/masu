@@ -71,7 +71,7 @@ fi
 if $runtime_only; then
     bash "$GITHUB_WORKSPACE/engine/systemd/install-network-helpers.sh"
     echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-    "$GITHUB_WORKSPACE/engine/roka" system install
+    "${2:-$GITHUB_WORKSPACE/engine/roka}" system install
     exit 0
 fi
 

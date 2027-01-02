@@ -29,7 +29,7 @@
 //! requires a delegated `io` controller. Network counts exclude loopback and reset
 //! on restart, even when the container keeps its IP address. An unavailable
 //! counter or restart baseline yields `None`, as does an unbounded memory limit. Stopped or missing
-//! tasks are omitted. Use the matching client and supervisor together (protocol 3).
+//! tasks are omitted. Use the matching client and supervisor together (protocol 4).
 //! Snapshots and events omit environment variables, probe inputs and logs.
 //!
 //! ```no_run

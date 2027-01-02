@@ -8,6 +8,7 @@ use std::{
 };
 
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Build {
     pub context: PathBuf,
     pub dockerfile: Option<PathBuf>,
@@ -91,6 +92,25 @@ pub(crate) fn architecture(platform: &str) -> Result<&'static str> {
 }
 
 impl Build {
+    /// Build the default Dockerfile in a local context using Compose defaults.
+    pub fn new(context: impl Into<PathBuf>) -> Self {
+        Self {
+            context: context.into(),
+            dockerfile: None,
+            dockerfile_inline: None,
+            target: None,
+            args: Environment::new(),
+            no_cache: false,
+            pull: false,
+            network: "default".into(),
+            labels: Environment::new(),
+            platforms: Vec::new(),
+            additional_contexts: BTreeMap::new(),
+            service_contexts: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+        }
+    }
+
     pub(crate) fn parse(project: &Project, spec: &Value, platform: Option<&str>) -> Result<Self> {
         keys(
             spec,

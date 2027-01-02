@@ -9,10 +9,11 @@ use std::process::Command;
 
 const BINARIES: [&str; 3] = ["roka", "roka-runtime", "roka-run"];
 const SERVICE: &str = "roka-runtime.service";
+const NETWORK: &str = "roka-runtime-network.service";
 const UNITS: [(&str, &str); 3] = [
     (SERVICE, include_str!("../systemd/roka-runtime.service")),
     (
-        "roka-runtime-network.service",
+        NETWORK,
         include_str!("../systemd/roka-runtime-network.service"),
     ),
     (
@@ -38,9 +39,11 @@ fn restart(upgrade: bool) -> Result<()> {
         // Each explicit switch needs a fresh start budget. A failed candidate
         // may already have exhausted it before we restore the previous files.
         // An inactive, unloaded unit may have no counter to reset.
-        let _ = systemctl(&["reset-failed", SERVICE]);
+        let _ = systemctl(&["reset-failed", SERVICE, NETWORK]);
     }
-    systemctl(&["restart", SERVICE])
+    // Switch the broker and supervisor in one ordered systemd transaction.
+    // The separate namespace anchor must outlive both, including rollback.
+    systemctl(&["restart", NETWORK, SERVICE])
 }
 
 fn check_manager() -> Result<()> {
@@ -195,7 +198,7 @@ pub(crate) fn install() -> Result<()> {
                 .map_err(|e| format!("previous files restored, supervisor restart failed: {e}"))?;
             return Err("installation failed, restored the previous release".into());
         }
-        let _ = systemctl(&["stop", SERVICE, UNITS[1].0, UNITS[2].0]);
+        let _ = systemctl(&["stop", SERVICE, NETWORK, UNITS[2].0]);
         fs::remove_file(&current)?;
         for link in created {
             fs::remove_file(link)?;

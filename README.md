@@ -40,7 +40,7 @@ For `https://web.test`, stop the gateway, run `roka domain setup` once (uses sud
 
 Use [roka-compose](https://docs.rs/roka-compose) to read Compose files, [roka-builder](https://docs.rs/roka-builder) to build images, and [roka-oci](https://docs.rs/roka-oci) to run and monitor containers. The libraries work without the Roka CLI.
 
-To start a project and wait for readiness on Linux, add `roka-compose = "0.2"` and Tokio with the `full` feature. The local Roka supervisor must be running.
+To start a project and wait for readiness on Linux, add `roka-compose = "0.3"` and Tokio with the `full` feature. The local Roka supervisor must be running.
 
 ```rust
 use roka_compose::{Project, UpOptions};

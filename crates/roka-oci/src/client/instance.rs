@@ -54,7 +54,7 @@ impl fmt::Display for InstanceError {
             Self::MissingTag => f.write_str("image not found"),
             Self::Incompatible(info) => write!(
                 f,
-                "Incompatible runtime {} (protocol {}, expected {} with roka-run). Upgrade the binaries together and restart roka-runtime.service",
+                "Incompatible runtime {} (protocol {}, expected {} with roka-run). Upgrade the client and runtime together and restart the Roka services",
                 info.version,
                 info.protocol,
                 protocol::VERSION
@@ -156,15 +156,7 @@ impl Instance {
         service: Service,
         auto_remove: bool,
     ) -> Result<LaunchResult, InstanceError> {
-        call_at(
-            &self.socket,
-            Request::Launch {
-                protocol: protocol::VERSION,
-                service: Box::new(service),
-                auto_remove,
-            },
-        )
-        .await
+        super::launch_at(&self.socket, service, auto_remove).await
     }
 
     /// Start a task from a local image and retain it until explicit removal.
@@ -349,6 +341,34 @@ mod tests {
             client.remove_stopped(&id).await.unwrap();
         };
         tokio::join!(serve, use_client);
+    }
+
+    #[tokio::test]
+    async fn udp_launch_checks_for_a_downgraded_supervisor_before_mutating() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = async {
+            for version in [protocol::VERSION, 3] {
+                answer(&listener, |request| {
+                    assert!(matches!(request, Request::RuntimeInfo));
+                    info(version)
+                })
+                .await;
+            }
+        };
+        let client = async {
+            let instance = Instance::connect(&socket, dir.path()).await.unwrap();
+            let mut service = Service::new("example", None);
+            service.udp_ports.push(crate::service::PublishedPort {
+                host: None,
+                target: 9000,
+            });
+            let err = instance.run(service).await.unwrap_err();
+            assert!(matches!(err, InstanceError::Incompatible(ref info) if info.protocol == 3));
+            assert!(err.to_string().contains("Upgrade"));
+        };
+        tokio::join!(server, client);
     }
 
     #[tokio::test]

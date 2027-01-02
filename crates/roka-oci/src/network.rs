@@ -27,6 +27,7 @@ pub struct Network {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PublishedPort {
     #[serde(default, skip_serializing_if = "PortProtocol::is_tcp")]
     pub protocol: PortProtocol,
@@ -34,6 +35,18 @@ pub struct PublishedPort {
     /// Zero requests an ephemeral host port.
     pub host: u16,
     pub target: u16,
+}
+
+impl PublishedPort {
+    /// Publish a loopback port. A zero host port requests an ephemeral port.
+    pub fn new(protocol: PortProtocol, host: u16, target: u16) -> Self {
+        Self {
+            protocol,
+            host,
+            target,
+            peer_address: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

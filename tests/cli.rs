@@ -270,7 +270,7 @@ async fn build_and_run_use_the_same_local_tag_and_forward_literal_arguments() {
     ]);
     let serve = async {
         respond(&socket, |msg| {
-            assert_eq!(msg["Launch"]["protocol"], 3);
+            assert_eq!(msg["Launch"]["protocol"], 4);
             assert_eq!(msg["Launch"]["auto_remove"], true);
             let request = &msg["Launch"]["service"];
             assert_eq!(request["image"], tag);
@@ -671,7 +671,7 @@ async fn doctor_checks_the_running_protocol_even_if_host_checks_fail() {
     let socket = UnixListener::bind(runtime.join("control.sock")).unwrap();
     std::os::unix::fs::symlink("/bin/sh", temp.path().join("skopeo")).unwrap();
     let damaged = "d".repeat(64);
-    for (protocol, degraded) in [(3, false), (2, false), (3, true)] {
+    for (protocol, degraded) in [(4, false), (3, false), (4, true)] {
         let mut cmd = cli(temp.path());
         cmd.arg("doctor").env("PATH", temp.path());
         let serve = respond(&socket, |msg| {
@@ -697,8 +697,8 @@ async fn doctor_checks_the_running_protocol_even_if_host_checks_fail() {
             assert!(report.contains("1 quarantined task"));
             assert!(report.contains(&damaged));
             assert!(report.contains("journalctl --user -u roka-runtime.service"));
-        } else if protocol == 3 {
-            assert!(report.contains("roka-run, protocol 3"));
+        } else if protocol == 4 {
+            assert!(report.contains("roka-run, protocol 4"));
             assert!(report.contains("ok    Supervisor"));
         } else {
             assert!(report.contains("Incompatible runtime"));

@@ -793,29 +793,27 @@ impl Runtime {
                     quarantined,
                 }));
             }
+            Request::Launch { protocol, .. } | Request::Create { protocol, .. }
+                if protocol != protocol::VERSION =>
+            {
+                return Err(format!(
+                    "Incompatible launch protocol {protocol}, expected {}. Upgrade the client and runtime together and restart the Roka services",
+                    protocol::VERSION
+                ));
+            }
             Request::Launch {
-                protocol,
                 service,
                 auto_remove,
+                ..
             } => {
-                if protocol != protocol::VERSION {
-                    return Err("Incompatible CLI launch protocol. Upgrade Roka and restart roka-runtime.service".into());
-                }
                 return Ok(json!(self.launch(*service, auto_remove).await?));
             }
-            // Preserve the original service API for existing clients.
-            Request::Create(service) => {
+            Request::Create { service, .. } => {
                 return self
                     .create(*service, false)
                     .await?
                     .map(Value::String)
                     .ok_or_else(|| "image not found".into());
-            }
-            Request::Run(service) => {
-                return match self.launch(*service, false).await? {
-                    LaunchResult::Started(id) => Ok(Value::String(id)),
-                    LaunchResult::MissingTag => Err("image not found".into()),
-                };
             }
             Request::Start(id) => {
                 let item = self.task(&id)?;

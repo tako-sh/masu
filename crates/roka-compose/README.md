@@ -155,7 +155,7 @@ Disable default features for an in-process parser with no engine, builder, daemo
 
 ```toml
 [dependencies]
-roka-compose = { version = "0.2", default-features = false }
+roka-compose = { version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 ```
 
