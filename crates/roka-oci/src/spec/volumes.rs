@@ -57,6 +57,7 @@ pub(crate) fn retire(root: &Path, name: &str) -> Result<tempfile::TempDir, Strin
 #[test]
 fn retirement_is_scoped_and_leaves_a_recreated_volume_alone() {
     use std::os::unix::fs::{DirBuilderExt, symlink};
+    let _fds = crate::TEST_FDS.blocking_write();
     let temp = tempfile::tempdir().unwrap();
     let root = &temp.path().join("volumes");
     let name = "local_app_db";
@@ -192,6 +193,7 @@ pub(crate) fn restore(root: &Path, name: &str, mut file: fs::File) -> Result<(),
 #[test]
 fn volume_archive_roundtrip_is_offline_and_never_clobbers() {
     use std::os::unix::fs::{PermissionsExt, symlink};
+    let _fds = crate::TEST_FDS.blocking_write();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
