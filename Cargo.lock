@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "roka"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "hex",
@@ -1728,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "roka-builder"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "roka-compose"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "hex",
  "roka-builder",
@@ -1771,7 +1771,7 @@ dependencies = [
 
 [[package]]
 name = "roka-dns"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "tokio",
@@ -1779,7 +1779,7 @@ dependencies = [
 
 [[package]]
 name = "roka-docker"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "form_urlencoded",
  "futures-util",
@@ -1799,7 +1799,7 @@ dependencies = [
 
 [[package]]
 name = "roka-oci"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1828,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "roka-run"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "libseccomp",
