@@ -54,8 +54,7 @@ pub struct Discovery {
 
 fn dns_name(value: &str) -> Option<String> {
     let value = value.to_ascii_lowercase().replace('_', "-");
-    (value != "roka"
-        && value.len() <= 243
+    (value.len() <= 243
         && value.split('.').all(|s| {
             !s.is_empty()
                 && s.len() <= 63
@@ -168,7 +167,7 @@ impl Discovery {
             if let Some(names) = labels.get(DOMAIN) {
                 for alias in names.split(',') {
                     let name = dns_name(alias.trim())
-                        .ok_or_else(|| format!("{}: invalid or reserved {DOMAIN}", task.name))?;
+                        .ok_or_else(|| format!("{}: invalid {DOMAIN}", task.name))?;
                     aliases.entry(name).or_insert(host);
                 }
             }
@@ -226,6 +225,6 @@ mod tests {
         }
         server.await.unwrap();
         assert!(dns_name("<script>").is_none());
-        assert!(dns_name("roka").is_none());
+        assert_eq!(dns_name("roka").as_deref(), Some("roka"));
     }
 }

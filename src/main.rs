@@ -38,22 +38,12 @@ fn main() -> ExitCode {
     }
     let cli = Cli::parse();
     finish(match cli.command {
-        Command::Desktop => desktop(),
         Command::Domain(action) => domain::run(action),
         Command::Import(args) => args
             .prepare()
             .and_then(|(command, _archive)| execute(command)),
         command => execute(command),
     })
-}
-
-fn desktop() -> Result<ExitCode> {
-    use std::os::unix::process::CommandExt;
-    let error = std::process::Command::new("python3")
-        .args(["-I", "-c", include_str!("desktop.py")])
-        .arg(std::env::current_exe()?)
-        .exec();
-    Err(format!("Roka Desktop requires Python 3 with Tk. {error}").into())
 }
 
 fn execute(mut command: Command) -> Result<ExitCode> {
@@ -207,7 +197,6 @@ async fn dispatch(
             }
         }
         Command::Domain(_) => return Err("domain requires a local invocation".into()),
-        Command::Desktop => return Err("desktop requires a local invocation".into()),
         Command::Import(_) => return Err("import requires a local invocation".into()),
         Command::Load { input, tag } => {
             let tag = tag.as_deref().map(image::tag).transpose()?;

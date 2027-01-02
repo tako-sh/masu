@@ -301,6 +301,13 @@ impl Instance {
         let backend = self.task.backend();
         let monitor = self.monitor.lock().unwrap();
         let state = task_state(&status, monitor.restarting);
+        // Share endpoint names and aliases without the private gateway IDs.
+        let networks = spec
+            .network
+            .networks
+            .iter()
+            .map(|network| (&network.name, &network.aliases))
+            .collect::<std::collections::BTreeMap<_, _>>();
         let mounts=spec.mounts.iter().map(|m|json!({"kind":m.kind,"source":m.source,"target":m.target,"read_only":m.read_only})).collect::<Vec<_>>();
         json!({
             "id":self.id,"name":spec.name,"image":self.image.id,"labels":spec.labels,
@@ -309,6 +316,7 @@ impl Instance {
             "restart":spec.options.get("restart").map_or("no",String::as_str),"health":monitor.health.as_inspect_str(),"restart_count":monitor.restarts,
             "stop_timeout":spec.options.get("stop-timeout").and_then(|s|s.parse::<u64>().ok()).unwrap_or(10),
             "mounts":mounts,"ports":self.ports,"runtime":backend,
+            "networks":networks, "auto_remove":self.record.auto_remove,
         })
     }
 

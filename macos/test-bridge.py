@@ -1,4 +1,5 @@
 """Exercise the same guest vsock endpoint used by Virtualization.framework."""
+import http.client
 import json
 import socket
 import struct
@@ -126,6 +127,15 @@ web = dict(run, detach=True, rm=False, name="web", publish=[[18081, 8080]],
            command=["/probe", "ready"])
 web_id = command({"Run": web}, [18081]).strip().decode()
 assert len(web_id) == 64
+with connect("Docker") as sock, sock.makefile("rb") as reader:
+    assert json.loads(payload(reader)) == {"Ok": None}
+    sock.sendall(b"GET /containers/web/json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    with http.client.HTTPResponse(sock) as response:
+        response.begin()
+        assert response.status == 200
+        info = json.load(response)
+        assert info["Id"] == web_id and info["Config"]["Image"] == "probe"
+        assert info["NetworkSettings"]["Ports"]["8080/tcp"][0]["HostPort"] == "18081"
 assert json.loads(command({"Health": {"container": "web"}}))["id"] == web_id
 stats = json.loads(command({"Stats": {"containers": ["web"]}}))[web_id]
 assert stats["memory_bytes"] > 0 and stats["cpu_usage_micros"] is not None

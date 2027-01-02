@@ -225,14 +225,15 @@ async fn dispatch(engine: Arc<Engine>, mut req: Request<Incoming>) -> Result<Rep
             "MinAPIVersion":"1.24","Os":"linux","Arch":arch(),"Platform":{"Name":"Roka"}}),
         )),
         ("GET", "info") => {
-            let tasks = containers::list().await?;
+            let tasks = client::list(&[]).await?;
             let running = tasks.iter().filter(|t| t["running"] == true).count();
             Ok(reply(
                 200,
                 json!({"ID":"roka","Name":"roka","ServerVersion":version,"OSType":"linux",
                 "OperatingSystem":"Roka","Architecture":arch(),"Driver":"overlay",
                 "NCPU":std::thread::available_parallelism().map_or(1,usize::from),"SecurityOptions":["name=rootless"],
-                "Containers":tasks.len(),"ContainersRunning":running,"Images":client::images().await?.len(),
+                "Containers":tasks.len(),"ContainersRunning":running,"ContainersStopped":tasks.len()-running,
+                "Images":client::images().await?.len(),
                 "Swarm":{"LocalNodeState":"inactive"},"Plugins":{"Network":["bridge"],"Volume":["local"]}}),
             ))
         }

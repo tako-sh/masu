@@ -107,7 +107,7 @@ fn update(
 ) -> Result<()> {
     let current = routes.list();
     for (name, old) in &current {
-        if name != "roka" && targets.get(name) != Some(&old.port) {
+        if targets.get(name) != Some(&old.port) {
             routes.remove(name)?;
         }
     }
@@ -148,9 +148,6 @@ async fn serve(config: Config, selection: Vec<Selection>) -> Result<()> {
     }
     let mut discovery = Discovery::default();
     let targets = discovery.routes(&tasks, &selection).await?;
-    let index = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    routes.add("roka", index.local_addr()?.port())?;
-    println!("{}://roka{suffix}", if secure { "https" } else { "http" });
     update(&routes, targets, &suffix, lan)?;
     if let Some(cert) = gateway.certificate() {
         println!(
@@ -160,13 +157,12 @@ async fn serve(config: Config, selection: Vec<Selection>) -> Result<()> {
             cert.fingerprint()
         );
     }
-    if routes.list().len() == 1 {
+    if routes.list().is_empty() {
         eprintln!("Waiting for containers with published web ports…");
     }
     tokio::select! {
         result = gateway.serve() => result?,
         result = watch(&routes, &selection, &suffix, lan, discovery) => result?,
-        result = serve_index(index,&routes,&suffix) => result?,
         result = tokio::signal::ctrl_c() => result?,
     }
     Ok(())
@@ -188,53 +184,6 @@ async fn watch(
             suffix,
             lan,
         )?;
-    }
-}
-
-// This route is never shared on the LAN. All link names have already
-// passed Minato's DNS label validation, and the suffix is generated locally.
-async fn serve_index(
-    listener: tokio::net::TcpListener,
-    routes: &Routes,
-    suffix: &str,
-) -> std::io::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let scheme = if suffix == ".test" { "https" } else { "http" };
-    loop {
-        let (mut stream, _) = listener.accept().await?;
-        let serve = async {
-            let mut buf = [0; 4096];
-            let mut used = 0;
-            while used < buf.len() {
-                let n = stream.read(&mut buf[used..]).await?;
-                if n == 0 {
-                    return Ok::<_, std::io::Error>(());
-                }
-                used += n;
-                if buf[..used].windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let mut body = String::from(
-                r#"<!doctype html><meta charset="utf-8"><title>Roka</title><style>body{font:18px system-ui;max-width:42rem;margin:8vh auto;padding:1rem;color-scheme:light dark}li{margin:.8em 0}</style><h1>Local services</h1><ul>"#,
-            );
-            for name in routes.list().keys().filter(|n| *n != "roka") {
-                body.push_str(&format!(
-                    r#"<li><a href="{scheme}://{name}{suffix}/">{name}{suffix}</a></li>"#
-                ));
-            }
-            body.push_str("</ul>");
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            );
-            stream.write_all(head.as_bytes()).await?;
-            if !buf.starts_with(b"HEAD ") {
-                stream.write_all(body.as_bytes()).await?;
-            }
-            Ok(())
-        };
-        let _ = tokio::time::timeout(Duration::from_secs(2), serve).await;
     }
 }
 
@@ -295,36 +244,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn index_lists_only_live_services() -> Result<()> {
+    async fn mdns_certificate_provides_terminal_and_svg_codes() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut config = Config::new("roka", tmp.path().join("unused"));
+        let mut config = Config::new("roka", tmp.path().join("domains"));
         config.http_port = 0;
+        let mut lan = Lan::new(Ipv4Addr::LOCALHOST);
+        lan.http_port = 0;
+        lan.https_port = 0;
+        config.lan = Some(lan);
         let gateway = Gateway::bind(config).await?;
-        let routes = gateway.routes();
-        let index = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let addr = index.local_addr()?;
-        routes.add("roka", addr.port())?;
-        routes.add("api.shop", 3210)?;
-        let live = routes.clone();
-        let service =
-            tokio::spawn(async move { serve_index(index, &live, ".localhost:8088").await });
-        for present in [true, false] {
-            let mut stream = tokio::net::TcpStream::connect(addr).await?;
-            stream
-                .write_all(b"GET / HTTP/1.1\r\nHost: roka.localhost\r\n\r\n")
-                .await?;
-            let mut response = String::new();
-            stream.read_to_string(&mut response).await?;
-            assert_eq!(
-                response.contains("http://api.shop.localhost:8088/"),
-                present
-            );
-            assert!(!response.contains("roka.localhost"));
-            if present {
-                routes.remove("api.shop")?;
-            }
-        }
-        service.abort();
+        let cert = gateway.certificate().unwrap();
+        assert!(cert.url().ends_with("/ca.crt"));
+        assert!(cert.qr_code()?.lines().count() > 1);
+        let bytes = cert.qr_svg()?.into_bytes();
+        assert!(bytes.windows(4).any(|b| b == b"<svg"));
+        assert!(gateway.routes().list().is_empty());
         Ok(())
     }
 
@@ -342,7 +276,7 @@ mod tests {
         let set = |port| {
             update(
                 &routes,
-                BTreeMap::from([("web".into(), port)]),
+                BTreeMap::from([("roka".into(), port)]),
                 ".localhost:8088",
                 None,
             )
@@ -361,7 +295,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
             client
-                .write_all(b"GET / HTTP/1.1\r\nHost: web.localhost\r\nConnection: close\r\n\r\n")
+                .write_all(b"GET / HTTP/1.1\r\nHost: roka.localhost\r\nConnection: close\r\n\r\n")
                 .await
                 .unwrap();
             let mut reply = String::new();
@@ -371,7 +305,7 @@ mod tests {
         })
         .await?;
         set(1234)?;
-        assert_eq!(routes.list()["web"].port, 1234);
+        assert_eq!(routes.list()["roka"].port, 1234);
         update(&routes, BTreeMap::new(), ".localhost:8088", None)?;
         assert!(routes.list().is_empty());
         server.abort();

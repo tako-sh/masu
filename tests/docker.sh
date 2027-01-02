@@ -32,6 +32,19 @@ docker context create roka --docker "host=unix://$socket"
 export DOCKER_CONTEXT=roka
 docker version
 image=localhost/roka-build:test
+
+# A client can discover and manage a container started outside the adapter.
+native=$(roka run -d --name roka-native --label example.source=roka "$image" /bin/busybox sleep 180)
+test "$(docker ps -q --no-trunc --filter label=example.source=roka)" = "$native"
+docker inspect roka-native | jq -e --arg image "$image" '.[0].Config | .Image == $image and .Labels == {"example.source":"roka"}'
+test "$(docker exec roka-native /bin/busybox echo native)" = native
+docker stop -t 1 roka-native
+test -z "$(docker ps -q --filter id="$native")"
+test "$(docker ps -aq --no-trunc --filter id="$native")" = "$native"
+docker start roka-native
+docker rm -f roka-native
+test -z "$(docker ps -aq --filter id="$native")"
+
 test "$(docker run --pull never --rm "$image" /bin/busybox echo hello)" = hello
 if docker create --privileged --pull never "$image" /bin/busybox true; then exit 1; fi
 cat >"$work/compose.yaml" <<'COMPOSE'
@@ -50,6 +63,15 @@ services:
 volumes:
   data:
 COMPOSE
+native_stack=(roka compose -p nativeapi -f "$work/compose.yaml")
+"${native_stack[@]}" up --wait --wait-timeout 30
+id=$(docker ps -q --filter label=com.docker.compose.project=nativeapi)
+test -n "$id"
+docker inspect "$id" | jq -e '.[0] | .Config.Labels["com.docker.compose.service"] == "web"
+    and .State.Health.Status == "healthy" and any(.NetworkSettings.Networks[]; .Aliases | index("web"))'
+docker logs "$id" | grep -Fx ready
+"${native_stack[@]}" down -v
+
 stack=(docker compose -p rokaapi -f "$work/compose.yaml")
 "${stack[@]}" up --no-build --wait --wait-timeout 30
 id=$("${stack[@]}" ps -q web)

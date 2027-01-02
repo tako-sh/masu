@@ -108,7 +108,9 @@ For an unchanged `service_completed_successfully` dependency, a subsequent `up` 
 
 ## Browser URLs
 
-Run `roka domain serve` to list local web services at `http://roka.localhost:8088`. Roka recognizes common published web ports and tries HTTP HEAD on other candidates. Use the `dev.roka.port` label for a specific container port or `off` to skip automatic discovery. Set `dev.roka.domain` to comma-separated names such as `store,api.shop` without a suffix. These labels also work with `roka run --label`. For explicit selection, only the selected container names appear. Rust callers can reuse `roka_oci::domains::Discovery::routes` with task summaries.
+Run `roka domain serve` to print local URLs for published web services. Roka recognizes common published web ports and tries HTTP HEAD on other candidates. Use the `dev.roka.port` label for a specific container port or `off` to skip automatic discovery. Set `dev.roka.domain` to comma-separated names such as `store,api.shop` without a suffix. These labels also work with `roka run --label`. For explicit selection, only the selected container names appear.
+
+Rust callers can use `roka_oci::domains::Discovery::routes` with task summaries. For LAN sharing, [Minato](https://docs.rs/minato) exposes the CA download link through `Gateway::certificate()`. When it returns `Some(cert)`, use `cert.qr_code()?` for the terminal or `cert.qr_svg()?.into_bytes()` for SVG bytes.
 
 ## Container names and DNS
 

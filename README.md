@@ -26,13 +26,13 @@ roka run --rm -p 8080:80 app
 
 Preview changes with `roka compose plan`, then run `roka compose up -d --build --wait`. Read recent output with `roka compose logs --since 10m --timestamps`. See the [Compose guide and Rust API](crates/roka-compose/README.md) for supported settings and examples.
 
-You can [import images and volumes](docs/import.md) from Docker or OrbStack, or [point the Docker CLI at Roka](crates/roka-docker/README.md). Run `roka desktop` to manage containers in a window with Python 3 and Tk.
+You can [import images and volumes](docs/import.md) from Docker or OrbStack, or [point the Docker CLI at Roka](crates/roka-docker/README.md).
 
 On [Linux](systemd/README.md#published-ports-and-host-access), publish UDP ports with `-p 5353:53/udp` and configure `host.docker.internal` with `ROKA_HOST_GATEWAY`. On [Apple Silicon](macos/README.md), use `roka machine host-access 5432` to reach a Mac database from containers and `--platform linux/amd64` for emulation.
 
 ## Local domains
 
-Run `roka domain serve` and open [roka.localhost:8088](http://roka.localhost:8088) for links to published web services. The Compose service `api` in project `shop` gets `http://api.shop.localhost:8088`. Select a container and its internal port with `roka domain serve web:80`. Add `--mdns` to share named containers on the LAN at `https://web.local:8443` and show the certificate QR code.
+Run `roka domain serve` to print local URLs for published web services. The Compose service `api` in project `shop` gets `http://api.shop.localhost:8088`. Select a container and its internal port with `roka domain serve web:80`. Add `--mdns` to share named containers on the LAN at `https://web.local:8443` and show the certificate QR code.
 
 For `https://web.test`, stop the gateway, run `roka domain setup` once (uses sudo), then restart it. This installs a local CA, a `.test` resolver and port forwarding. Use `--dry-run` to preview or `--remove` to uninstall.
 
@@ -70,7 +70,7 @@ async fn main() -> roka_compose::Result<()> {
 | Compose                      |  [Partial](crates/roka-compose/README.md#compatibility)  |         ✅          |     ✅     |     ✅      |
 | Docker Engine API            | [Partial](crates/roka-docker/README.md) | ✅ | Partial | ✅ |
 | Kubernetes                   |     ❌     |       Desktop       |  Partial   |     ✅      |
-| GUI                          |  Optional  |       Desktop       |  Desktop   |     ✅      |
+| GUI                          |     ❌     |       Desktop       |  Desktop   |     ✅      |
 | Bind mounts                  | Directories |        ✅          |     ✅     |     ✅      |
 | Named networks and volumes   |     ✅     |         ✅          |     ✅     |     ✅      |
 | OCI export and registry push |     ✅     |         ✅          |     ✅     |     ✅      |

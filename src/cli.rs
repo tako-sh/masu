@@ -59,9 +59,6 @@ pub(crate) enum Command {
     #[command(subcommand)]
     #[serde(skip)]
     Domain(crate::domain::Action),
-    /// Manage local containers in a desktop window (requires Python 3 with Tk)
-    #[serde(skip)]
-    Desktop,
     /// Import from a local Docker Desktop or OrbStack context using the Docker CLI
     #[serde(skip)]
     Import(crate::import::Import),

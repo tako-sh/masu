@@ -149,8 +149,8 @@ impl Resources {
                 .clone();
                 let name = string(&entry, "Name").to_owned();
                 if networks {
-                    for task in containers::list().await? {
-                        if !containers::endpoints(&task)[&name].is_null() {
+                    for task in client::list(&[]).await? {
+                        if containers::endpoints(&task)[&name]["NetworkID"] == entry["Id"] {
                             entry["Containers"][string(&task, "id")] = json!({"Name":task["name"]});
                         }
                     }
