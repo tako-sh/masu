@@ -34,37 +34,7 @@ pub(crate) enum Action {
     },
 }
 
-#[derive(Clone)]
-pub(crate) struct Selection {
-    name: String,
-    target: Option<u16>,
-}
-
-impl std::str::FromStr for Selection {
-    type Err = String;
-
-    fn from_str(value: &str) -> std::result::Result<Self, String> {
-        let (name, target) = match value.split_once(':') {
-            Some((name, port)) => (
-                name,
-                Some(
-                    port.parse::<u16>()
-                        .ok()
-                        .filter(|p| *p != 0)
-                        .ok_or("expected a container port from 1 to 65535")?,
-                ),
-            ),
-            None => (value, None),
-        };
-        if name.is_empty() {
-            return Err("expected a container name".into());
-        }
-        Ok(Self {
-            name: name.into(),
-            target,
-        })
-    }
-}
+use roka_oci::domains::{Discovery, Selection};
 
 pub(crate) fn run(action: Action) -> Result<ExitCode> {
     let mut config = Config::new("roka", roka_oci::data_dir().join("domains"));
@@ -122,38 +92,6 @@ fn lan_address() -> Result<Ipv4Addr> {
     }
 }
 
-fn targets(tasks: &[TaskSummary], selection: &[Selection]) -> Result<BTreeMap<String, u16>> {
-    let mut result = BTreeMap::new();
-    for task in tasks {
-        let selected = selection.iter().find(|s| s.name == task.name);
-        if !selection.is_empty() && selected.is_none() {
-            continue;
-        }
-        let target = match selected {
-            Some(s) => s.target.or(match task.ports.as_slice() {
-                [(_, port)] => Some(*port),
-                _ => None,
-            }),
-            None => [80, 8080, 3000, 8000, 5173]
-                .into_iter()
-                .find(|port| task.ports.iter().any(|(_, p)| p == port)),
-        };
-        let Some((host, _)) = task.ports.iter().find(|(_, p)| Some(*p) == target) else {
-            if selected.is_some() {
-                return Err(
-                    format!("{}: specify one published TCP port as NAME:PORT", task.name).into(),
-                );
-            }
-            continue;
-        };
-        let name = task.name.to_ascii_lowercase().replace('_', "-");
-        if result.insert(name.clone(), *host).is_some() {
-            return Err(format!("multiple containers match {name}").into());
-        }
-    }
-    Ok(result)
-}
-
 async fn running() -> Result<Vec<TaskSummary>> {
     #[cfg(target_os = "macos")]
     return crate::machine::host::running().await;
@@ -169,7 +107,7 @@ fn update(
 ) -> Result<()> {
     let current = routes.list();
     for (name, old) in &current {
-        if targets.get(name) != Some(&old.port) {
+        if name != "roka" && targets.get(name) != Some(&old.port) {
             routes.remove(name)?;
         }
     }
@@ -208,7 +146,12 @@ async fn serve(config: Config, selection: Vec<Selection>) -> Result<()> {
             return Err(format!("no running container named {}", item.name).into());
         }
     }
-    update(&routes, targets(&tasks, &selection)?, &suffix, lan)?;
+    let mut discovery = Discovery::default();
+    let targets = discovery.routes(&tasks, &selection).await?;
+    let index = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    routes.add("roka", index.local_addr()?.port())?;
+    println!("{}://roka{suffix}", if secure { "https" } else { "http" });
+    update(&routes, targets, &suffix, lan)?;
     if let Some(cert) = gateway.certificate() {
         println!(
             "{}\nLAN CA {}\nVerify SHA-256 {}",
@@ -217,12 +160,13 @@ async fn serve(config: Config, selection: Vec<Selection>) -> Result<()> {
             cert.fingerprint()
         );
     }
-    if routes.list().is_empty() {
+    if routes.list().len() == 1 {
         eprintln!("Waiting for containers with published web ports…");
     }
     tokio::select! {
         result = gateway.serve() => result?,
-        result = watch(&routes, &selection, &suffix, lan) => result?,
+        result = watch(&routes, &selection, &suffix, lan, discovery) => result?,
+        result = serve_index(index,&routes,&suffix) => result?,
         result = tokio::signal::ctrl_c() => result?,
     }
     Ok(())
@@ -233,11 +177,64 @@ async fn watch(
     selection: &[Selection],
     suffix: &str,
     lan: Option<u16>,
+    mut discovery: Discovery,
 ) -> Result<()> {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let tasks = tokio::time::timeout(Duration::from_secs(5), running()).await??;
-        update(routes, targets(&tasks, selection)?, suffix, lan)?;
+        update(
+            routes,
+            discovery.routes(&tasks, selection).await?,
+            suffix,
+            lan,
+        )?;
+    }
+}
+
+// This route is never shared on the LAN. All link names have already
+// passed Minato's DNS label validation, and the suffix is generated locally.
+async fn serve_index(
+    listener: tokio::net::TcpListener,
+    routes: &Routes,
+    suffix: &str,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let scheme = if suffix == ".test" { "https" } else { "http" };
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let serve = async {
+            let mut buf = [0; 4096];
+            let mut used = 0;
+            while used < buf.len() {
+                let n = stream.read(&mut buf[used..]).await?;
+                if n == 0 {
+                    return Ok::<_, std::io::Error>(());
+                }
+                used += n;
+                if buf[..used].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let mut body = String::from(
+                r#"<!doctype html><meta charset="utf-8"><title>Roka</title><style>body{font:18px system-ui;max-width:42rem;margin:8vh auto;padding:1rem;color-scheme:light dark}li{margin:.8em 0}</style><h1>Local services</h1><ul>"#,
+            );
+            for name in routes.list().keys().filter(|n| *n != "roka") {
+                body.push_str(&format!(
+                    r#"<li><a href="{scheme}://{name}{suffix}/">{name}{suffix}</a></li>"#
+                ));
+            }
+            body.push_str("</ul>");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await?;
+            if !buf.starts_with(b"HEAD ") {
+                stream.write_all(body.as_bytes()).await?;
+            }
+            Ok(())
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), serve).await;
     }
 }
 
@@ -250,6 +247,7 @@ mod tests {
     fn task(name: &str, ports: Vec<(u16, u16)>) -> TaskSummary {
         TaskSummary {
             name: name.into(),
+            routing_labels: Default::default(),
             ports,
             udp_ports: vec![(9000, 80)],
             id: "id".into(),
@@ -270,22 +268,69 @@ mod tests {
         assert!(parse(&["web:0"]).is_err());
     }
 
-    #[test]
-    fn discovery_uses_published_tcp_and_respects_selection() {
+    #[tokio::test]
+    async fn discovery_uses_published_tcp_and_respects_selection() {
         let tasks = [
             task("shop_web-1", vec![(5001, 3000), (5002, 80)]),
             task("db", vec![(5433, 5432)]),
         ];
         assert_eq!(
-            targets(&tasks, &[]).unwrap(),
+            Discovery::default().routes(&tasks, &[]).await.unwrap(),
             BTreeMap::from([("shop-web-1".into(), 5002)])
         );
         assert_eq!(
-            targets(&tasks, &["shop_web-1:3000".parse().unwrap()]).unwrap(),
+            Discovery::default()
+                .routes(&tasks, &["shop_web-1:3000".parse().unwrap()])
+                .await
+                .unwrap(),
             BTreeMap::from([("shop-web-1".into(), 5001)])
         );
-        assert!(targets(&tasks, &["shop_web-1".parse().unwrap()]).is_err());
-        assert!(targets(&tasks, &["db:80".parse().unwrap()]).is_err());
+        assert!(
+            Discovery::default()
+                .routes(&tasks, &["shop_web-1".parse().unwrap()])
+                .await
+                .is_err()
+        );
+        assert!(
+            Discovery::default()
+                .routes(&tasks, &["db:80".parse().unwrap()])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn index_lists_only_live_services() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut config = Config::new("roka", tmp.path().join("unused"));
+        config.http_port = 0;
+        let gateway = Gateway::bind(config).await?;
+        let routes = gateway.routes();
+        let index = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = index.local_addr()?;
+        routes.add("roka", addr.port())?;
+        routes.add("api.shop", 3210)?;
+        let live = routes.clone();
+        let service =
+            tokio::spawn(async move { serve_index(index, &live, ".localhost:8088").await });
+        for present in [true, false] {
+            let mut stream = tokio::net::TcpStream::connect(addr).await?;
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: roka.localhost\r\n\r\n")
+                .await?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await?;
+            assert_eq!(
+                response.contains("http://api.shop.localhost:8088/"),
+                present
+            );
+            assert!(!response.contains("roka.localhost"));
+            if present {
+                routes.remove("api.shop")?;
+            }
+        }
+        service.abort();
+        Ok(())
     }
 
     #[tokio::test]

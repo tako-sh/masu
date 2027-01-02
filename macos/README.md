@@ -10,6 +10,14 @@ Runs a Linux VM via Virtualization.framework on macOS 15+, sharing the rootless 
 - Use `roka run -v "$PWD:/src:ro"` or Compose directory binds to see live edits. The default is read-write. Share only trusted paths outside `~/.roka`. Bind shares stay available to the VM until it stops, including after a detached task exits. Build-only shares are read-only and end with the command.
 - Upgrade: back up persistent data, stop containers and the machine, then switch bundles as a unit. The data disk persists; restoring old app data needs a backup.
 
+## Local development
+
+Directory binds forward macOS file events to Linux inotify, including on read-only shares. The guest module ships with the VM. The bridge opens paths without following symlinks and leaves file contents and times alone. Events are best effort. Renames appear as removal and creation, and macOS may coalesce rapid changes.
+
+To let containers connect to a service on Mac loopback, keep `roka machine host-access 5432 9000/udp` running. Use `host.docker.internal:5432` for TCP or `host.docker.internal:9000` for UDP. These ports are available to **all containers with external network access** in that VM until the command exits. No ports are forwarded by default. The guest listener uses the same port number and needs an available unprivileged port.
+
+Embedders can use `roka_oci::host::HostPort::forward` and `HostAccess::serve` over their own private VM transport. `roka_oci::bind_events` provides the Mac watcher and Linux guest event delivery.
+
 ## AMD64 images
 
 The guest uses Debian's static QEMU user-mode interpreter for x86-64 Linux programs. A kernel binfmt registration keeps it available in a scratch root filesystem. Image contents are unchanged. Use `platform: linux/amd64` on a Compose service or select it from the CLI.

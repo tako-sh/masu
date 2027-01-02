@@ -107,6 +107,20 @@ with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as slow:
         replies = list(pool.map(command, [{"Ps": {"all": False}}] * 12))
         assert all(b"PORTS" in reply for reply in replies)
 
+# A guest container reaches only a port explicitly offered by the host.
+with connect({"Host": {"Listen": {"port": 19080, "protocol": "tcp"}}}) as control, \
+        control.makefile("rb") as reader, ThreadPoolExecutor(max_workers=1) as pool:
+    assert reader.read(2) == bytes(2)
+    request = dict(run, image="registry-probe", command=[
+        "/bin/busybox", "wget", "-T", "10", "-qO-", "http://host.docker.internal:19080/"
+    ])
+    result = pool.submit(command, {"Run": request})
+    token, = struct.unpack(">Q", reader.read(8))
+    with connect({"Host": {"Connect": token}}) as connection:
+        assert connection.recv(4096).startswith(b"GET ")
+        connection.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\nhost")
+        assert result.result(timeout=15) == b"host"
+
 # Test a live port end-to-end, including removal of the forwarding lease.
 web = dict(run, detach=True, rm=False, name="web", publish=[[18081, 8080]],
            command=["/probe", "ready"])

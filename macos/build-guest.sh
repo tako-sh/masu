@@ -37,6 +37,7 @@ path-include=/usr/share/qemu/binfmt.d/qemu-x86_64.conf
 DPKG
 # Let apt resolve pre-dependencies and run the kernel postinst in a private
 # mount namespace. The resulting initramfs must work on a different machine.
+cp -r macos/notify "$root/tmp/notify"
 unshare --mount --propagation private bash -ec '
     root=$1; shift
     mount -t proc proc "$root/proc"
@@ -44,6 +45,16 @@ unshare --mount --propagation private bash -ec '
     mount --bind /dev "$root/dev"
     chroot "$root" apt-get update -qq
     chroot "$root" apt-get install --no-install-recommends -y "$@"
+    # Compile against the installed Debian kernel. Keep build tools and
+    # headers out of the distributed image.
+    version=$(basename "$root"/lib/modules/*)
+    headers=linux-headers-$version
+    chroot "$root" apt-get install --no-install-recommends -y "$headers" make gcc
+    chroot "$root" make -C "/lib/modules/$version/build" M=/tmp/notify CONFIG_DEBUG_INFO_BTF_MODULES= modules
+    install -Dm644 "$root/tmp/notify/roka_notify.ko" "$root/lib/modules/$version/extra/roka_notify.ko"
+    rm -rf "$root/tmp/notify"
+    chroot "$root" apt-get purge --auto-remove -y "$headers" make gcc
+    chroot "$root" depmod "$version"
     # Only the Virtio disk and ext4 are needed to reach the root filesystem.
     # Keep the distribution kernel and its other modules on disk.
     echo MODULES=list >"$root/etc/initramfs-tools/conf.d/roka"
@@ -95,6 +106,8 @@ for unit in roka-runtime.service roka-bridge.socket; do
     ln -s "../$unit" "$root/etc/systemd/user/default.target.wants/$unit"
 done
 printf '[Match]\nName=en* eth*\n[Network]\nDHCP=ipv4\n' >"$root/etc/systemd/network/20-roka.network"
+# Only the local user-mode network stack uses this VM-private address.
+printf "[Match]\nName=lo\n[Network]\nAddress=192.0.2.2/32\n" >"$root/etc/systemd/network/10-roka-local.network"
 systemctl --root="$root" enable systemd-networkd systemd-resolved
 # Container DNS reaches the resolved stub through slirp; the marker enables
 # bounded resolver waits while the VM network finishes starting.
@@ -104,9 +117,13 @@ mkdir -p "$root/etc/roka"
 echo roka >"$root/etc/hostname"
 # Start probing the NIC alongside the host transports so DHCP can begin early.
 printf 'virtio_net\nvirtiofs\nvmw_vsock_virtio_transport\n' >"$root/etc/modules-load.d/roka.conf"
+echo roka_notify >>"$root/etc/modules-load.d/roka.conf"
+mkdir -p "$root/etc/udev/rules.d"
+echo 'KERNEL=="roka-notify", OWNER="roka", MODE="0200"' >"$root/etc/udev/rules.d/70-roka-notify.rules"
 mkdir -p "$root/etc/systemd/user/roka-runtime.service.d"
 cat >"$root/etc/systemd/user/roka-runtime.service.d/shares.conf" <<'EOF'
 [Service]
+Environment=ROKA_HOST_GATEWAY=192.0.2.2
 Environment='ROKA_BIND_RULES=[{"source":"/mnt/roka/*","target":"*","writable":true}]'
 EOF
 echo 'roka /mnt/roka virtiofs rw,nodev,nosuid,noexec,nofail 0 0' >>"$root/etc/fstab"

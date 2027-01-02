@@ -171,6 +171,15 @@ impl Record {
             return None;
         }
         Some(TaskSummary {
+            routing_labels: crate::domains::LABELS
+                .iter()
+                .filter_map(|&key| {
+                    self.spec
+                        .labels
+                        .get(key)
+                        .map(|v| (key.to_owned(), v.clone()))
+                })
+                .collect(),
             id: id.into(),
             name: self.spec.name.clone(),
             state: task_state(status, restarting).as_str().into(),

@@ -10,6 +10,9 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, unix::AsyncFd};
 
+mod timestamps;
+pub use timestamps::{LogOptions, parse_since};
+
 pub(crate) const MAX: u64 = 64 * 1024 * 1024;
 // Larger batches amortize the lock and blocking-read handoff on bulk streams.
 const BATCH: u64 = 512 * 1024;
@@ -74,7 +77,21 @@ fn open(path: &Path, create: bool) -> Result<File> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn create(path: &Path, capacity: u64) -> Result<File> {
+pub(crate) struct Writer {
+    raw: File,
+    times: File,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn create(path: &Path, capacity: u64) -> Result<Writer> {
+    Ok(Writer {
+        raw: create_ring(path, capacity)?,
+        times: create_ring(&path.with_extension("times"), BATCH)?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn create_ring(path: &Path, capacity: u64) -> Result<File> {
     let file = open(path, true)?;
     if file.metadata()?.len() == 0 {
         let mut header = [0; HEADER as usize];
@@ -88,9 +105,37 @@ pub(crate) fn create(path: &Path, capacity: u64) -> Result<File> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn append(file: &File, data: &[u8]) -> Result<()> {
+pub(crate) fn append(file: &Writer, data: &[u8]) -> Result<()> {
+    append_at(
+        file,
+        data,
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn append_at(file: &Writer, data: &[u8], ns: i64) -> Result<()> {
+    file.raw.lock()?;
+    let _unlock = Unlock(&file.raw);
+    let start = Cursor::read(&file.raw)?.end;
+    // Write the index before publishing the new byte cursor. The plain stream
+    // remains the source of truth and its original on-disk format is unchanged.
+    let mut record = [0; 16];
+    record[..8].copy_from_slice(&start.to_le_bytes());
+    record[8..].copy_from_slice(&ns.to_le_bytes());
+    append_ring(&file.times, &record)?;
+    write_locked(&file.raw, data)
+}
+
+#[cfg(target_os = "linux")]
+fn append_ring(file: &File, data: &[u8]) -> Result<()> {
     file.lock()?;
     let _unlock = Unlock(file);
+    write_locked(file, data)
+}
+
+#[cfg(target_os = "linux")]
+fn write_locked(file: &File, data: &[u8]) -> Result<()> {
     let cursor = Cursor::read(file)?;
     let end = cursor
         .end
@@ -241,10 +286,31 @@ fn snapshot_range(file: &File, mut lines: Option<usize>) -> Result<std::ops::Ran
 
 pub(super) async fn copy_until(
     path: &Path,
-    mut output: impl tokio::io::AsyncWrite + Unpin,
-    mut done: tokio::sync::watch::Receiver<bool>,
+    output: impl tokio::io::AsyncWrite + Unpin,
+    done: tokio::sync::watch::Receiver<bool>,
     tail: Option<usize>,
 ) -> Result<u64> {
+    copy_options(
+        path,
+        output,
+        done,
+        LogOptions {
+            tail,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub(super) async fn copy_options(
+    path: &Path,
+    mut output: impl tokio::io::AsyncWrite + Unpin,
+    mut done: tokio::sync::watch::Receiver<bool>,
+    options: LogOptions,
+) -> Result<u64> {
+    let tail = options.tail;
+    let mut timed = timestamps::Reader::new(path, options)?;
+
     let mut subscription: Option<Option<AsyncFd<File>>> = None;
     let result = async {
         let file = Arc::new(open(path, false)?);
@@ -273,13 +339,24 @@ pub(super) async fn copy_until(
             // gets a final pass. The runtime flushes both rings before reporting exit.
             let finished = *done.borrow_and_update();
             let source = file.clone();
-            let (data, end, linked) =
-                tokio::task::spawn_blocking(move || read(&source, Some(cursor), limit)).await??;
+            let ((data, end, linked), reader) = tokio::task::spawn_blocking(move || {
+                let chunk = read(&source, Some(cursor), limit)?;
+                if let Some(reader) = &mut timed {
+                    reader.refresh()?;
+                }
+                Ok::<_, Error>((chunk, timed))
+            })
+            .await??;
+            timed = reader;
             // The ring can retire unread bytes before the first read or while
             // the destination is blocked. Count only gaps, not bytes delivered.
             skipped += end - data.len() as u64 - cursor;
-            cursor = end;
             let full = data.len() == BATCH as usize;
+            let data = match &mut timed {
+                Some(reader) => reader.render(&data, end, cursor)?,
+                None => data,
+            };
+            cursor = end;
             if pending.is_empty() && (full || finished || !linked || subscription.is_none()) {
                 output.write_all(&data).await?;
                 if full && cursor < limit {
@@ -291,7 +368,7 @@ pub(super) async fn copy_until(
                 }
             } else {
                 pending.extend_from_slice(&data);
-                let batch = pending.len() >= BATCH as usize;
+                let batch = full || pending.len() >= BATCH as usize;
                 if batch || finished || !linked || subscription.is_none() {
                     output.write_all(&pending).await?;
                     pending.clear();

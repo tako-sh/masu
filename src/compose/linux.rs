@@ -28,11 +28,35 @@ pub(crate) async fn run(
         }
         Action::Build { .. } => plan.build().await?,
         Action::Pull { .. } => plan.pull().await?,
+        Action::Plan { format, reconcile } => {
+            let changes = plan
+                .preview(UpOptions {
+                    build,
+                    force_recreate: reconcile.force_recreate,
+                    remove_orphans: reconcile.remove_orphans,
+                    ..Default::default()
+                })
+                .await?;
+            if format == "json" {
+                stdout.write_all(&serde_json::to_vec(&changes)?).await?;
+                stdout.write_all(b"\n").await?;
+            } else {
+                for change in changes {
+                    let line = format!(
+                        "{}-{}  {}  {}\n",
+                        change.service,
+                        change.number,
+                        change.action.as_str(),
+                        change.reason
+                    );
+                    stdout.write_all(line.as_bytes()).await?;
+                }
+            }
+        }
         Action::Up {
             wait,
             wait_timeout,
-            force_recreate,
-            remove_orphans,
+            reconcile,
             ..
         } => {
             let mut warnings = Vec::new();
@@ -41,8 +65,8 @@ pub(crate) async fn run(
                     UpOptions {
                         build,
                         wait,
-                        force_recreate,
-                        remove_orphans,
+                        force_recreate: reconcile.force_recreate,
+                        remove_orphans: reconcile.remove_orphans,
                         timeout: Duration::from_secs(wait_timeout),
                     },
                     |warning| warnings.push(warning),
@@ -113,13 +137,19 @@ pub(crate) async fn run(
         Action::Logs {
             follow,
             tail,
+            since,
+            timestamps,
             no_log_prefix,
             ..
         } => {
             logs(
                 plan.ps().await?,
                 follow,
-                tail,
+                client::LogOptions {
+                    tail,
+                    since,
+                    timestamps,
+                },
                 !no_log_prefix,
                 stdout,
                 stderr,
@@ -195,7 +225,7 @@ async fn attach(
     interrupt: impl Future<Output = std::io::Result<()>>,
 ) -> Result<u8> {
     tokio::select! {
-        result = logs(tasks, true, None, true, stdout, stderr) => {
+        result = logs(tasks, true, Default::default(), true, stdout, stderr) => {
             result?;
             Ok(0)
         }
@@ -212,7 +242,7 @@ async fn attach(
 async fn logs(
     tasks: Vec<Container>,
     follow: bool,
-    tail: Option<usize>,
+    options: client::LogOptions,
     prefix: bool,
     mut stdout: impl AsyncWrite + Unpin,
     mut stderr: impl AsyncWrite + Unpin,
@@ -236,7 +266,7 @@ async fn logs(
             let tx = tx.clone();
             let label = format!("{}-{} | ", task.service, task.number);
             jobs.spawn(
-                async move { client::copy_log_tail(&id, error, writer, finished, tail).await },
+                async move { client::copy_logs(&id, error, writer, finished, options).await },
             );
             jobs.spawn(async move {
                 let mut buf = [0; 8192];

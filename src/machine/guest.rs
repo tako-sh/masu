@@ -282,6 +282,33 @@ fn tune_vsock(fd: std::os::fd::RawFd) {
 async fn handle(mut stream: UnixStream) -> io::Result<()> {
     tune_vsock(stream.as_raw_fd());
     match timeout(Duration::from_secs(15), receive(&mut stream)).await?? {
+        Request::BindEvents => {
+            let root = std::fs::File::open("/mnt/roka")?;
+            let mut device = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/roka-notify")?;
+            loop {
+                let events: Vec<roka_oci::bind_events::BindEvent> = receive(&mut stream).await?;
+                // A file may already have disappeared by the time we open it.
+                device = tokio::task::spawn_blocking({
+                    let root = root.try_clone()?;
+                    move || {
+                        for event in events {
+                            let _ = event.emit(&root, &mut device);
+                        }
+                        device
+                    }
+                })
+                .await?;
+            }
+        }
+        Request::Host(request) => {
+            static ACCESS: std::sync::LazyLock<roka_oci::host::HostAccess> =
+                std::sync::LazyLock::new(Default::default);
+            ACCESS
+                .serve(std::net::Ipv4Addr::new(192, 0, 2, 2), request, stream)
+                .await
+        }
         Request::Execute(command) => execute(stream, *command).await,
         Request::State => send(&mut stream, &state().await?).await,
         Request::Memory => send(&mut stream, &(memory()?, state().await?.containers)).await,

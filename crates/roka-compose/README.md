@@ -58,7 +58,8 @@ roka compose -f compose.yaml -f compose.dev.yaml -p checkout1 up -d
 roka compose --env-file staging.env --profile debug config --services
 roka compose up --build --wait --wait-timeout 60 web
 roka compose up -d --scale worker=3 worker
-roka compose logs --tail 50 web
+roka compose plan --format json --scale worker=3 worker
+roka compose logs --tail 50 --since 10m --timestamps web
 roka compose ps -a --format json
 ```
 
@@ -69,6 +70,12 @@ roka compose ps -a --format json
 - `build` builds local contexts. `pull` refreshes registry-only services. On Linux, `up` reuses available images by default. On macOS it submits local builds through the VM's build cache. For services with both `image` and `build`, `pull_policy: always` pulls even with `--no-build`. Use `--build` to override the policy and rebuild. Without an explicit pull, `--no-build` requires an existing local build. Both platforms skip image preparation during `up` for services scaled to zero.
 - Repeating `up` preserves matching containers and replaces changed services. Use `--force-recreate` to replace all selected containers. `--remove-orphans` on `up` or `down` removes services deleted from the file. Failed startup can leave containers available for inspection. Use `ps -a` and `logs` to diagnose them.
 - `stop`, `start` and `restart` operate on existing containers. `exec` runs a noninteractive command. Use `roka exec -it NAME sh` for a terminal.
+
+## Preview and logs
+
+`roka compose plan` and `Plan::preview(UpOptions)` compare selected replicas with the running supervisor. They report create, keep, start, recreate and remove decisions. A pending decision needs an image build or pull. Preview performs neither operation. `up` checks again when it runs.
+
+`roka logs` and `roka compose logs` accept `--since` with a duration or an RFC 3339 instant. `--timestamps` prints the UTC time Roka received each line's first bytes. The bounded index keeps the latest 32,768 write batches per stream. Older unindexed lines show `unknown` and are omitted by `--since`. Use `roka_oci::client::LogOptions` with `copy_logs` for the same behavior in Rust.
 
 ## Building and replacing services
 
@@ -98,6 +105,10 @@ secrets:
 For an unchanged `service_completed_successfully` dependency, a subsequent `up` reuses the successful exit. A failed job, changed request, changed image or `--force-recreate` runs the job again. Removing the container also removes that history.
 
 `deploy.update_config` replaces local replicas one at a time. The default order is `stop-first` with a five-second monitor when the section is present. `start-first` keeps the old replica running during readiness checks and requires dynamic or unpublished host ports. Both modes require generated names. After a failed check Roka removes the candidate and restarts a predecessor it stopped. An ambiguous launch result requires reconciliation. Allow enough time for all replicas with `--wait-timeout`. Both generations can appear in service DNS during overlap. Use an external traffic switch when readiness must gate traffic.
+
+## Browser URLs
+
+Run `roka domain serve` to list local web services at `http://roka.localhost:8088`. Roka recognizes common published web ports and tries HTTP HEAD on other candidates. Use the `dev.roka.port` label for a specific container port or `off` to skip automatic discovery. Set `dev.roka.domain` to comma-separated names such as `store,api.shop` without a suffix. These labels also work with `roka run --label`. For explicit selection, only the selected container names appear. Rust callers can reuse `roka_oci::domains::Discovery::routes` with task summaries.
 
 ## Container names and DNS
 

@@ -36,7 +36,7 @@ pub use model::{ComposeFile, Options, Project, extensions};
 #[cfg(feature = "engine")]
 pub use plan::{BuildMode, ImageAction, Plan, PlannedService, UpdateConfig, UpdateOrder};
 #[cfg(all(feature = "engine", target_os = "linux"))]
-pub use runtime::{Container, DownOptions, UpOptions, containers};
+pub use runtime::{Change, ChangeAction, Container, DownOptions, UpOptions, containers};
 pub use serde_json::Value;
 
 /// A diagnostic from Compose resolution, planning or execution.

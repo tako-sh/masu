@@ -17,6 +17,9 @@ as_user systemctl --user start roka-runtime.service || { journalctl --no-pager -
 as_user roka-runtime runtime-ctl check
 findmnt -t virtiofs /mnt/roka
 test -f /mnt/roka/project/probe
+ip -4 address show dev lo | grep -F '192.0.2.2/32'
+install -m755 /mnt/roka/notify-test /tmp/notify-test
+as_user /tmp/notify-test
 findmnt /home
 as_user systemctl --user is-active roka-bridge.socket
 as_user systemctl --user start roka-bridge.service
@@ -42,6 +45,7 @@ else
     grep -q '^nameserver ' /etc/resolv.conf
     as_user timeout 90 roka build /mnt/roka/alpine -t registry-probe
     as_user roka run --rm registry-probe cat /hello | grep -Fx 'hello from the Mac'
+    as_user roka run --rm registry-probe cat /etc/hosts | grep -F '192.0.2.2 host.docker.internal'
     # Drain every answer so the runtime can finish writing under pipefail.
     as_user roka run --rm --network external registry-probe /bin/busybox nslookup registry-1.docker.io |
         grep -F 'Non-authoritative answer' >/dev/null
@@ -160,6 +164,7 @@ COMPOSE
 chmod 777 share/work
 printf 'FROM alpine:latest\nRUN apk add --no-cache ca-certificates >/dev/null\nCOPY hello /hello\n' >share/alpine/Dockerfile
 echo 'hello from the Mac' >share/alpine/hello
+gcc -Os -static -s -o share/notify-test ../macos/test-notify.c
 gcc -Os -static -s -o share/project/probe ../benchmarks/probe.c
 cp "$(command -v busybox)" share/project/busybox
 printf 'FROM scratch\nCOPY probe /probe\nCOPY busybox /busybox\nHEALTHCHECK --interval=60.0s --start-interval=500µs CMD ["/busybox", "true"]\nCMD ["/probe"]\n' >share/project/Dockerfile

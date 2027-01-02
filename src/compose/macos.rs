@@ -8,7 +8,7 @@ use std::process::ExitCode;
 // Keep only the build and bind inputs needed for this invocation. A scaled
 // down or registry-only service may still supply a service: image to a build.
 fn select_inputs(plan: &mut Plan, action: &Action) -> Result<()> {
-    let up = matches!(action, Action::Up { .. });
+    let up = action.reconcile().is_some();
     if up
         && plan
             .services
@@ -68,8 +68,12 @@ fn select_inputs(plan: &mut Plan, action: &Action) -> Result<()> {
 
 pub(crate) async fn run(mut args: Box<Compose>) -> Result<ExitCode> {
     let attach = args.foreground();
+    let preview = args.preview();
     let plan = args.plan.as_mut().ok_or("missing Compose plan")?;
     select_inputs(plan, &args.action)?;
+    if preview {
+        return host::run(Command::Compose(args)).await;
+    }
     for build in plan
         .services
         .iter_mut()

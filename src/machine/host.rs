@@ -31,6 +31,7 @@ const STOP: u8 = 2;
 const MEMORY: u8 = 3;
 const RECLAIM: u8 = 4;
 const DOCKER: u8 = 5;
+const HOST_ACCESS: u8 = 6;
 
 fn directory() -> io::Result<PathBuf> {
     let home = PathBuf::from(env::var_os("HOME").ok_or_else(|| Error::other("missing HOME"))?);
@@ -187,6 +188,21 @@ pub(crate) async fn run(mut cmd: Command) -> crate::Result<ExitCode> {
             Action::Start => {
                 connect(&dir).await?;
                 println!("running");
+            }
+            Action::HostAccess { ports } => {
+                let mut stream = connect(&dir).await?;
+                stream.write_u8(HOST_ACCESS).await?;
+                send(&mut stream, &ports).await?;
+                let message: String =
+                    timeout(Duration::from_secs(30), receive(&mut stream)).await??;
+                if !message.is_empty() {
+                    return Err(message.into());
+                }
+                println!("Forwarding host.docker.internal to Mac loopback until Ctrl+C");
+                tokio::select! {
+                    signal=tokio::signal::ctrl_c()=>signal?,
+                    error=receive::<String>(&mut stream)=>return Err(error?.into()),
+                }
             }
             Action::Docker => {
                 let mut stream = connect(&dir).await?;
@@ -404,6 +420,40 @@ async fn channel(request: impl Serialize) -> io::Result<Channel> {
     let mut lease = UnixStream::connect("vz.sock").await?;
     send(&mut lease, &request).await?;
     accept_channel(lease).await
+}
+
+async fn host_access(client: &mut UnixStream) -> io::Result<()> {
+    let ports: Vec<roka_oci::host::HostPort> =
+        timeout(Duration::from_secs(5), receive(client)).await??;
+    if ports.is_empty() || ports.len() > 32 {
+        return Err(Error::other("expected 1 to 32 ports"));
+    }
+    let mut listeners = JoinSet::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(ports.len());
+    for port in ports {
+        let ready = tx.clone();
+        listeners.spawn(port.forward(
+            |request| async move {
+                let mut guest = channel(()).await?;
+                send(&mut guest.stream, &Request::Host(request)).await?;
+                Ok((guest.stream, guest._lease))
+            },
+            move || {
+                let _ = ready.try_send(());
+            },
+        ));
+    }
+    let mut pending = listeners.len();
+    loop {
+        tokio::select! {
+            _=client.read_u8()=>return Ok(()),
+            Some(result)=listeners.join_next()=>return result?,
+            Some(())=rx.recv(),if pending>0=>{
+                pending-=1;
+                if pending==0{send(client,&"").await?;}
+            }
+        }
+    }
 }
 
 async fn machine_metrics() -> io::Result<(GuestMemory, usize)> {
@@ -665,6 +715,7 @@ impl Shares {
                 }
             }
             Command::Compose(args) => {
+                let preview = args.preview();
                 let plan = args
                     .plan
                     .as_mut()
@@ -678,6 +729,9 @@ impl Shares {
                             shares.bind(source, *read_only, state)?;
                         }
                     }
+                }
+                if preview {
+                    return Ok(Self::default());
                 }
                 for build in plan
                     .services
@@ -697,10 +751,59 @@ impl Shares {
     }
 }
 
+// Bind grants and their watches both last until this VM shuts down.
+#[cfg(target_os = "macos")]
+fn watch_binds(shares: &Shares) -> io::Result<()> {
+    use roka_oci::bind_events::BindWatcher;
+    static WATCHER: std::sync::Mutex<Option<BindWatcher>> = std::sync::Mutex::new(None);
+    for entry in shares
+        .0
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|e| e[0] != "project")
+    {
+        let mut watcher = WATCHER.lock().unwrap();
+        if watcher.is_none() {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4096);
+            *watcher = Some(BindWatcher::new(tx)?);
+            tokio::spawn(async move {
+                let mut events = Vec::new();
+                let mut link = None;
+                while rx.recv_many(&mut events, 256).await != 0 {
+                    let result: io::Result<()> = async {
+                        if link.is_none() {
+                            let mut guest = channel(()).await?;
+                            send(&mut guest.stream, &Request::BindEvents).await?;
+                            link = Some(guest);
+                        }
+                        send(&mut link.as_mut().unwrap().stream, &events).await
+                    }
+                    .await;
+                    if let Err(error) = result {
+                        eprintln!("roka: bind events: {error}");
+                        link = None;
+                    }
+                    events.clear();
+                }
+            });
+        }
+        watcher
+            .as_mut()
+            .unwrap()
+            .watch(&entry[1], Path::new(&entry[2]))?;
+    }
+    Ok(())
+}
+
 async fn submit(client: &mut UnixStream, ports: &Mutex<Ports>) -> io::Result<()> {
     let mut cmd: Command = timeout(Duration::from_secs(5), receive(client)).await??;
     let shares = Shares::prepare(&mut cmd, &directory()?.canonicalize()?)?;
-    let mut guest = channel((!shares.0.is_empty()).then_some(shares.0)).await?;
+    let mut guest = channel((!shares.0.is_empty()).then_some(&shares.0)).await?;
+    #[cfg(target_os = "macos")]
+    if let Err(error) = watch_binds(&shares) {
+        eprintln!("roka: could not watch bind mounts: {error}");
+    }
     if cmd.session().is_some() {
         send(&mut guest.stream, &Request::Execute(Box::new(cmd))).await?;
         return relay_session(client, &mut guest.stream).await;
@@ -856,6 +959,13 @@ async fn control(helper_pid: u32) -> io::Result<Option<UnixStream>> {
                         }
                         let _ = send(&mut client,&"machine in use, finish commands and remove containers first").await;
                     }
+                    HOST_ACCESS => {
+                        clients.spawn(async move {
+                            if let Err(e)=host_access(&mut client).await{
+                                let _=send(&mut client,&e.to_string()).await;
+                            }
+                        });
+                    }
                     DOCKER => {
                         clients.spawn(docker::serve(client, ports.clone()));
                     }
@@ -955,6 +1065,29 @@ mod tests {
     use super::*;
     use crate::Cli;
     use clap::Parser;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn native_events_are_relative_to_the_bound_directory() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut watcher = roka_oci::bind_events::BindWatcher::new(tx)?;
+        watcher.watch("example", &root)?;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                fs::write(root.join("file.txt"), "change")?;
+                if let Ok(Some(event)) = timeout(Duration::from_millis(500), rx.recv()).await {
+                    let data = serde_json::to_value(event)?;
+                    if data["path"] == "file.txt" {
+                        assert_eq!(data["share"], "example");
+                        return Ok::<_, io::Error>(());
+                    }
+                }
+            }
+        })
+        .await?
+    }
 
     #[test]
     fn only_positive_cpu_counts_reach_the_vm_helper() {

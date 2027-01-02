@@ -312,7 +312,14 @@ async fn dispatch(
             container,
             follow,
             tail,
+            since,
+            timestamps,
         } => {
+            let options = client::LogOptions {
+                tail,
+                since,
+                timestamps,
+            };
             let id = id(&container).await?;
             let (done, finished) = tokio::sync::watch::channel(!follow);
             let wait = async {
@@ -324,8 +331,8 @@ async fn dispatch(
             };
             tokio::try_join!(
                 wait,
-                client::copy_log_tail(&id, false, &mut stdout, finished.clone(), tail),
-                client::copy_log_tail(&id, true, &mut stderr, finished, tail),
+                client::copy_logs(&id, false, &mut stdout, finished.clone(), options),
+                client::copy_logs(&id, true, &mut stderr, finished, options),
             )?;
         }
         Command::Exec {

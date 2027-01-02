@@ -9,7 +9,9 @@ use crate::{
 use roka_builder::ImageRef;
 mod build;
 use roka_oci::{client, observe::Condition as Ready, service::Service};
+mod preview;
 mod readiness;
+pub use preview::{Change, ChangeAction};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -173,11 +175,23 @@ impl PlannedService {
     }
 
     async fn prepare(&self, plan: &Plan, action: ImageAction) -> Result<String> {
+        if let Some(id) = self.local_image(action).await? {
+            return Ok(id);
+        }
         match action {
-            ImageAction::Build => return plan.build_local(self).await,
-            ImageAction::Pull => return self.pull_image().await,
-            ImageAction::Skip => return Err("cannot prepare a scaled-down service".into()),
-            _ => {}
+            ImageAction::Build | ImageAction::LocalOrBuild => plan.build_local(self).await,
+            ImageAction::Pull | ImageAction::LocalOrPull => self.pull_image().await,
+            _ => Err("cannot prepare a scaled-down service".into()),
+        }
+    }
+
+    // None means a build or pull is necessary. Preview stops at this boundary.
+    async fn local_image(&self, action: ImageAction) -> Result<Option<String>> {
+        if matches!(
+            action,
+            ImageAction::Build | ImageAction::Pull | ImageAction::Skip
+        ) {
+            return Ok(None);
         }
         let reference = self.reference()?;
         let alias = if pinned(&reference) {
@@ -191,22 +205,23 @@ impl PlannedService {
             .as_deref()
             .map(|p| roka_oci::images::runtime_architecture(Some(p)))
             .transpose()?;
+        let fallback = action != ImageAction::LocalOnly;
         match local {
-            Ok(info) if platform.is_some_and(|arch| info["Architecture"] != arch) => match action {
-                ImageAction::LocalOrBuild => plan.build_local(self).await,
-                ImageAction::LocalOrPull => self.pull_image().await,
-                _ => Err("local image does not match requested platform".into()),
-            },
-            Ok(info) => Ok(format!("sha256:{}", text(&info["Id"])?)),
-            Err(e) if e == "image not found" => match action {
-                ImageAction::LocalOrBuild => plan.build_local(self).await,
-                ImageAction::LocalOrPull => self.pull_image().await,
-                _ if self.build.is_some() => Err("missing local image with --no-build".into()),
-                _ if self.pull_policy == "never" => {
-                    Err("missing local image with pull_policy: never".into())
+            Ok(info) if platform.is_some_and(|arch| info["Architecture"] != arch) => {
+                if fallback {
+                    Ok(None)
+                } else {
+                    Err("local image does not match requested platform".into())
                 }
-                _ => Err(e.into()),
-            },
+            }
+            Ok(info) => Ok(Some(format!("sha256:{}", text(&info["Id"])?))),
+            Err(e) if e == "image not found" && fallback => Ok(None),
+            Err(e) if e == "image not found" && self.build.is_some() => {
+                Err("missing local image with --no-build".into())
+            }
+            Err(e) if e == "image not found" && self.pull_policy == "never" => {
+                Err("missing local image with pull_policy: never".into())
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -291,23 +306,16 @@ impl Plan {
         Ok(request)
     }
 
-    /// Reconcile by service and replica, pinning and validating all images
-    /// before replacing any container. A matching running task is left intact.
-    pub async fn up(&self, options: UpOptions) -> Result<Vec<Container>> {
-        self.up_with_warnings(options, |_| {}).await
+    fn should_remove(&self, old: &Container, options: UpOptions) -> bool {
+        (options.remove_orphans && !self.declared.contains(&old.service))
+            || self.services.iter().any(|s| s.name == old.service)
     }
 
-    /// Like up, reporting skipped optional prerequisites to the caller.
-    pub async fn up_with_warnings(
-        &self,
-        options: UpOptions,
-        mut warn: impl FnMut(String),
-    ) -> Result<Vec<Container>> {
+    fn desired(&self) -> Result<BTreeMap<(String, u32), Service>> {
         if !self.launch {
             return Err("cannot start containers with an operation plan".into());
         }
         self.validate_dependencies()?;
-        let _lock = self.lock().await?;
         let mut desired = BTreeMap::new();
         for s in &self.services {
             if s.replicas > 128 {
@@ -327,6 +335,23 @@ impl Plan {
                 }
             }
         }
+        Ok(desired)
+    }
+
+    /// Reconcile by service and replica, pinning and validating all images
+    /// before replacing any container. A matching running task is left intact.
+    pub async fn up(&self, options: UpOptions) -> Result<Vec<Container>> {
+        self.up_with_warnings(options, |_| {}).await
+    }
+
+    /// Like up, reporting skipped optional prerequisites to the caller.
+    pub async fn up_with_warnings(
+        &self,
+        options: UpOptions,
+        mut warn: impl FnMut(String),
+    ) -> Result<Vec<Container>> {
+        let mut desired = self.desired()?;
+        let _lock = self.lock().await?;
         let images = self.resolve_images(options.build).await?;
         for ((name, _), req) in &mut desired {
             pin_request(req, &images[name])?;
@@ -338,9 +363,7 @@ impl Plan {
         for old in containers(&self.name).await? {
             let key = (old.service.clone(), old.number);
             if !desired.contains_key(&key) {
-                if (options.remove_orphans && !self.declared.contains(&old.service))
-                    || self.services.iter().any(|s| s.name == old.service)
-                {
+                if self.should_remove(&old, options) {
                     old.remove(None).await?;
                 }
             } else if previous.insert(key, old).is_some() {
@@ -526,19 +549,13 @@ async fn reconcile(
         return Ok(client::run(request).await?);
     };
     let running = matches!(old.state.as_str(), "running" | "restarting");
-    if !force
-        && request
-            .labels
-            .iter()
-            .any(|(k, v)| k == HASH && v == &old.hash)
-    {
-        if running || (service.completion_required && old.state == "exited" && old.exit_code == 0) {
-            return Ok(old.id);
-        }
-        if !service.completion_required {
+    match preview::existing(service, &request, &old, force).0 {
+        ChangeAction::Keep => return Ok(old.id),
+        ChangeAction::Start => {
             client::start(&old.id).await?;
             return Ok(old.id);
         }
+        _ => {}
     }
     let Some(update) = service.update_config else {
         old.remove(None).await?;

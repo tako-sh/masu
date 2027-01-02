@@ -32,6 +32,9 @@ pub struct TaskSummary {
     pub name: String,
     pub state: String,
     pub image: String,
+    /// Only the labels used for local HTTP discovery. Other labels remain private to inspect.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub routing_labels: std::collections::BTreeMap<String, String>,
     /// Published TCP (host, target) port pairs.
     pub ports: Vec<(u16, u16)>,
     /// Published UDP (host, target) port pairs.

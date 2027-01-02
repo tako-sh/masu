@@ -557,6 +557,7 @@ pub async fn copy_assets(image: &str, source: &str) -> Result<std::fs::File, Str
 mod instance;
 pub use instance::{ExitStatus, Instance, InstanceError};
 pub(crate) mod logs;
+pub use logs::{LogOptions, parse_since};
 
 fn log_path(id: &str, stderr: bool) -> Result<std::path::PathBuf, String> {
     log_path_at(&crate::data_dir(), id, stderr)
@@ -604,6 +605,21 @@ pub async fn copy_run_output(
 ) -> Result<u64, String> {
     logs::copy_until(&log_path(id, stderr)?, output, done, None)
         .await
+        .map_err(error)
+}
+
+/// Copy one stream using recorded ingestion times. Pass a receiver initialized
+/// to true for a snapshot or signal true after the task finishes to follow it.
+pub async fn copy_logs(
+    id: &str,
+    stderr: bool,
+    output: impl tokio::io::AsyncWrite + Unpin,
+    done: tokio::sync::watch::Receiver<bool>,
+    options: LogOptions,
+) -> Result<(), String> {
+    logs::copy_options(&log_path(id, stderr)?, output, done, options)
+        .await
+        .map(|_| ())
         .map_err(error)
 }
 

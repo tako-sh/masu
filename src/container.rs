@@ -180,6 +180,13 @@ pub async fn run(
         }
     }
     service.env.reverse();
+    for label in args.labels {
+        let (key, value) = label.split_once('=').ok_or("--label expects KEY=VALUE")?;
+        if key.starts_with("sh.roka.") || key.starts_with("com.docker.compose.") {
+            return Err("reserved runtime label".into());
+        }
+        service.labels.push((key.into(), value.into()));
+    }
     service
         .labels
         .push(("sh.roka.image".into(), args.image.clone()));

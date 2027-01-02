@@ -12,13 +12,18 @@ mod guest;
 pub(crate) mod host;
 
 #[cfg(target_os = "macos")]
-#[derive(clap::ValueEnum, Clone, Serialize, Deserialize)]
+#[derive(clap::Subcommand, Clone, Serialize, Deserialize)]
 pub(crate) enum Action {
     Start,
     Status,
     Stop,
     /// Return unused data disk blocks to the host when discard is supported
     Reclaim,
+    /// Forward guest traffic to selected Mac loopback ports until Ctrl+C
+    HostAccess {
+        #[arg(required = true, value_name = "PORT[/udp]")]
+        ports: Vec<roka_oci::host::HostPort>,
+    },
     /// Serve the optional Docker API at ~/.roka/docker.sock until Ctrl+C
     Docker,
 }
@@ -31,6 +36,8 @@ enum Request {
     Reclaim,
     Docker,
     Forward(u16),
+    BindEvents,
+    Host(roka_oci::host::HostRequest),
 }
 
 #[derive(Serialize, Deserialize, Default)]

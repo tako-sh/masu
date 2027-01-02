@@ -229,6 +229,22 @@ impl Instance {
         call_at(&self.socket, Request::Remove(id.into())).await
     }
 
+    /// Copy a filtered snapshot or follow one stream until the caller signals completion.
+    pub async fn copy_logs(
+        &self,
+        id: &str,
+        stderr: bool,
+        output: impl tokio::io::AsyncWrite + Unpin,
+        done: tokio::sync::watch::Receiver<bool>,
+        options: super::LogOptions,
+    ) -> Result<(), InstanceError> {
+        let path = log_path_at(&self.data, id, stderr).map_err(InstanceError::InvalidInput)?;
+        logs::copy_options(&path, output, done, options)
+            .await
+            .map(|_| ())
+            .map_err(InstanceError::Unavailable)
+    }
+
     /// Read up to the most recent 64 KiB of stdout or stderr, optionally
     /// following later writes. Drop a follower when the application is done.
     pub async fn log_stream(

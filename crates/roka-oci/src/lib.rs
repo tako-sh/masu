@@ -28,9 +28,12 @@
 //!
 use std::path::PathBuf;
 
+pub mod bind_events;
 pub mod client;
 #[cfg(target_os = "linux")]
 mod daemon;
+pub mod domains;
+pub mod host;
 pub mod observe;
 pub mod probe;
 pub mod service;

@@ -162,7 +162,7 @@ fn fill_available(reader: &File, buffer: &mut Vec<u8>, filled: &mut usize) -> Re
 
 async fn drain(
     reader: AsyncFd<File>,
-    file: Arc<File>,
+    file: Arc<logs::Writer>,
     mut requests: mpsc::Receiver<Flush>,
 ) -> Result<()> {
     let mut flush: Option<Flush> = None;

@@ -1025,3 +1025,55 @@ async fn monitored_update_orders_and_failed_candidate_rollback() {
         assert_eq!(pos("monitor") < pos("Stop "), order == "start-first");
     }
 }
+
+#[tokio::test]
+async fn preview_is_read_only_and_matches_up_for_selected_replicas() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::create_dir(home.join("roka-oci")).unwrap();
+    let socket = UnixListener::bind(home.join("roka-oci/control.sock")).unwrap();
+    let mut engine = Supervisor::default();
+    fs::write(
+        home.join("compose.yaml"),
+        "services: {api: {image: 'redis:7', environment: {TOKEN: hidden}}, db: {image: 'redis:7'}}",
+    )
+    .unwrap();
+    let first = engine
+        .run(home, &socket, &["plan", "--format", "json", "api"])
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&first).unwrap()[0]["action"],
+        "create"
+    );
+    assert!(!first.contains("hidden"));
+    assert!(engine.tasks.is_empty() && engine.tags.is_empty());
+    engine.run(home, &socket, &["up", "-d"]).await;
+    let original = engine.tasks.clone();
+    let preview = engine
+        .run(home, &socket, &["plan", "--no-deps", "api"])
+        .await;
+    assert!(
+        preview.contains("keep") && !preview.contains("db"),
+        "{preview}"
+    );
+    assert!(
+        engine
+            .run(home, &socket, &["plan", "--scale", "api=0"])
+            .await
+            .contains("remove")
+    );
+    assert!(
+        engine
+            .run(home, &socket, &["plan", "--force-recreate"])
+            .await
+            .contains("recreate")
+    );
+    assert_eq!(engine.tasks, original);
+    engine.run(home, &socket, &["stop", "api"]).await;
+    assert!(
+        engine
+            .run(home, &socket, &["plan", "api"])
+            .await
+            .contains("start")
+    );
+}

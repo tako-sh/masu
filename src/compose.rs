@@ -69,35 +69,22 @@ enum Action {
     Up {
         #[arg(short = 'd', long)]
         detach: bool,
-        /// Build images before starting
-        #[arg(long, conflicts_with = "no_build")]
-        build: bool,
-        #[arg(long)]
-        no_build: bool,
         /// Wait until running or healthy (implies --detach)
         #[arg(long)]
         wait: bool,
         #[arg(long, default_value_t = 120)]
         wait_timeout: u64,
-        #[arg(long)]
-        force_recreate: bool,
-        /// Start only the selected services
-        #[arg(long)]
-        no_deps: bool,
-        /// Override the hostname inside a service's containers (repeatable)
-        #[arg(long, value_name = "SERVICE=NAME")]
-        #[serde(skip)]
-        hostname: Vec<String>,
-        /// Add a DNS alias on one project network (repeatable)
-        #[arg(long, value_name = "SERVICE[@NETWORK]=NAME")]
-        #[serde(skip)]
-        network_alias: Vec<String>,
-        /// Override replica counts (repeatable)
-        #[arg(long, value_name = "SERVICE=N")]
-        scale: Vec<String>,
-        #[arg(long, conflicts_with = "services")]
-        remove_orphans: bool,
-        services: Vec<String>,
+        #[command(flatten)]
+        #[serde(flatten)]
+        reconcile: Reconcile,
+    },
+    /// Compare services with running replicas without building, pulling or mutating
+    Plan {
+        #[arg(long,default_value="table", value_parser=["table","json"])]
+        format: String,
+        #[command(flatten)]
+        #[serde(flatten)]
+        reconcile: Reconcile,
     },
     /// Stop and remove project containers, preserving volumes by default
     Down {
@@ -125,6 +112,14 @@ enum Action {
         follow: bool,
         #[arg(long)]
         tail: Option<usize>,
+        /// Include lines received since a duration ago (10m) or RFC3339 instant
+        #[arg(long,value_parser=roka_oci::client::parse_since)]
+        #[serde(default)]
+        since: Option<std::time::SystemTime>,
+        /// Prefix each line with its UTC ingestion time
+        #[arg(long)]
+        #[serde(default)]
+        timestamps: bool,
         #[arg(long)]
         no_log_prefix: bool,
         services: Vec<String>,
@@ -168,12 +163,46 @@ enum Action {
     Attach,
 }
 
+#[derive(Clone, Args, Serialize, Deserialize)]
+struct Reconcile {
+    /// Build images before starting
+    #[arg(long, conflicts_with = "no_build")]
+    build: bool,
+    #[arg(long)]
+    no_build: bool,
+    #[arg(long)]
+    force_recreate: bool,
+    /// Start only the selected services
+    #[arg(long)]
+    no_deps: bool,
+    /// Override the hostname inside a service's containers (repeatable)
+    #[arg(long, value_name = "SERVICE=NAME")]
+    #[serde(skip)]
+    hostname: Vec<String>,
+    /// Add a DNS alias on one project network (repeatable)
+    #[arg(long, value_name = "SERVICE[@NETWORK]=NAME")]
+    #[serde(skip)]
+    network_alias: Vec<String>,
+    /// Override replica counts (repeatable)
+    #[arg(long, value_name = "SERVICE=N")]
+    scale: Vec<String>,
+    #[arg(long, conflicts_with = "services")]
+    remove_orphans: bool,
+    services: Vec<String>,
+}
 impl Action {
+    fn reconcile(&self) -> Option<&Reconcile> {
+        match self {
+            Action::Up { reconcile, .. } | Action::Plan { reconcile, .. } => Some(reconcile),
+            _ => None,
+        }
+    }
+
     fn build_mode(&self) -> roka_compose::BuildMode {
         use roka_compose::BuildMode;
-        match self {
-            Action::Up { build: true, .. } => BuildMode::Always,
-            Action::Up { no_build: true, .. } => BuildMode::Never,
+        match self.reconcile() {
+            Some(opts) if opts.build => BuildMode::Always,
+            Some(opts) if opts.no_build => BuildMode::Never,
             _ => BuildMode::Missing,
         }
     }
@@ -282,9 +311,9 @@ impl Compose {
                 .extend(profiles.split(',').map(|s| s.trim().to_owned()));
         }
         let (services, deps) = match &self.action {
-            Action::Up {
-                services, no_deps, ..
-            } => (services.as_slice(), !no_deps),
+            Action::Up { reconcile: r, .. } | Action::Plan { reconcile: r, .. } => {
+                (r.services.as_slice(), !r.no_deps)
+            }
             Action::Build { services, .. }
             | Action::Pull { services }
             | Action::Ps { services, .. }
@@ -314,7 +343,7 @@ impl Compose {
         } else {
             options.resolve_deferred(&files)?
         };
-        if let Action::Up { scale, .. } = &self.action {
+        if let Some(Reconcile { scale, .. }) = self.action.reconcile() {
             for setting in scale {
                 let (service, count) =
                     setting.split_once('=').ok_or("--scale expects SERVICE=N")?;
@@ -325,7 +354,7 @@ impl Compose {
                     serde_json::json!(count.parse::<u32>().map_err(|_| "invalid replica count")?);
             }
         }
-        let mut plan = if !matches!(self.action, Action::Up { .. }) {
+        let mut plan = if self.action.reconcile().is_none() {
             if services.is_empty() {
                 project.full_operation_plan()?
             } else {
@@ -343,11 +372,11 @@ impl Compose {
                 },
             )?
         };
-        if let Action::Up {
+        if let Some(Reconcile {
             hostname,
             network_alias,
             ..
-        } = &self.action
+        }) = self.action.reconcile()
         {
             for setting in hostname {
                 let (service, value) = setting
@@ -401,6 +430,11 @@ impl Compose {
         }
         self.plan = Some(plan);
         Ok(false)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn preview(&self) -> bool {
+        matches!(self.action, Action::Plan { .. })
     }
 
     pub fn foreground(&self) -> bool {

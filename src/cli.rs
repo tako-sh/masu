@@ -22,7 +22,7 @@ pub(crate) enum Command {
     /// Control the shared Linux VM
     #[cfg(target_os = "macos")]
     Machine {
-        #[arg(value_enum)]
+        #[command(subcommand)]
         action: machine::Action,
     },
     /// Run a multi-service Compose project
@@ -109,6 +109,14 @@ pub(crate) enum Command {
         #[arg(long, value_name = "N")]
         #[serde(default)]
         tail: Option<usize>,
+        /// Include lines received since a duration ago (10m) or RFC3339 instant
+        #[arg(long,value_parser=roka_oci::client::parse_since)]
+        #[serde(default)]
+        since: Option<std::time::SystemTime>,
+        /// Prefix each line with its UTC ingestion time
+        #[arg(long)]
+        #[serde(default)]
+        timestamps: bool,
     },
     /// Run a command in a live container. Use -it for an interactive shell
     Exec {
@@ -341,6 +349,10 @@ pub struct RunArgs {
     /// Assign a container name
     #[arg(long)]
     pub(crate) name: Option<String>,
+    /// Set a container label, for example dev.roka.domain=api.shop
+    #[arg(short = 'l', long = "label", value_name = "KEY=VALUE")]
+    #[serde(default)]
+    pub(crate) labels: Vec<String>,
     /// Hostname inside the container (use --network-alias for peer DNS)
     #[arg(long)]
     #[serde(default)]
