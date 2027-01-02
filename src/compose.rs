@@ -72,6 +72,10 @@ enum Action {
         /// Wait until running or healthy (implies --detach)
         #[arg(long)]
         wait: bool,
+        /// Share published HTTP services on the LAN with mDNS (attached mode only)
+        #[arg(long, num_args=0..=1, require_equals=true, conflicts_with_all = ["detach", "wait"])]
+        #[serde(skip)]
+        mdns: Option<Option<std::net::Ipv4Addr>>,
         #[arg(long, default_value_t = 120)]
         wait_timeout: u64,
         #[command(flatten)]
@@ -239,6 +243,41 @@ fn discover(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 impl Compose {
+    #[cfg(not(feature = "guest"))]
+    pub(crate) fn mdns_session(&self) -> Result<Option<crate::domain::MdnsConfig>> {
+        let Action::Up {
+            detach, wait, mdns, ..
+        } = &self.action
+        else {
+            return Ok(None);
+        };
+        let Some(ip) = *mdns else {
+            return Ok(None);
+        };
+        if *detach || *wait {
+            return Err("--mdns requires attached mode".into());
+        }
+        let plan = self.plan.as_ref().ok_or("missing Compose plan")?;
+        let mut targets = Vec::new();
+        for service in &plan.services {
+            let container_name = service.request.name.as_deref();
+            let simple = container_name.is_none() && service.replicas == 1;
+            let service_name = service.name.to_ascii_lowercase().replace('_', "-");
+            for index in 1..=service.replicas {
+                let container = container_name
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{}-{}-{}", plan.name, service.name, index));
+                let host = if simple {
+                    service_name.clone()
+                } else {
+                    container.clone()
+                };
+                targets.push((container, host));
+            }
+        }
+        Ok(Some((ip, targets)))
+    }
+
     /// Config is completely local, including when the VM isn't installed.
     pub fn prepare(&mut self) -> Result<bool> {
         let cwd = std::env::current_dir()?;

@@ -74,11 +74,62 @@ fn execute(mut command: Command) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    #[cfg(not(feature = "guest"))]
+    let mdns = mdns_config(&mut command)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(Into::into)
-        .and_then(|rt| rt.block_on(run(command)))
+        .and_then(|rt| {
+            rt.block_on(async move {
+                #[cfg(not(feature = "guest"))]
+                let session = match mdns {
+                    Some((ip, names)) => Some(domain::start_mdns(ip, names).await?),
+                    None => None,
+                };
+                let result = run(command).await;
+                #[cfg(not(feature = "guest"))]
+                if let Some(session) = session {
+                    session.stop().await;
+                    domain::ensure_if_active().await;
+                }
+                result
+            })
+        })
+}
+
+#[cfg(not(feature = "guest"))]
+fn mdns_config(command: &mut Command) -> Result<Option<domain::MdnsConfig>> {
+    match command {
+        Command::Run(args) => {
+            let Some(ip) = args.mdns else {
+                return Ok(None);
+            };
+            if args.detach {
+                return Err("--mdns requires attached mode".into());
+            }
+            if args.name.is_none() {
+                args.name = Some(generated_name()?);
+            }
+            let name = args.name.clone().ok_or("missing container name")?;
+            Ok(Some((ip, vec![(name.clone(), name)])))
+        }
+        Command::Compose(args) => args.mdns_session(),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(not(feature = "guest"))]
+fn generated_name() -> Result<String> {
+    use std::fmt::Write as _;
+    use std::io::Read;
+    let mut bytes = [0u8; 6];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let mut name = String::from("roka-");
+    for byte in bytes {
+        write!(&mut name, "{byte:02x}").unwrap();
+    }
+    Ok(name)
 }
 
 fn finish(result: Result<ExitCode>) -> ExitCode {

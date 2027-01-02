@@ -143,7 +143,7 @@ impl Discovery {
             let Some(host) = port else {
                 if selected.is_some() || labels.contains_key(PORT) {
                     return Err(format!(
-                        "{}: specify one published TCP port as NAME:PORT",
+                        "{}: set the dev.roka.port label to one published TCP port",
                         task.name
                     ));
                 }

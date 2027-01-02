@@ -1,6 +1,12 @@
 use crate::Result;
+#[cfg(not(feature = "guest"))]
+use minato::Lan;
 use minato::{Config, Gateway, Routes};
 use roka_oci::client::TaskSummary;
+#[cfg(not(feature = "guest"))]
+use roka_oci::domains::Selection;
+#[cfg(not(feature = "guest"))]
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -15,6 +21,9 @@ const HTTP_PORT: u16 = 8088;
 const POLL: Duration = Duration::from_millis(500);
 const START_GRACE: Duration = Duration::from_secs(5);
 const IDLE_GRACE: Duration = Duration::from_secs(1);
+
+#[cfg(not(feature = "guest"))]
+pub(crate) type MdnsConfig = (Option<Ipv4Addr>, Vec<(String, String)>);
 
 #[derive(clap::Args)]
 pub(crate) struct Portless {
@@ -281,7 +290,7 @@ async fn run_auto(
         }
         match discovery.routes(&tasks, &[]).await {
             Ok(targets) => {
-                if let Err(error) = update(&routes, targets, &suffix) {
+                if let Err(error) = update(&routes, targets, &suffix, None) {
                     result = Err(error);
                     break;
                 }
@@ -314,6 +323,117 @@ async fn run_auto(
     result
 }
 
+#[cfg(not(feature = "guest"))]
+pub(crate) struct MdnsSession {
+    server: tokio::task::JoinHandle<()>,
+    watcher: tokio::task::JoinHandle<()>,
+    lock: File,
+}
+
+#[cfg(not(feature = "guest"))]
+impl MdnsSession {
+    pub(crate) async fn stop(self) {
+        self.watcher.abort();
+        self.server.abort();
+        let _ = self.watcher.await;
+        let _ = self.server.await;
+        let _ = self.lock.set_len(0);
+    }
+}
+
+#[cfg(not(feature = "guest"))]
+pub(crate) async fn start_mdns(
+    ip: Option<Ipv4Addr>,
+    targets: Vec<(String, String)>,
+) -> Result<MdnsSession> {
+    let ip = match ip {
+        Some(ip) => ip,
+        None => lan_address()?,
+    };
+    stop_auto()?;
+    let lock = acquire_lock()?.ok_or("portless gateway is already running")?;
+    write_pid(&lock)?;
+    let mut config = auto_config();
+    config.lan = Some(Lan::new(ip));
+    let secure = config.https.is_some();
+    let gateway = Gateway::bind(config).await?;
+    let suffix = if secure {
+        ".test".to_string()
+    } else {
+        format!(".localhost:{}", gateway.http_addr()?.port())
+    };
+    let lan_port = gateway.lan_https_addr().map(|addr| addr.port());
+    if let Some(cert) = gateway.certificate() {
+        eprintln!(
+            "Scan to install the CA certificate on your device:\n{}\n",
+            cert.qr_code()?
+        );
+    }
+    let routes = gateway.routes();
+    let server = tokio::spawn(async move {
+        let _ = gateway.serve().await;
+    });
+    let selections: Vec<Selection> = targets
+        .iter()
+        .map(|(container, _)| Selection {
+            name: container.clone(),
+            target: None,
+        })
+        .collect();
+    let host_names: BTreeMap<String, String> = targets
+        .into_iter()
+        .map(|(container, host)| (mdns_name(&container), mdns_name(&host)))
+        .collect();
+    let watcher = tokio::spawn(async move {
+        let mut discovery = Discovery::default();
+        loop {
+            let tasks = running().await.unwrap_or_default();
+            match discovery.routes(&tasks, &selections).await {
+                Ok(routes_found) => {
+                    let mut mapped = BTreeMap::new();
+                    for (container, port) in routes_found {
+                        let host = host_names.get(&container).cloned().unwrap_or(container);
+                        if mapped.insert(host.clone(), port).is_some() {
+                            eprintln!("roka: multiple containers map to {host}.local");
+                            return;
+                        }
+                    }
+                    if let Err(error) = update(&routes, mapped, &suffix, lan_port) {
+                        eprintln!("roka: {error}");
+                        return;
+                    }
+                }
+                Err(error) => {
+                    eprintln!("roka: {error}");
+                    return;
+                }
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    });
+    Ok(MdnsSession {
+        server,
+        watcher,
+        lock,
+    })
+}
+
+#[cfg(not(feature = "guest"))]
+fn mdns_name(value: &str) -> String {
+    value.to_ascii_lowercase().replace('_', "-")
+}
+
+#[cfg(not(feature = "guest"))]
+fn lan_address() -> Result<Ipv4Addr> {
+    // Ask the OS which interface it would use. No packet is sent.
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    socket.connect((Ipv4Addr::new(1, 1, 1, 1), 53))?;
+    match socket.local_addr()?.ip() {
+        IpAddr::V4(ip) if ip.is_private() || ip.is_link_local() => Ok(ip),
+        _ => Err("specify a private interface with --mdns=IP".into()),
+    }
+}
+
 async fn running() -> Result<Vec<TaskSummary>> {
     #[cfg(target_os = "macos")]
     return crate::machine::host::running().await;
@@ -321,7 +441,12 @@ async fn running() -> Result<Vec<TaskSummary>> {
     Ok(roka_oci::client::ps(false).await?)
 }
 
-fn update(routes: &Routes, targets: BTreeMap<String, u16>, suffix: &str) -> Result<()> {
+fn update(
+    routes: &Routes,
+    targets: BTreeMap<String, u16>,
+    suffix: &str,
+    lan: Option<u16>,
+) -> Result<()> {
     let current = routes.list();
     for (name, old) in &current {
         if targets.get(name) != Some(&old.port) {
@@ -329,12 +454,25 @@ fn update(routes: &Routes, targets: BTreeMap<String, u16>, suffix: &str) -> Resu
         }
     }
     for (name, port) in targets {
-        if current.get(&name).is_some_and(|r| r.port == port) {
+        if let Some(route) = current.get(&name)
+            && route.port == port
+        {
+            if let Some(tls) = lan
+                && !route.shared
+            {
+                routes.share(&name)?;
+                eprintln!("Container is running at https://{name}.local:{tls}");
+            }
             continue;
         }
         routes.add(&name, port)?;
-        let scheme = if suffix == ".test" { "https" } else { "http" };
-        println!("{scheme}://{name}{suffix} -> 127.0.0.1:{port}");
+        if let Some(tls) = lan {
+            routes.share(&name)?;
+            eprintln!("Container is running at https://{name}.local:{tls}");
+        } else {
+            let scheme = if suffix == ".test" { "https" } else { "http" };
+            eprintln!("{scheme}://{name}{suffix} -> 127.0.0.1:{port}");
+        }
     }
     Ok(())
 }
@@ -360,6 +498,11 @@ mod tests {
         assert!(crate::Cli::try_parse_from(["roka", "portless", "serve"]).is_err());
         assert!(crate::Cli::try_parse_from(["roka", "portless", "--mdns"]).is_err());
         assert!(crate::Cli::try_parse_from(["roka", "portless", "--remove"]).is_err());
+        assert!(crate::Cli::try_parse_from(["roka", "run", "--mdns", "img"]).is_ok());
+        assert!(crate::Cli::try_parse_from(["roka", "run", "--mdns=192.168.1.2", "img"]).is_ok());
+        assert!(crate::Cli::try_parse_from(["roka", "run", "--mdns", "-d", "img"]).is_err());
+        assert!(crate::Cli::try_parse_from(["roka", "compose", "up", "--mdns"]).is_ok());
+        assert!(crate::Cli::try_parse_from(["roka", "compose", "up", "--mdns", "-d"]).is_err());
     }
 
     #[test]
@@ -423,6 +566,7 @@ mod tests {
                 &routes,
                 BTreeMap::from([("roka".into(), port)]),
                 ".localhost:8088",
+                None,
             )
         };
         set(port)?;
@@ -450,7 +594,7 @@ mod tests {
         .await?;
         set(1234)?;
         assert_eq!(routes.list()["roka"].port, 1234);
-        update(&routes, BTreeMap::new(), ".localhost:8088")?;
+        update(&routes, BTreeMap::new(), ".localhost:8088", None)?;
         assert!(routes.list().is_empty());
         server.abort();
         assert!(!tmp.path().join("unused").exists());

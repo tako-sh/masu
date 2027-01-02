@@ -331,6 +331,10 @@ pub struct RunArgs {
     /// Leave the container running in the background
     #[arg(short, long)]
     pub(crate) detach: bool,
+    /// Share published HTTP ports on the LAN with mDNS (attached mode only)
+    #[arg(long, num_args=0..=1, require_equals=true, conflicts_with = "detach")]
+    #[serde(skip)]
+    pub(crate) mdns: Option<Option<std::net::Ipv4Addr>>,
     /// Remove the container after it exits
     #[arg(long, conflicts_with = "detach")]
     pub(crate) rm: bool,
