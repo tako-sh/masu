@@ -36,9 +36,12 @@ fn main() -> ExitCode {
     if let Some(result) = machine::internal() {
         return finish(result);
     }
+    if let Some(result) = domain::internal() {
+        return finish(result);
+    }
     let cli = Cli::parse();
     finish(match cli.command {
-        Command::Domain(action) => domain::run(action),
+        Command::Portless(args) => domain::run(args),
         Command::Import(args) => args
             .prepare()
             .and_then(|(command, _archive)| execute(command)),
@@ -196,7 +199,7 @@ async fn dispatch(
                 client::save_image(&reference, &mut stdout).await?;
             }
         }
-        Command::Domain(_) => return Err("domain requires a local invocation".into()),
+        Command::Portless(_) => return Err("portless requires a local invocation".into()),
         Command::Import(_) => return Err("import requires a local invocation".into()),
         Command::Load { input, tag } => {
             let tag = tag.as_deref().map(image::tag).transpose()?;
@@ -341,7 +344,11 @@ async fn dispatch(
                 .and_then(|v| v.try_into().ok())
                 .unwrap_or(1));
         }
-        Command::Start { container } => client::start(&id(&container).await?).await?,
+        Command::Start { container } => {
+            client::start(&id(&container).await?).await?;
+            #[cfg(not(feature = "guest"))]
+            domain::ensure_if_active().await;
+        }
         Command::Stop { container, time } => client::stop(&id(&container).await?, time).await?,
         Command::Rm { container } => client::remove_stopped(&id(&container).await?).await?,
     }

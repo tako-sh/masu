@@ -311,6 +311,12 @@ async fn handle(mut stream: UnixStream) -> io::Result<()> {
         }
         Request::Execute(command) => execute(stream, *command).await,
         Request::State => send(&mut stream, &state().await?).await,
+        Request::Tasks => {
+            let tasks: std::result::Result<Vec<_>, String> = roka_oci::client::ps(false)
+                .await
+                .map_err(|error| error.to_string());
+            send(&mut stream, &tasks).await
+        }
         Request::Memory => send(&mut stream, &(memory()?, state().await?.containers)).await,
         Request::Docker => {
             let adapter = timeout(Duration::from_secs(15), docker_socket())

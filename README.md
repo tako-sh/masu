@@ -32,9 +32,9 @@ On [Linux](systemd/README.md#published-ports-and-host-access), publish UDP ports
 
 ## Local domains
 
-Run `roka domain serve` to print local URLs for published web services. The Compose service `api` in project `shop` gets `http://api.shop.localhost:8088`. Select a container and its internal port with `roka domain serve web:80`. Add `--mdns` to share named containers on the LAN at `https://web.local:8443` and show the certificate QR code.
+Published web containers are routed automatically at `http://<container>.localhost:8088` while using the CLI or Docker adapter. The Compose service `api` in project `shop` gets `http://api.shop.localhost:8088`. Roka recognizes common published web ports and tries HTTP HEAD on other candidates. The gateway stops when no published containers remain. Rust libraries (`roka-oci` and `roka-compose`) do not start the gateway by default.
 
-For `https://web.test`, stop the gateway, run `roka domain setup` once (uses sudo), then restart it. This installs a local CA, a `.test` resolver and port forwarding. Use `--dry-run` to preview or `--remove` to uninstall.
+Run `roka portless` once (uses sudo) to install trusted `https://<container>.test` HTTPS, DNS and port forwarding; the automatic gateway then uses `.test`. `--dry-run` previews the script and `--uninstall` removes it. Use the `dev.roka.port` and `dev.roka.domain` labels to pin a port, skip discovery, or add names.
 
 ## Embed in Rust
 
@@ -82,33 +82,44 @@ Tables show medians. Lower is better.
 
 ### Linux
 
-Warm startup, `run --rm` and `exec` in milliseconds across 72 samples per engine on three GitHub-hosted Ubuntu VMs.
+Warm startup, `run --rm` and `exec` are measured in milliseconds across 72 samples per engine on three GitHub-hosted Ubuntu VMs. HTTP readiness, parallel runs, throughput, storage and container density are measured in the same run.
 
 | Measurement | Roka | Podman | Docker |
 | --- | ---: | ---: | ---: |
-| Startup (ms) | 6.3 | 88.3 | 143.6 |
-| `run --rm` (ms) | 11.5 | 119.2 | 239.3 |
-| `exec` (ms) | 4.2 | 109.1 | 46.4 |
+| Startup (ms) | 6.8 | 85.8 | 139.8 |
+| `run --rm` (ms) | 8.6 | 110.5 | 216.0 |
+| `exec` (ms) | 4.7 | 102.4 | 50.9 |
+| HTTP ready (ms) | 8.5 | 91.1 | 163.9 |
+| Four parallel runs (ms) | 18.9 | 276.0 | 463.5 |
+| 200 MiB stdout (ms) | 751.1 | 1,193.9 | 8,941.5 |
+| Start 20 containers (ms) | 128.2 | 1,868.0 | 2,923.4 |
 
 Build time in milliseconds. The first two builds copy and checksum a 4 MiB file. The third copies 8,192 small files and runs five filesystem steps with the build cache disabled.
 
 | Measurement | Roka | Podman | Docker |
 | --- | ---: | ---: | ---: |
-| Cached build (ms) | 17.2 | 373.6 | 227.7 |
-| Uncached build (ms) | 78.7 | 734.9 | 688.0 |
-| 8,192-file build, uncached (ms) | 852.9 | 3,807.9 | 3,666.1 |
+| Cached build (ms) | 18.2 | 355.7 | 201.8 |
+| Uncached build (ms) | 63.4 | 672.8 | 514.8 |
+| 8,192-file build, uncached (ms) | 793.9 | 3,413.0 | 3,570.9 |
+
+Named-volume storage in milliseconds. Writes use `dd conv=fsync` and can be dominated by host storage writeback latency.
+
+| Measurement | Roka | Podman | Docker |
+| --- | ---: | ---: | ---: |
+| 512 MiB volume write (ms) | 2,035.5 | 2,520.2 | 2,230.7 |
+| 512 MiB volume read (ms) | 41.0 | 146.1 | 257.9 |
 
 Engine memory (PSS) in MiB with 1, 10 and 50 sleeping containers on three VMs per engine. These readings exclude application memory.
 
 | Measurement | Roka | Podman | Docker |
 | --- | ---: | ---: | ---: |
-| Engine PSS, 1 container (MiB) | 8.4 | 17.4 | 145.6 |
-| Engine PSS, 10 containers (MiB) | 8.6 | 164.5 | 186.7 |
-| Engine PSS, 50 containers (MiB) | 9.2 | 815.7 | 341.8 |
+| Engine PSS, 1 container (MiB) | 13.8 | 17.4 | 159.3 |
+| Engine PSS, 10 containers (MiB) | 14.0 | 164.5 | 185.0 |
+| Engine PSS, 50 containers (MiB) | 14.7 | 815.7 | 340.6 |
 
 Roka and Podman ran rootless. Docker ran as root.
 
-[Methodology](benchmarks/README.md#linux) · [GitHub Actions run](https://github.com/tako-sh/roka/actions/runs/52959653057) · [Results at `0a63689`](benchmarks/results/linux-amd64-0a63689.json)
+[Methodology](benchmarks/README.md#linux) · [GitHub Actions run](https://github.com/tako-sh/roka/actions/runs/53230351592) · [Results at `e1e8a66`](benchmarks/results/linux-amd64-e1e8a66.json)
 
 ### macOS
 

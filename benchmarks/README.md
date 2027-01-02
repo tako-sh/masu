@@ -6,22 +6,28 @@ Compare medians within each row. Lower is better. [Linux](#linux) and [macOS](#m
 
 | Measurement | Roka | Podman | Docker |
 | --- | ---: | ---: | ---: |
-| Startup (ms) | 6.3 | 88.3 | 143.6 |
-| `run --rm` (ms) | 11.5 | 119.2 | 239.3 |
-| `exec` (ms) | 4.2 | 109.1 | 46.4 |
-| Cached build (ms) | 17.2 | 373.6 | 227.7 |
-| Uncached build (ms) | 78.7 | 734.9 | 688.0 |
-| 8,192-file build, uncached (ms) | 852.9 | 3,807.9 | 3,666.1 |
-| Engine PSS, 1 container (MiB) | 8.4 | 17.4 | 145.6 |
-| Engine PSS, 10 containers (MiB) | 8.6 | 164.5 | 186.7 |
-| Engine PSS, 50 containers (MiB) | 9.2 | 815.7 | 341.8 |
+| Startup (ms) | 6.8 | 85.8 | 139.8 |
+| `run --rm` (ms) | 8.6 | 110.5 | 216.0 |
+| `exec` (ms) | 4.7 | 102.4 | 50.9 |
+| HTTP ready (ms) | 8.5 | 91.1 | 163.9 |
+| Four parallel runs (ms) | 18.9 | 276.0 | 463.5 |
+| 200 MiB stdout (ms) | 751.1 | 1,193.9 | 8,941.5 |
+| Start 20 containers (ms) | 128.2 | 1,868.0 | 2,923.4 |
+| Cached build (ms) | 18.2 | 355.7 | 201.8 |
+| Uncached build (ms) | 63.4 | 672.8 | 514.8 |
+| 8,192-file build, uncached (ms) | 793.9 | 3,413.0 | 3,570.9 |
+| 512 MiB volume write (ms) | 2,035.5 | 2,520.2 | 2,230.7 |
+| 512 MiB volume read (ms) | 41.0 | 146.1 | 257.9 |
+| Engine PSS, 1 container (MiB) | 13.8 | 17.4 | 159.3 |
+| Engine PSS, 10 containers (MiB) | 14.0 | 164.5 | 185.0 |
+| Engine PSS, 50 containers (MiB) | 14.7 | 815.7 | 340.6 |
 
-The [Linux run at `0a63689`](https://github.com/tako-sh/roka/actions/runs/52959653057) used GitHub-hosted Ubuntu 26.04 x86-64 VMs. Roka and Podman 5.7.0 ran rootless. Docker 29.4.2 ran as root. The runners included both Intel and AMD CPUs. [OrbStack requires a Mac host](https://orbstack.dev/download), so its Linux VM appears under macOS.
+The [Linux run at `e1e8a66`](https://github.com/tako-sh/roka/actions/runs/53230351592) used GitHub-hosted Ubuntu 26.04 x86-64 VMs. Roka and Podman 5.7.0 ran rootless. Docker 29.4.2 ran as root. The runners included both Intel and AMD CPUs. [OrbStack requires a Mac host](https://orbstack.dev/download), so its Linux VM appears under macOS.
 
-- **Startup** measures time from CLI launch to the first clock reading in the container. Each engine ran the same local probe image for 24 measured trials on each of three VMs. `run --rm` includes container removal. `exec` runs the probe in an existing container.
+- **Startup** measures time from CLI launch to the first clock reading in the container. Each engine ran the same local probe image for 24 measured trials on each of three VMs. `run --rm` includes container removal. `exec` runs the probe in an existing container. **HTTP ready** measures a published port becoming reachable; **four parallel runs** and **20-container density** are fixed-workload timings.
 - **Builds** run offline. The cached and uncached tests copy a 4 MiB file and compute its SHA-256 checksum. Each engine ran 30 measured trials per test. The 8,192-file build uses `--no-cache` and five `RUN` steps across nine measured trials per engine. The [benchmark](compare.py) checks each workload’s output.
 - **Memory** sums the proportional set size (PSS) of engine processes, excluding applications. Each engine had three dedicated VMs. The result is the median of the three VM medians, each based on five readings.
-- **Storage** creates a named volume, writes 512 MiB with `dd conv=fsync` and reads it back in fresh `--rm` containers. **Bulk stdout** streams 200 MiB from `busybox head -c ... /dev/zero`; the host counts the bytes. **Density** starts 20 sleeping containers sequentially, verifies they started, then removes them. The saved table above predates these timing-suite measurements; new reports include them automatically in `timing_ms` alongside the existing rows.
+- **Storage** creates a named volume, writes 512 MiB with `dd conv=fsync` and reads it back in fresh `--rm` containers. **Bulk stdout** streams 200 MiB from `busybox head -c ... /dev/zero`; the host counts the bytes. **Density** starts 20 sleeping containers sequentially, verifies they started, then removes them.
 
 ### Refresh the GitHub-hosted Linux results
 
@@ -52,7 +58,7 @@ gh workflow run benchmarks.yml --ref master -f suite=network
 
 `benchmarks/setup.sh` installs `iperf3`; `benchmarks/network.py` pulls the images through each engine, runs one warmup plus three measured trials per metric in randomized engine order, and writes `results/network.jsonl`. The report includes a `network` section with median throughput/request rate per engine.
 
-Review the medians in the job summary. Update the Linux rows above, the run links and the [saved summary](results/linux-amd64-0a63689.json). Keep the full artifact for the per-VM versions and raw samples. The following command saves the summary without those samples.
+Review the medians in the job summary. Update the Linux rows above, the run links and the [saved summary](results/linux-amd64-e1e8a66.json). Keep the full artifact for the per-VM versions and raw samples. The following command saves the summary without those samples.
 
 ```sh
 jq 'del(.machines)' "$report" > "benchmarks/results/linux-amd64-$(jq -r '.commit[:7]' "$report").json"

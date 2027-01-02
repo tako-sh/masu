@@ -1,95 +1,317 @@
 use crate::Result;
-use minato::{Config, Gateway, Lan, Routes};
+use minato::{Config, Gateway, Routes};
 use roka_oci::client::TaskSummary;
 use std::{
     collections::BTreeMap,
-    fs,
-    net::{IpAddr, Ipv4Addr, UdpSocket},
-    process::ExitCode,
-    time::Duration,
+    fs::{self, File, OpenOptions},
+    io,
+    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::{Command as Process, ExitCode, Stdio},
+    time::{Duration, Instant},
 };
 
-#[derive(clap::Subcommand)]
-pub(crate) enum Action {
-    /// Serve HTTP on NAME.localhost (or HTTPS on NAME.test after setup)
-    Serve {
-        /// Local HTTP port (default 8088), overriding any .test setup (0 selects a free port)
-        #[arg(long)]
-        port: Option<u16>,
-        /// Share named containers on the LAN as NAME.local (optionally --mdns=IP)
-        #[arg(long, num_args=0..=1, require_equals=true, requires="containers")]
-        mdns: Option<Option<Ipv4Addr>>,
-        /// Running container names with optional container TCP port. Defaults to common web ports
-        #[arg(value_name = "NAME[:PORT]")]
-        containers: Vec<Selection>,
-    },
-    /// Install trusted .test HTTPS, DNS and port forwarding on this host (uses sudo)
-    Setup {
-        /// Undo this user's setup
-        #[arg(long)]
-        remove: bool,
-        /// Print the platform setup script without making changes
-        #[arg(long)]
-        dry_run: bool,
-    },
+const HTTP_PORT: u16 = 8088;
+const POLL: Duration = Duration::from_millis(500);
+const START_GRACE: Duration = Duration::from_secs(5);
+const IDLE_GRACE: Duration = Duration::from_secs(1);
+
+#[derive(clap::Args)]
+pub(crate) struct Portless {
+    /// Remove this user's setup
+    #[arg(long)]
+    uninstall: bool,
+    /// Print the platform setup script without making changes
+    #[arg(long)]
+    dry_run: bool,
 }
 
-use roka_oci::domains::{Discovery, Selection};
+use roka_oci::domains::Discovery;
 
-pub(crate) fn run(action: Action) -> Result<ExitCode> {
+fn base_config() -> Config {
     let mut config = Config::new("roka", roka_oci::data_dir().join("domains"));
-    config.http_port = 8088;
-    let enabled = config.directory.join("https");
-    match action {
-        Action::Setup { remove, dry_run } => {
-            use minato::setup::Action::{Install, Remove};
-            let setup = if remove { Remove } else { Install };
-            if dry_run {
-                print!("{}", setup.script(&config)?);
-            } else {
-                setup.apply(&config)?;
-                if remove {
-                    if enabled.try_exists()? {
-                        fs::remove_file(enabled)?;
-                    }
-                } else {
-                    fs::write(enabled, [])?;
-                }
-            }
+    config.http_port = HTTP_PORT;
+    config
+}
+
+fn auto_config() -> Config {
+    let mut config = base_config();
+    if config.directory.join("https").try_exists().unwrap_or(false) {
+        config = config.with_test_domains();
+    }
+    config
+}
+
+pub(crate) fn internal() -> Option<Result<ExitCode>> {
+    if cfg!(feature = "guest") || std::env::args_os().nth(1)?.to_str() != Some("__portless-auto") {
+        return None;
+    }
+    Some((|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(auto())?;
+        Ok(ExitCode::SUCCESS)
+    })())
+}
+
+pub(crate) fn run(args: Portless) -> Result<ExitCode> {
+    let base = base_config();
+    let enabled = base.directory.join("https");
+    use minato::setup::Action::{Install, Remove};
+    let setup = if args.uninstall { Remove } else { Install };
+    if args.dry_run {
+        print!("{}", setup.script(&base)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    stop_auto()?;
+    setup.apply(&base)?;
+    if args.uninstall {
+        if enabled.try_exists()? {
+            fs::remove_file(enabled)?;
         }
-        Action::Serve {
-            port,
-            mdns,
-            containers,
-        } => {
-            if let Some(port) = port {
-                config.http_port = port;
-            } else if enabled.try_exists()? {
-                config = config.with_test_domains();
-            }
-            if let Some(ip) = mdns {
-                config.lan = Some(Lan::new(match ip {
-                    Some(ip) => ip,
-                    None => lan_address()?,
-                }));
-            }
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(serve(config, containers))?;
-        }
+    } else {
+        fs::write(enabled, [])?;
+    }
+    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        runtime.block_on(ensure_if_active());
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn lan_address() -> Result<Ipv4Addr> {
-    // Ask the OS which interface it would use. No packet is sent.
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-    socket.connect((Ipv4Addr::new(1, 1, 1, 1), 53))?;
-    match socket.local_addr()?.ip() {
-        IpAddr::V4(ip) if ip.is_private() || ip.is_link_local() => Ok(ip),
-        _ => Err("specify a private interface with --mdns=IP".into()),
+fn domains_dir() -> Result<PathBuf> {
+    let dir = roka_oci::data_dir().join("domains");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let meta = fs::symlink_metadata(&dir)?;
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err("invalid portless state directory".into());
     }
+    Ok(dir)
+}
+
+fn lock_file(dir: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join("gateway.lock"))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other("invalid portless lock file"));
+    }
+    Ok(file)
+}
+
+fn try_lock(file: &File) -> Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+fn acquire_lock() -> Result<Option<File>> {
+    let dir = domains_dir()?;
+    let file = lock_file(&dir)?;
+    Ok(try_lock(&file)?.then_some(file))
+}
+
+fn write_pid(file: &File) -> io::Result<()> {
+    file.set_len(0)?;
+    file.write_all_at(format!("{}\n", std::process::id()).as_bytes(), 0)
+}
+
+fn read_pid(file: &File) -> io::Result<Option<i32>> {
+    let mut buf = [0u8; 32];
+    let mut len = 0;
+    while len < buf.len() {
+        let n = file.read_at(&mut buf[len..], len as u64)?;
+        if n == 0 {
+            break;
+        }
+        len += n;
+    }
+    Ok(String::from_utf8_lossy(&buf[..len])
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|pid| *pid > 1))
+}
+
+pub(crate) fn ensure_auto() -> Result<()> {
+    let dir = domains_dir()?;
+    let file = lock_file(&dir)?;
+    let free = try_lock(&file)?;
+    drop(file);
+    if !free {
+        return Ok(());
+    }
+    let mut command = Process::new(std::env::current_exe()?);
+    command
+        .arg("__portless-auto")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    use std::os::unix::process::CommandExt;
+    // SAFETY: pre_exec runs after fork before exec and only calls setsid.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    let _ = std::thread::Builder::new()
+        .name("portless-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
+pub(crate) async fn ensure_if_active() {
+    if running()
+        .await
+        .is_ok_and(|tasks| tasks.iter().any(|task| !task.ports.is_empty()))
+    {
+        let _ = ensure_auto();
+    }
+}
+
+fn stop_auto() -> Result<()> {
+    let dir = domains_dir()?;
+    let file = lock_file(&dir)?;
+    if try_lock(&file)? {
+        let _ = file.set_len(0);
+        return Ok(());
+    }
+    let mut deadline = Instant::now() + Duration::from_secs(2);
+    let pid = loop {
+        if let Some(pid) = read_pid(&file)? {
+            break pid;
+        }
+        if Instant::now() >= deadline {
+            return Err("invalid portless gateway pid".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // SAFETY: the private lock file records the live lock holder's pid.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if try_lock(&file)? {
+            let _ = file.set_len(0);
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("could not stop portless gateway".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+async fn auto() -> Result<()> {
+    let Some(lock) = acquire_lock()? else {
+        return Ok(());
+    };
+    write_pid(&lock)?;
+    let started = Instant::now();
+    let mut seen = false;
+    let mut config = auto_config();
+    loop {
+        let secure = config.https.is_some();
+        match Gateway::bind(config).await {
+            Ok(gateway) => {
+                let suffix = if secure {
+                    ".test".to_string()
+                } else {
+                    format!(".localhost:{}", gateway.http_addr()?.port())
+                };
+                return run_auto(lock, gateway, suffix, started, seen).await;
+            }
+            Err(_) => {
+                let tasks = running().await.unwrap_or_default();
+                let active = tasks.iter().any(|task| !task.ports.is_empty());
+                if active {
+                    seen = true;
+                }
+                if (seen && !active) || (!seen && started.elapsed() >= START_GRACE) {
+                    let _ = lock.set_len(0);
+                    return Ok(());
+                }
+                tokio::time::sleep(POLL).await;
+                config = auto_config();
+            }
+        }
+    }
+}
+
+async fn run_auto(
+    lock: File,
+    gateway: Gateway,
+    suffix: String,
+    started: Instant,
+    mut seen: bool,
+) -> Result<()> {
+    let routes = gateway.routes();
+    let mut server = tokio::spawn(gateway.serve());
+    let mut discovery = Discovery::default();
+    let mut idle_since = None;
+    let mut result = Ok(());
+    loop {
+        let tasks = running().await.unwrap_or_default();
+        let active = tasks.iter().any(|task| !task.ports.is_empty());
+        if active {
+            seen = true;
+            idle_since = None;
+        } else if seen && idle_since.is_none() {
+            idle_since = Some(Instant::now());
+        }
+        match discovery.routes(&tasks, &[]).await {
+            Ok(targets) => {
+                if let Err(error) = update(&routes, targets, &suffix) {
+                    result = Err(error);
+                    break;
+                }
+            }
+            Err(error) => {
+                result = Err(error.into());
+                break;
+            }
+        }
+        if !active {
+            if !seen && started.elapsed() >= START_GRACE {
+                break;
+            }
+            if idle_since.is_some_and(|since| since.elapsed() >= IDLE_GRACE) {
+                break;
+            }
+        }
+        tokio::select! {
+            joined = &mut server => {
+                if let Ok(Err(error)) = joined {
+                    result = Err(error.into());
+                }
+                break;
+            }
+            _ = tokio::time::sleep(POLL) => {}
+        }
+    }
+    server.abort();
+    let _ = lock.set_len(0);
+    result
 }
 
 async fn running() -> Result<Vec<TaskSummary>> {
@@ -99,12 +321,7 @@ async fn running() -> Result<Vec<TaskSummary>> {
     Ok(roka_oci::client::ps(false).await?)
 }
 
-fn update(
-    routes: &Routes,
-    targets: BTreeMap<String, u16>,
-    suffix: &str,
-    lan: Option<u16>,
-) -> Result<()> {
+fn update(routes: &Routes, targets: BTreeMap<String, u16>, suffix: &str) -> Result<()> {
     let current = routes.list();
     for (name, old) in &current {
         if targets.get(name) != Some(&old.port) {
@@ -118,73 +335,8 @@ fn update(
         routes.add(&name, port)?;
         let scheme = if suffix == ".test" { "https" } else { "http" };
         println!("{scheme}://{name}{suffix} -> 127.0.0.1:{port}");
-        if let Some(tls) = lan {
-            routes.share(&name)?;
-            println!("https://{name}.local:{tls}");
-        }
     }
     Ok(())
-}
-
-async fn serve(config: Config, selection: Vec<Selection>) -> Result<()> {
-    let secure = config.https.is_some();
-    let gateway = Gateway::bind(config).await?;
-    let suffix = if secure {
-        ".test".to_string()
-    } else {
-        format!(".localhost:{}", gateway.http_addr()?.port())
-    };
-    let routes = gateway.routes();
-    let lan = gateway.lan_https_addr().map(|addr| addr.port());
-    let tasks = running().await?;
-    let mut seen = std::collections::BTreeSet::new();
-    for item in &selection {
-        if !seen.insert(&item.name) {
-            return Err(format!("select only one port per container: {}", item.name).into());
-        }
-        if !tasks.iter().any(|task| task.name == item.name) {
-            return Err(format!("no running container named {}", item.name).into());
-        }
-    }
-    let mut discovery = Discovery::default();
-    let targets = discovery.routes(&tasks, &selection).await?;
-    update(&routes, targets, &suffix, lan)?;
-    if let Some(cert) = gateway.certificate() {
-        println!(
-            "{}\nLAN CA {}\nVerify SHA-256 {}",
-            cert.qr_code()?,
-            cert.url(),
-            cert.fingerprint()
-        );
-    }
-    if routes.list().is_empty() {
-        eprintln!("Waiting for containers with published web ports…");
-    }
-    tokio::select! {
-        result = gateway.serve() => result?,
-        result = watch(&routes, &selection, &suffix, lan, discovery) => result?,
-        result = tokio::signal::ctrl_c() => result?,
-    }
-    Ok(())
-}
-
-async fn watch(
-    routes: &Routes,
-    selection: &[Selection],
-    suffix: &str,
-    lan: Option<u16>,
-    mut discovery: Discovery,
-) -> Result<()> {
-    loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let tasks = tokio::time::timeout(Duration::from_secs(5), running()).await??;
-        update(
-            routes,
-            discovery.routes(&tasks, selection).await?,
-            suffix,
-            lan,
-        )?;
-    }
 }
 
 #[cfg(test)]
@@ -201,15 +353,27 @@ mod tests {
     }
 
     #[test]
-    fn sharing_requires_explicit_names() {
-        let parse = |args: &[&str]| {
-            crate::Cli::try_parse_from(["roka", "domain", "serve"].iter().chain(args))
-        };
-        assert!(parse(&[]).is_ok());
-        assert!(parse(&["--mdns"]).is_err());
-        assert!(parse(&["--mdns", "web"]).is_ok());
-        assert!(parse(&["--mdns=192.168.1.2", "web:80"]).is_ok());
-        assert!(parse(&["web:0"]).is_err());
+    fn portless_installs_and_uninstalls() {
+        assert!(crate::Cli::try_parse_from(["roka", "portless"]).is_ok());
+        assert!(crate::Cli::try_parse_from(["roka", "portless", "--dry-run"]).is_ok());
+        assert!(crate::Cli::try_parse_from(["roka", "portless", "--uninstall"]).is_ok());
+        assert!(crate::Cli::try_parse_from(["roka", "portless", "serve"]).is_err());
+        assert!(crate::Cli::try_parse_from(["roka", "portless", "--mdns"]).is_err());
+        assert!(crate::Cli::try_parse_from(["roka", "portless", "--remove"]).is_err());
+    }
+
+    #[test]
+    fn gateway_lock_holds_owner_pid_until_released() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = lock_file(tmp.path()).unwrap();
+        assert!(try_lock(&file).unwrap());
+        write_pid(&file).unwrap();
+        assert_eq!(read_pid(&file).unwrap(), Some(std::process::id() as i32));
+        let second = lock_file(tmp.path()).unwrap();
+        assert!(!try_lock(&second).unwrap());
+        drop(file);
+        assert!(try_lock(&second).unwrap());
+        assert_eq!(read_pid(&second).unwrap(), Some(std::process::id() as i32));
     }
 
     #[tokio::test]
@@ -244,25 +408,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mdns_certificate_provides_terminal_and_svg_codes() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let mut config = Config::new("roka", tmp.path().join("domains"));
-        config.http_port = 0;
-        let mut lan = Lan::new(Ipv4Addr::LOCALHOST);
-        lan.http_port = 0;
-        lan.https_port = 0;
-        config.lan = Some(lan);
-        let gateway = Gateway::bind(config).await?;
-        let cert = gateway.certificate().unwrap();
-        assert!(cert.url().ends_with("/ca.crt"));
-        assert!(cert.qr_code()?.lines().count() > 1);
-        let bytes = cert.qr_svg()?.into_bytes();
-        assert!(bytes.windows(4).any(|b| b == b"<svg"));
-        assert!(gateway.routes().list().is_empty());
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn localhost_forwards_http_and_tracks_changes_without_installation() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut config = Config::new("roka", tmp.path().join("unused"));
@@ -278,7 +423,6 @@ mod tests {
                 &routes,
                 BTreeMap::from([("roka".into(), port)]),
                 ".localhost:8088",
-                None,
             )
         };
         set(port)?;
@@ -306,7 +450,7 @@ mod tests {
         .await?;
         set(1234)?;
         assert_eq!(routes.list()["roka"].port, 1234);
-        update(&routes, BTreeMap::new(), ".localhost:8088", None)?;
+        update(&routes, BTreeMap::new(), ".localhost:8088")?;
         assert!(routes.list().is_empty());
         server.abort();
         assert!(!tmp.path().join("unused").exists());

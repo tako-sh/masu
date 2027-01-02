@@ -4,4 +4,5 @@ Requires=roka-runtime.service
 After=roka-runtime.service
 
 [Service]
+Environment=ROKA_DISABLE_PORTLESS_AUTO=1
 ExecStart=/usr/local/bin/roka-docker serve

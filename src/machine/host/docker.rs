@@ -122,6 +122,9 @@ pub(super) async fn serve(mut owner: UnixStream, ports: Arc<Mutex<Ports>>) {
             Some(_) = peers.join_next(), if !peers.is_empty() => {}
         }
         let warning = refresh(&ports, state()).await.err().map(|e| e.to_string());
+        if !ports.lock().await.active.is_empty() {
+            let _ = crate::domain::ensure_auto();
+        }
         if warning != previous
             && let Some(message) = &warning
             && send(&mut owner, message).await.is_err()

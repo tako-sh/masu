@@ -128,6 +128,11 @@ pub async fn run(
         None => default_name()?,
     };
     let mut service = Service::new(&args.image, Some(&name));
+    #[cfg(not(feature = "guest"))]
+    let published = args
+        .publish
+        .iter()
+        .any(|publication| publication.2.is_tcp());
     for crate::cli::Publication(host, target, protocol) in args.publish {
         let ports = if protocol.is_tcp() {
             &mut service.ports
@@ -202,6 +207,10 @@ pub async fn run(
     else {
         return Ok(130);
     };
+    #[cfg(not(feature = "guest"))]
+    if published {
+        let _ = crate::domain::ensure_auto();
+    }
     if args.detach {
         stdout.write_all(format!("{id}\n").as_bytes()).await?;
         stdout.flush().await?;

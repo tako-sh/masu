@@ -55,10 +55,9 @@ pub(crate) enum Command {
         #[serde(skip)]
         output: Option<PathBuf>,
     },
-    /// Serve published web ports on local development domains
-    #[command(subcommand)]
+    /// Install or remove trusted local .test HTTPS domains
     #[serde(skip)]
-    Domain(crate::domain::Action),
+    Portless(crate::domain::Portless),
     /// Import from a local Docker Desktop or OrbStack context using the Docker CLI
     #[serde(skip)]
     Import(crate::import::Import),

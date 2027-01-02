@@ -78,6 +78,10 @@ pub(crate) async fn run(
                     .await?;
             }
             let tasks = result?;
+            #[cfg(not(feature = "guest"))]
+            if tasks.iter().any(|task| !task.ports.is_empty()) {
+                let _ = crate::domain::ensure_auto();
+            }
             for task in &tasks {
                 stderr
                     .write_all(
@@ -103,9 +107,17 @@ pub(crate) async fn run(
             })
             .await?
         }
-        Action::Start { .. } => plan.start().await?,
+        Action::Start { .. } => {
+            plan.start().await?;
+            #[cfg(not(feature = "guest"))]
+            crate::domain::ensure_if_active().await;
+        }
         Action::Stop { timeout, .. } => plan.stop(timeout.map(Duration::from_secs)).await?,
-        Action::Restart { timeout, .. } => plan.restart(timeout.map(Duration::from_secs)).await?,
+        Action::Restart { timeout, .. } => {
+            plan.restart(timeout.map(Duration::from_secs)).await?;
+            #[cfg(not(feature = "guest"))]
+            crate::domain::ensure_if_active().await;
+        }
         Action::Ps {
             all, quiet, format, ..
         } => {

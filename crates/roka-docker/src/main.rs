@@ -19,6 +19,50 @@ use std::{
 };
 use tokio::{net::UnixListener, sync::Semaphore};
 
+#[cfg(not(feature = "guest"))]
+fn spawn_portless_helper() -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let lock_path = roka_oci::data_dir().join("domains").join("gateway.lock");
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    {
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    let program = std::env::current_exe()
+        .ok()
+        .map(|path| path.with_file_name("roka"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("roka"));
+    let mut command = std::process::Command::new(program);
+    command
+        .arg("__portless-auto")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: pre_exec runs after fork before exec and only calls setsid.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    let _ = std::thread::Builder::new()
+        .name("portless-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
 fn bind(path: &Path, uid: u32) -> io::Result<(File, UnixListener)> {
     let dir = path.parent().unwrap();
     let metadata = fs::symlink_metadata(dir)?;
@@ -57,6 +101,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("usage: roka-docker serve | socket".into()),
     }
     roka_oci::client::check_runtime().await?;
+    #[cfg(not(feature = "guest"))]
+    if std::env::var_os("ROKA_DISABLE_PORTLESS_AUTO").is_none() {
+        tokio::spawn(async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if let Ok(tasks) = roka_oci::client::ps(false).await
+                    && tasks.iter().any(|task| !task.ports.is_empty())
+                {
+                    let _ = spawn_portless_helper();
+                }
+            }
+        });
+    }
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let (_lock, listener) = bind(&path, uid)?;

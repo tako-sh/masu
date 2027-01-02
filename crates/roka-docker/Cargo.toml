@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+guest = []
+
 [dependencies]
 roka-oci.workspace = true
 roka-builder.workspace = true

@@ -306,21 +306,27 @@ pub(crate) async fn run(mut cmd: Command) -> crate::Result<ExitCode> {
 
 #[cfg(target_os = "macos")]
 pub(crate) async fn running() -> crate::Result<Vec<roka_oci::client::TaskSummary>> {
-    let mut stream = connect(&directory()?).await?;
-    stream.write_u8(SUBMIT).await?;
-    send(
-        &mut stream,
-        &Command::Ps {
-            all: false,
-            json: true,
-        },
-    )
-    .await?;
-    let mut output = Vec::new();
-    if display(&mut stream, &mut output, &mut tokio::io::stderr()).await? != ExitCode::SUCCESS {
-        return Err("could not list containers in the VM".into());
+    let dir = directory()?;
+    let task = async {
+        let mut transport = channel_at(&dir, ()).await?;
+        send(&mut transport.stream, &Request::Tasks).await?;
+        receive::<Result<Vec<roka_oci::client::TaskSummary>, String>>(&mut transport.stream)
+            .await?
+            .map_err(Error::other)
+    };
+    match timeout(Duration::from_secs(5), task).await {
+        Ok(Ok(tasks)) => Ok(tasks),
+        Ok(Err(error))
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(Vec::new())
+        }
+        Ok(Err(error)) => Err(error.into()),
+        Err(_) => Err(Error::other("timed out listing running containers").into()),
     }
-    Ok(serde_json::from_slice(&output)?)
 }
 
 async fn display(
@@ -416,10 +422,14 @@ async fn accept_channel(lease: UnixStream) -> io::Result<Channel> {
     })
 }
 
-async fn channel(request: impl Serialize) -> io::Result<Channel> {
-    let mut lease = UnixStream::connect("vz.sock").await?;
+async fn channel_at(dir: &Path, request: impl Serialize) -> io::Result<Channel> {
+    let mut lease = UnixStream::connect(dir.join("vz.sock")).await?;
     send(&mut lease, &request).await?;
     accept_channel(lease).await
+}
+
+async fn channel(request: impl Serialize) -> io::Result<Channel> {
+    channel_at(Path::new("."), request).await
 }
 
 async fn host_access(client: &mut UnixStream) -> io::Result<()> {
@@ -812,10 +822,16 @@ async fn submit(client: &mut UnixStream, ports: &Mutex<Ports>) -> io::Result<()>
         Command::Run(args) => args.publish.iter().map(|p| p.0).collect(),
         _ => vec![],
     };
+    let tcp_published =
+        matches!(&cmd, Command::Run(args) if args.publish.iter().any(|p| p.2.is_tcp()));
     let refresh = changes_ports(&cmd);
     let compose = matches!(cmd, Command::Compose(_));
+    let start_domains = matches!(&cmd, Command::Start { .. });
     if !published.is_empty() {
         ports.lock().await.reserve(&published, state()).await?;
+    }
+    if tcp_published {
+        let _ = crate::domain::ensure_auto();
     }
     let result: io::Result<Vec<u8>> = async {
         send(&mut guest.stream, &Request::Execute(Box::new(cmd))).await?;
@@ -884,7 +900,13 @@ async fn submit(client: &mut UnixStream, ports: &Mutex<Ports>) -> io::Result<()>
             if compose {
                 ports.publish_compose(&status).await?;
             }
+            if !status.ports.is_empty() {
+                let _ = crate::domain::ensure_auto();
+            }
         }
+    }
+    if start_domains && result.is_ok() {
+        crate::domain::ensure_if_active().await;
     }
     frame(client, EXIT, &result?).await
 }

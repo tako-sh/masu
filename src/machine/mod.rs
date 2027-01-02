@@ -32,6 +32,7 @@ pub(crate) enum Action {
 enum Request {
     Execute(Box<Command>),
     State,
+    Tasks,
     Memory,
     Reclaim,
     Docker,
