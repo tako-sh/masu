@@ -149,8 +149,14 @@ def volume_run(cli, mode):
     elapsed = clock() - start
     if result.returncode:
         raise RuntimeError(f"{cli} {mode} failed: {result.stderr.decode('utf-8', 'replace')[:500]}")
-    match = re.search(rb"(\d+) bytes", result.stderr + result.stdout)
-    if not match or int(match.group(1)) != STORAGE_BYTES:
+    output = result.stderr + result.stdout
+    match = re.search(rb"(\d+) bytes", output)
+    if match:
+        valid = int(match.group(1)) == STORAGE_BYTES
+    else:
+        records = re.search(rb"(\d+)\+\d+ records out", output)
+        valid = bool(records and int(records.group(1)) == STORAGE_MIB)
+    if not valid:
         raise ValueError(f"Unexpected {mode} result from {cli}: {result.stderr[:300]!r}")
     return {mode: elapsed}
 

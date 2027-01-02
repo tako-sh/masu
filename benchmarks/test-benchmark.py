@@ -68,6 +68,13 @@ class VolumeTest(unittest.TestCase):
         with patch.object(compare.subprocess, "run", return_value=bad), \
                 self.assertRaises(ValueError):
             compare.volume_run("roka", "volume-write")
+        records = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"512+0 records in\n512+0 records out\n")
+        with patch.object(compare.subprocess, "run", return_value=records):
+            self.assertIn("volume-write", compare.volume_run("roka", "volume-write"))
+        short = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"511+0 records out\n")
+        with patch.object(compare.subprocess, "run", return_value=short), \
+                self.assertRaises(ValueError):
+            compare.volume_run("roka", "volume-write")
         failed = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"failed")
         with patch.object(compare.subprocess, "run", return_value=failed), \
                 self.assertRaisesRegex(RuntimeError, "volume-write failed"):
