@@ -210,10 +210,8 @@ async fn drain(
             if empty {
                 buffer = Vec::new();
             }
-            if empty && flush.is_some() {
-                if let Some(complete) = flush.take() {
-                    let _ = complete.send(());
-                }
+            if empty && let Some(complete) = flush.take() {
+                let _ = complete.send(());
             } else if closing {
                 return Ok(());
             }
@@ -256,7 +254,7 @@ async fn drain(
         }
         // Move the buffer through the blocking write and back to reuse it
         // without a second per-stream allocation.
-        let data = std::mem::replace(&mut buffer, Vec::new());
+        let data = std::mem::take(&mut buffer);
         let sink = file.clone();
         let count = filled;
         // Continue draining a full disk to keep the application responsive.
@@ -276,10 +274,8 @@ async fn drain(
             }
             Err(_) => (),
         }
-        if empty && flush.is_some() {
-            if let Some(complete) = flush.take() {
-                let _ = complete.send(());
-            }
+        if empty && let Some(complete) = flush.take() {
+            let _ = complete.send(());
         }
         if empty {
             buffer = Vec::new();
