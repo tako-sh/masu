@@ -312,9 +312,15 @@ async fn display(
     stdout: &mut (impl AsyncWrite + Unpin),
     stderr: &mut (impl AsyncWrite + Unpin),
 ) -> io::Result<ExitCode> {
+    let mut bytes = Vec::new();
     loop {
         let kind = reader.read_u8().await?;
-        let bytes = read_bytes(reader).await?;
+        let len = reader.read_u32().await? as usize;
+        if len > MAX_FRAME {
+            return Err(Error::other("invalid machine frame length"));
+        }
+        bytes.resize(len, 0);
+        reader.read_exact(&mut bytes).await?;
         match kind {
             STDOUT => {
                 stdout.write_all(&bytes).await?;
@@ -369,6 +375,25 @@ async fn accept_channel(lease: UnixStream) -> io::Result<Channel> {
     rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
     let stream = std::os::unix::net::UnixStream::from(fd);
     stream.set_nonblocking(true)?;
+    // A wider socket buffer keeps a bulk stream from stalling on the host
+    // side of the virtual connection; failure leaves the default in place.
+    {
+        use std::os::fd::AsRawFd;
+        let size: libc::c_int = 1024 * 1024;
+        let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            // SAFETY: a valid descriptor and an initialized stack value.
+            let _ = unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    option,
+                    (&size as *const libc::c_int).cast(),
+                    len,
+                )
+            };
+        }
+    }
     Ok(Channel {
         stream: UnixStream::from_std(stream)?,
         _lease: lease,
@@ -399,17 +424,77 @@ async fn state() -> io::Result<State> {
     .await?
 }
 
+// Each client connection takes a pre-connected guest channel when one is
+// ready. The handshake is repeated in the background so the next connection
+// does not wait for it. The guest waits a bounded time for a first request,
+// so an idle spare is replaced before that deadline.
 async fn forward(listener: TcpListener, port: u16) {
     let limit = Arc::new(Semaphore::new(64));
-    while let Ok(permit) = limit.clone().acquire_owned().await {
-        let Ok((mut tcp, _)) = listener.accept().await else {
+    let mut spare: Option<JoinHandle<io::Result<Channel>>> = Some(tokio::spawn(channel(())));
+    let mut refresh = tokio::time::interval(Duration::from_secs(5));
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    refresh.tick().await;
+    'accept: loop {
+        let permit = tokio::select! {
+            permit = limit.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+            _ = refresh.tick() => {
+                spare = Some(tokio::spawn(channel(())));
+                continue 'accept;
+            }
+        };
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = refresh.tick() => {
+                spare = Some(tokio::spawn(channel(())));
+                continue 'accept;
+            }
+        };
+        let Ok((mut tcp, _)) = accepted else {
             break;
         };
+        let ready = spare.replace(tokio::spawn(channel(())));
         tokio::spawn(async move {
             let _permit = permit;
-            let mut guest = channel(()).await?;
-            send(&mut guest.stream, &Request::Forward(port)).await?;
-            tokio::io::copy_bidirectional(&mut tcp, &mut guest.stream).await
+            let _ = tcp.set_nodelay(true);
+            let mut guest = match ready {
+                Some(task) => match task.await {
+                    Ok(Ok(channel)) => channel,
+                    _ => match channel(()).await {
+                        Ok(channel) => channel,
+                        Err(_) => return,
+                    },
+                },
+                None => match channel(()).await {
+                    Ok(channel) => channel,
+                    Err(_) => return,
+                },
+            };
+            if send(&mut guest.stream, &Request::Forward(port))
+                .await
+                .is_err()
+            {
+                // A spare may have expired while the listener was idle.
+                let Ok(mut fresh) = channel(()).await else {
+                    return;
+                };
+                if send(&mut fresh.stream, &Request::Forward(port))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                guest = fresh;
+            }
+            let _ = tokio::io::copy_bidirectional_with_sizes(
+                &mut tcp,
+                &mut guest.stream,
+                STREAM_CHUNK,
+                STREAM_CHUNK,
+            )
+            .await;
         });
     }
 }
@@ -634,13 +719,29 @@ async fn submit(client: &mut UnixStream, ports: &Mutex<Ports>) -> io::Result<()>
         let (mut input, mut output) = client.split();
         let (mut reader, mut writer) = guest.stream.split();
         let mut interrupt = [0];
+        let mut chunk = vec![0u8; 64 * 1024];
         loop {
             tokio::select! {
                 kind = reader.read_u8() => {
                     let kind=kind?;
-                    let bytes=read_bytes(&mut reader).await?;
-                    if kind == EXIT { return Ok(bytes); }
-                    frame(&mut output,kind,&bytes).await?;
+                    let len = reader.read_u32().await? as usize;
+                    if len > MAX_FRAME {
+                        return Err(Error::other("invalid machine frame length"));
+                    }
+                    if kind == EXIT {
+                        let mut bytes = vec![0; len];
+                        reader.read_exact(&mut bytes).await?;
+                        return Ok(bytes);
+                    }
+                    output.write_u8(kind).await?;
+                    output.write_all(&(len as u32).to_be_bytes()).await?;
+                    let mut remaining = len;
+                    while remaining > 0 {
+                        let take = remaining.min(chunk.len());
+                        reader.read_exact(&mut chunk[..take]).await?;
+                        output.write_all(&chunk[..take]).await?;
+                        remaining -= take;
+                    }
                 }
                 count=input.read(&mut interrupt) => {
                     if count? == 0 { return Err(Error::other("client disconnected")); }

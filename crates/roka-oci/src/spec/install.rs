@@ -361,7 +361,7 @@ mod tests {
         let mount = |id: &str, prepared: Option<&Path>| {
             let bundle = root.join(id);
             create(&bundle).unwrap();
-            overlay(root, &bundle, id, &base, prepared).unwrap();
+            overlay(root, &bundle, id, &base, prepared, false).unwrap();
             bundle.join("rootfs")
         };
         let id = "1".repeat(64);

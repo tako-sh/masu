@@ -625,6 +625,35 @@ fn task_metadata_follows_tags_verifies_disk_and_does_not_pin_images() -> io::Res
     Ok(())
 }
 
+#[test]
+fn stored_image_satisfies_a_pull_of_its_manifest_digest() -> io::Result<()> {
+    let _fds = crate::TEST_FDS.blocking_write();
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let config = serde_json::to_vec(&json!({
+        "architecture":"amd64","os":"linux",
+        "rootfs":{"type":"layers","diff_ids":[]}
+    }))?;
+    let id = seed_config(root, &config, 1)?;
+    let digest = format!("sha256:{}", sha(&config));
+    let store = store(root);
+    assert_eq!(store.find_pulled(&digest, "amd64")?, Some(id.clone()));
+    assert_eq!(store.find_pulled(&digest, "arm64")?, None);
+    assert_eq!(store.find_pulled("sha256:missing", "amd64")?, None);
+    // Images without a stored transport are upgraded by the normal path.
+    fs::write(
+        store.objects.join(parse_id(&id)?).join("record.json"),
+        serde_json::to_vec(&Record {
+            version: 0,
+            mapping: mapping(),
+            allocated_bytes: 8192,
+            source_digest: digest.clone(),
+        })?,
+    )?;
+    assert_eq!(store.find_pulled(&digest, "amd64")?, None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn pulls_share_only_a_live_pinned_transfer() {
     let key = "amd64:registry/example@sha256:first";

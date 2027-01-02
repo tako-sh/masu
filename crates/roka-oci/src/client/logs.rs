@@ -11,7 +11,8 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, unix::AsyncFd};
 
 pub(crate) const MAX: u64 = 64 * 1024 * 1024;
-const BATCH: u64 = 64 * 1024;
+// Larger batches amortize the lock and blocking-read handoff on bulk streams.
+const BATCH: u64 = 512 * 1024;
 const HEADER: u64 = 24;
 
 struct Cursor {
@@ -244,59 +245,104 @@ pub(super) async fn copy_until(
     mut done: tokio::sync::watch::Receiver<bool>,
     tail: Option<usize>,
 ) -> Result<u64> {
-    let file = Arc::new(open(path, false)?);
-    // Read immediately. A short command often exits during the first read.
-    // Closing inotify descriptors can block the guest's single I/O thread,
-    // so only subscribe when the command is still running after that burst.
-    let subscribe_at = tokio::time::Instant::now() + std::time::Duration::from_millis(3);
-    let mut subscription = None;
-    let mut skipped = 0;
-    // Non-following readers start finished. A live reader must still drain
-    // any writes up to exit, even if the command exits during the tail scan.
-    let snapshot = *done.borrow();
-    let (mut cursor, limit) = if snapshot || tail.is_some() {
-        let source = file.clone();
-        let range = tokio::task::spawn_blocking(move || snapshot_range(&source, tail)).await??;
-        (range.start, if snapshot { range.end } else { u64::MAX })
-    } else {
-        (0, u64::MAX)
-    };
-    loop {
-        // Read the completion flag first so an exit racing the read always
-        // gets a final pass. The runtime flushes both rings before reporting exit.
-        let finished = *done.borrow_and_update();
-        let source = file.clone();
-        let (data, end, linked) =
-            tokio::task::spawn_blocking(move || read(&source, Some(cursor), limit)).await??;
-        // The ring can retire unread bytes before the first read or while
-        // the destination is blocked. Count only gaps, not bytes delivered.
-        skipped += end - data.len() as u64 - cursor;
-        output.write_all(&data).await?;
-        cursor = end;
-        if data.len() == BATCH as usize && cursor < limit {
-            continue;
-        }
-        output.flush().await?;
-        if finished || !linked {
-            return Ok(skipped);
-        }
-        if let Some(ref events) = subscription {
-            tokio::select! {
-                event = change(Option::as_ref(events)) => event?,
-                changed = done.changed() => if changed.is_err() {return Ok(skipped);},
-            }
+    let mut subscription: Option<Option<AsyncFd<File>>> = None;
+    let result = async {
+        let file = Arc::new(open(path, false)?);
+        // Read immediately. A short command often exits during the first read.
+        // Subscribe only when the command is still running after that burst.
+        let subscribe_at = tokio::time::Instant::now() + std::time::Duration::from_millis(3);
+        let mut skipped = 0;
+        // Non-following readers start finished. A live reader must still drain
+        // any writes up to exit, even if the command exits during the tail scan.
+        let snapshot = *done.borrow();
+        let (mut cursor, limit) = if snapshot || tail.is_some() {
+            let source = file.clone();
+            let range =
+                tokio::task::spawn_blocking(move || snapshot_range(&source, tail)).await??;
+            (range.start, if snapshot { range.end } else { u64::MAX })
         } else {
-            tokio::select! {
-                biased;
-                changed = done.changed() => if changed.is_err() {return Ok(skipped);},
-                _ = tokio::time::sleep_until(subscribe_at) => {
-                    subscription = Some(watch(path).ok());
+            (0, u64::MAX)
+        };
+        // A writer that produces bursts smaller than a batch should still reach
+        // the destination in full-size chunks. Hold a partial batch briefly while
+        // more data is arriving; an idle stream flushes after this window.
+        let coalesce = std::time::Duration::from_micros(500);
+        let mut pending: Vec<u8> = Vec::new();
+        loop {
+            // Read the completion flag first so an exit racing the read always
+            // gets a final pass. The runtime flushes both rings before reporting exit.
+            let finished = *done.borrow_and_update();
+            let source = file.clone();
+            let (data, end, linked) =
+                tokio::task::spawn_blocking(move || read(&source, Some(cursor), limit)).await??;
+            // The ring can retire unread bytes before the first read or while
+            // the destination is blocked. Count only gaps, not bytes delivered.
+            skipped += end - data.len() as u64 - cursor;
+            cursor = end;
+            let full = data.len() == BATCH as usize;
+            if pending.is_empty() && (full || finished || !linked || subscription.is_none()) {
+                output.write_all(&data).await?;
+                if full && cursor < limit {
+                    continue;
+                }
+                output.flush().await?;
+                if finished || !linked {
+                    return Ok(skipped);
+                }
+            } else {
+                pending.extend_from_slice(&data);
+                let batch = pending.len() >= BATCH as usize;
+                if batch || finished || !linked || subscription.is_none() {
+                    output.write_all(&pending).await?;
+                    pending.clear();
+                    if batch && cursor < limit {
+                        continue;
+                    }
+                    output.flush().await?;
+                    if finished || !linked {
+                        return Ok(skipped);
+                    }
                 }
             }
-            // Unconditionally re-read once armed. This includes any writes
-            // between our snapshot and installing the watch.
+            if let Some(ref events) = subscription {
+                let deadline =
+                    (!pending.is_empty()).then(|| tokio::time::Instant::now() + coalesce);
+                tokio::select! {
+                    event = change(Option::as_ref(events)) => event?,
+                    changed = done.changed() => if changed.is_err() {return Ok(skipped);},
+                    _ = async {
+                        match deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        if !pending.is_empty() {
+                            output.write_all(&pending).await?;
+                            pending.clear();
+                            output.flush().await?;
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    changed = done.changed() => if changed.is_err() {return Ok(skipped);},
+                    _ = tokio::time::sleep_until(subscribe_at) => {
+                        subscription = Some(watch(path).ok());
+                    }
+                }
+                // Unconditionally re-read once armed. This includes any writes
+                // between our snapshot and installing the watch.
+            }
         }
     }
+    .await;
+    if let Some(Some(events)) = subscription.take() {
+        // Closing an inotify descriptor can block; never do that on the
+        // runtime thread that carries live commands.
+        drop(tokio::task::spawn_blocking(move || drop(events)));
+    }
+    result
 }
 
 #[cfg(all(test, target_os = "linux"))]

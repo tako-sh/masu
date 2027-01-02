@@ -54,6 +54,7 @@ pub(super) fn overlay(
     id: &str,
     lower: &Path,
     prepared: Option<&Path>,
+    ephemeral: bool,
 ) -> Result<(), String> {
     let writable = root.join("writable");
     private_dir(&writable)?;
@@ -80,7 +81,12 @@ pub(super) fn overlay(
         None => text(lower)?,
     };
     let layer = text(&layer)?;
-    let opts = format!("lowerdir={lower},upperdir={layer}/upper,workdir={layer}/work,userxattr");
+    // Ephemeral containers discard their writable layer on removal. Skip
+    // overlayfs's global upper-filesystem sync on copy-up and teardown.
+    let opts = format!(
+        "lowerdir={lower},upperdir={layer}/upper,workdir={layer}/work,userxattr{}",
+        if ephemeral { ",volatile" } else { "" }
+    );
     mount::mount(
         "overlay",
         &target,

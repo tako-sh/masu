@@ -3,6 +3,7 @@ import io
 import json
 import socket
 import struct
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -11,6 +12,24 @@ from threading import Thread
 from unittest.mock import patch
 
 import benchmark
+
+
+class HelpersTest(unittest.TestCase):
+    def test_dd_and_iperf_parsing(self):
+        self.assertEqual(benchmark.dd_bytes(b"536870912 bytes (512.0MB) copied, 0.1 s"), 536870912)
+        self.assertIsNone(benchmark.dd_bytes(b"unexpected output"))
+        data = json.dumps({"end": {"sum_received": {"bits_per_second": 2.5e9}}}).encode()
+        self.assertEqual(benchmark.iperf_gbps(data), 2.5)
+        with self.assertRaises(ValueError):
+            benchmark.iperf_gbps(b'{"end": {"sum_received": {"bits_per_second": 0}}}')
+
+    def test_stream_run_validates_byte_count_and_exit(self):
+        command = [sys.executable, "-c", "import sys; sys.stdout.write('x' * 8)"]
+        self.assertGreater(benchmark.stream_run(command, benchmark.os.environ, 8), 0)
+        with self.assertRaisesRegex(ValueError, "9 bytes"):
+            benchmark.stream_run(command, benchmark.os.environ, 9)
+        with self.assertRaisesRegex(ValueError, "exit 3"):
+            benchmark.stream_run([sys.executable, "-c", "raise SystemExit(3)"], benchmark.os.environ, 0)
 
 
 class CopyTest(unittest.TestCase):
@@ -154,6 +173,17 @@ class DockerEngineTest(unittest.TestCase):
         result = benchmark.comparison(roka, {"orbstack": orb, "docker": desktop})
         self.assertEqual(result["timing_ms"]["exec"]["median"], {"roka": 1, "orbstack": 2, "docker": 3})
         self.assertEqual(result["container_visible_used_mib"], {})
+
+    def test_only_shared_network_measurements_are_compared(self):
+        one, two = benchmark.summary([1]), benchmark.summary([2])
+        roka = {"timing_ms": {}, "memory_mib": {},
+                "network": {"iperf_single_gbps": one, "http_connections_s": one}}
+        orb = {"timing_ms": {}, "memory_mib": {},
+               "network": {"iperf_single_gbps": two}}
+        result = benchmark.comparison(roka, {"orbstack": orb})
+        self.assertEqual(set(result["network"]), {"iperf_single_gbps"})
+        self.assertEqual(result["network"]["iperf_single_gbps"]["median"], {"roka": 1, "orbstack": 2})
+        self.assertEqual(result["network"]["iperf_single_gbps"]["p95"], {"roka": 1, "orbstack": 2})
 
     def test_visible_memory(self):
         data = benchmark.visible_memory(b"MemTotal: 4096 kB\nMemFree: 150 kB\nMemAvailable: 1024 kB")

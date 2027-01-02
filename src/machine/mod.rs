@@ -71,6 +71,8 @@ fn changes_ports(cmd: &Command) -> bool {
 
 const READ_PORTS: u8 = 4;
 const MAX_FRAME: usize = 1024 * 1024;
+// Larger frames amortize framing, syscalls and task wakeups on bulk output.
+const STREAM_CHUNK: usize = 512 * 1024;
 const STDOUT: u8 = 1;
 const STDERR: u8 = 2;
 const EXIT: u8 = 3;

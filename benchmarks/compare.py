@@ -4,17 +4,25 @@ import hashlib
 import json
 import os
 import random
+import re
 import secrets
 import shutil
 import socket
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 PROBE = "localhost/roka-probe:test"
 BUILT = "localhost/roka-build:test"
 ENGINES = ("Roka", "Podman", "Docker")
-ROUNDS = {"run": 24, "http": 12, "burst": 8, "exec": 24, "cached": 10, "rebuild": 10, "tree": 3}
+ROUNDS = {"run": 24, "http": 12, "burst": 8, "exec": 24, "cached": 10, "rebuild": 10,
+          "tree": 3, "stdout": 5, "volume-write": 5, "volume-read": 5, "density": 3}
+BUSYBOX = "/bin/busybox"
+STDOUT_BYTES = 200 * 1024 * 1024
+STORAGE_MIB = 512
+STORAGE_BYTES = STORAGE_MIB * 1024 * 1024
+DENSITY = 20
 BUILD_MODES = ("cached", "rebuild", "tree")
 clock = time.monotonic_ns
 
@@ -100,6 +108,72 @@ async def http_ready(cli):
         finish(proc)
 
 
+def stream_run(cli):
+    command = [cli, "run", "--rm", PROBE, BUSYBOX, "head", "-c", str(STDOUT_BYTES), "/dev/zero"]
+    start = clock()
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    count = 0
+    try:
+        while True:
+            chunk = proc.stdout.read(1 << 20)
+            if not chunk:
+                break
+            count += len(chunk)
+        stderr = proc.stderr.read()
+        code = proc.wait(timeout=300)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    if code or count != STDOUT_BYTES:
+        raise RuntimeError(
+            f"Unexpected stdout from {cli}: exit {code}, {count} of {STDOUT_BYTES} bytes; {stderr[:200]!r}")
+    return {"stdout": clock() - start}
+
+
+def volume_name(cli):
+    return f"bench-volume-{cli}"
+
+
+def volume_run(cli, mode):
+    volume = volume_name(cli)
+    if mode == "volume-write":
+        args = ["dd", "if=/dev/zero", "of=/d/f", "bs=1M", f"count={STORAGE_MIB}", "conv=fsync"]
+    else:
+        args = ["dd", "if=/d/f", "of=/dev/null", "bs=1M"]
+    start = clock()
+    result = subprocess.run(
+        [cli, "run", "--rm", "-v", f"{volume}:/d", PROBE, BUSYBOX, *args],
+        check=False, capture_output=True, timeout=300,
+    )
+    elapsed = clock() - start
+    if result.returncode:
+        raise RuntimeError(f"{cli} {mode} failed: {result.stderr.decode('utf-8', 'replace')[:500]}")
+    match = re.search(rb"(\d+) bytes", result.stderr + result.stdout)
+    if not match or int(match.group(1)) != STORAGE_BYTES:
+        raise ValueError(f"Unexpected {mode} result from {cli}: {result.stderr[:300]!r}")
+    return {mode: elapsed}
+
+
+def density(cli):
+    names = [f"bench-density-{i}" for i in range(DENSITY)]
+    started = []
+    try:
+        start = clock()
+        for name in names:
+            finish(spawn([cli, "run", "-d", "--name", name, PROBE, "/probe", "hold"]))
+            started.append(name)
+        elapsed = clock() - start
+    finally:
+        def remove(name):
+            finish(spawn([cli, "stop", "-t", "0", name]))
+            finish(spawn([cli, "rm", name]))
+        if started:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(remove, started))
+    return {"density": elapsed}
+
+
 def build(cli, mode):
     flags = [] if mode == "cached" else ["--no-cache"]
     context = "tree" if mode == "tree" else "context"
@@ -114,6 +188,12 @@ def measure(cli, mode):
         return asyncio.run(http_ready(cli))
     if mode in BUILD_MODES:
         return build(cli, mode)
+    if mode == "stdout":
+        return stream_run(cli)
+    if mode in ("volume-write", "volume-read"):
+        return volume_run(cli, mode)
+    if mode == "density":
+        return density(cli)
     return run_probe(cli, mode)
 
 
@@ -154,6 +234,18 @@ def prepare_context():
 def main():
     expected = prepare_context()
     rng = random.Random(int(os.environ.get("REPLICA", "1")))
+    for engine in ENGINES:
+        subprocess.run([engine.lower(), "volume", "rm", volume_name(engine.lower())],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=False)
+    try:
+        run_modes(expected, rng)
+    finally:
+        for engine in ENGINES:
+            subprocess.run([engine.lower(), "volume", "rm", volume_name(engine.lower())],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=False)
+
+
+def run_modes(expected, rng):
     with open("results/samples.jsonl", "w", buffering=1) as f:
         for mode, count in ROUNDS.items():
             engines = list(ENGINES)

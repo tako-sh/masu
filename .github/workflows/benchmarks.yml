@@ -7,7 +7,7 @@ on:
         description: Measurements to collect
         type: choice
         default: all
-        options: [all, timing, memory]
+        options: [all, timing, memory, network]
 
 permissions:
   contents: read
@@ -67,7 +67,9 @@ jobs:
         run: python3 -u benchmarks/compare.py
       - if: matrix.kind == 'timing' && matrix.replica == 1
         run: bash benchmarks/network.sh
-      - if: matrix.kind != 'timing'
+      - if: matrix.kind == 'network'
+        run: python3 -u benchmarks/network.py
+      - if: matrix.kind != 'timing' && matrix.kind != 'network'
         run: python3 -u benchmarks/memory.py
       - if: failure()
         run: |

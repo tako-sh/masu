@@ -108,11 +108,19 @@ pub(crate) fn prepare_root(
     id: &str,
     bundle: &Path,
     image: &Image,
+    ephemeral: bool,
 ) -> Result<(), String> {
     files::check_bundle(bundle, id)?;
     let root = crate::data_dir();
     let prepared = install::lower(&root, spec, &image.id)?;
-    files::overlay(&root, bundle, id, &image.rootfs, prepared.as_deref())
+    files::overlay(
+        &root,
+        bundle,
+        id,
+        &image.rootfs,
+        prepared.as_deref(),
+        ephemeral,
+    )
 }
 
 pub fn prepare(
@@ -122,7 +130,7 @@ pub fn prepare(
     image: &Image,
     network: &NetworkState,
 ) -> Result<(), String> {
-    prepare_root(spec, id, bundle, image)?;
+    prepare_root(spec, id, bundle, image, false)?;
     if let Err(error) = write_plan(spec, id, bundle, image, network) {
         cleanup(bundle).map_err(|e| format!("{error} (cleanup: {e})"))?;
         return Err(error);

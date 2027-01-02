@@ -100,7 +100,15 @@ impl RouteTable {
             io::Error::new(io::ErrorKind::NotFound, "no route for this gateway port")
         })?;
         let mut outgoing = TcpStream::connect(target).await?;
-        tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await?;
+        let _ = incoming.set_nodelay(true);
+        let _ = outgoing.set_nodelay(true);
+        tokio::io::copy_bidirectional_with_sizes(
+            &mut incoming,
+            &mut outgoing,
+            256 * 1024,
+            256 * 1024,
+        )
+        .await?;
         Ok(())
     }
 }

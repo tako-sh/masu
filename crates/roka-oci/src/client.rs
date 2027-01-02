@@ -312,6 +312,39 @@ pub async fn forward_port(port: u16) -> Result<UnixStream, String> {
     Ok(socket)
 }
 
+/// Hand an accepted connection to the supervisor for a direct relay to the
+/// published port. The descriptor is duplicated to the supervisor; the
+/// caller must not use the stream afterwards.
+#[cfg(target_os = "linux")]
+pub async fn forward_socket(
+    port: u16,
+    stream: std::os::unix::net::UnixStream,
+) -> Result<(), String> {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+    use std::os::fd::AsFd;
+    let control = tokio::net::UnixStream::connect(run_dir().join("forward.sock"))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut buffer = SendAncillaryBuffer::new(&mut space);
+    let fds = [stream.as_fd()];
+    if !buffer.push(SendAncillaryMessage::ScmRights(&fds)) {
+        return Err("forward descriptor buffer".into());
+    }
+    let header = port.to_be_bytes();
+    let count = sendmsg(
+        control.as_fd(),
+        &[std::io::IoSlice::new(&header)],
+        &mut buffer,
+        SendFlags::NOSIGNAL,
+    )
+    .map_err(|e| e.to_string())?;
+    if count != header.len() {
+        return Err("short forward descriptor write".into());
+    }
+    Ok(())
+}
+
 /// List qualified named volumes in this supervisor's data directory.
 pub async fn volumes() -> Result<Vec<String>, String> {
     call(Request::Volumes).await

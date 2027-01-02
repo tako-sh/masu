@@ -11,7 +11,7 @@ cd "$work"
 apt=(sudo apt-get -o Acquire::Retries=3 -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
 "${apt[@]}" update -qq
 "${apt[@]}" install -y --no-install-recommends uidmap netavark aardvark-dns slirp4netns \
-    iproute2 nftables bubblewrap skopeo dbus-user-session busybox-static
+    iproute2 nftables bubblewrap skopeo dbus-user-session busybox-static iperf3
 
 download() {
     local url="https://github.com/$1/releases/download/$2/$3"
@@ -102,7 +102,8 @@ cd "$GITHUB_WORKSPACE"
 
 mkdir fixture
 gcc -Os -static -s -o fixture/probe benchmarks/probe.c
-printf 'FROM scratch\nCOPY probe /probe\nCMD ["/probe"]\n' > fixture/Dockerfile
+cp "$(command -v busybox)" fixture/busybox
+printf 'FROM scratch\nCOPY probe /probe\nCOPY busybox /bin/busybox\nCMD ["/probe"]\n' > fixture/Dockerfile
 image=localhost/roka-probe:test
 load=()
 if [[ -z ${MEMORY_ENGINE:-} || $MEMORY_ENGINE = roka ]]; then

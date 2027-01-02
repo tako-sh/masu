@@ -345,6 +345,36 @@ impl Store {
         image
     }
 
+    // A stored image whose verified source manifest matches `digest`
+    // already satisfies a pull of that digest. Return its config ID without
+    // fetching or unpacking the layout again.
+    fn find_pulled(&self, digest: &str, arch: &str) -> io::Result<Option<String>> {
+        for entry in fs::read_dir(&self.objects)? {
+            let Ok(entry) = entry else { continue };
+            let Some(hex) = entry.file_name().into_string().ok() else {
+                continue;
+            };
+            if parse_id(&hex).is_err() || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let path = self.objects.join(&hex);
+            let Ok(record) = self.record(&path) else {
+                continue;
+            };
+            if record.version != 1 || record.source_digest != digest {
+                continue;
+            }
+            let Ok(image) = self.load(&hex) else {
+                continue;
+            };
+            if image.manifest["architecture"].as_str() != Some(arch) {
+                continue;
+            }
+            return Ok(Some(image.id));
+        }
+        Ok(None)
+    }
+
     fn reuse(&self, id: &str, tag: Option<&str>) -> io::Result<bool> {
         parse_id(id)?;
         // Keep the prepared image leased across any tag change.
@@ -756,6 +786,14 @@ pub async fn pull(reference: &str, platform: Option<&str>) -> Api<String> {
     // Resolve each mutable tag independently. Only overlap transfers for the
     // same registry, repository, immutable manifest and architecture.
     let (source, arch) = registry::resolve(reference, platform, stage.path()).await?;
+    // A warm pull whose resolved manifest is already stored needs no
+    // transfer: compare the pinned source digest first.
+    if let Some((_, digest)) = source.rsplit_once('@') {
+        let digest = digest.to_owned();
+        if let Some(id) = blocking(move || Store::open()?.find_pulled(&digest, arch)).await? {
+            return Ok(id);
+        }
+    }
     let pull = in_flight(format!("{arch}:{source}"));
     pull.get_or_init(|| async move {
         let layout = stage.path().join("registry");

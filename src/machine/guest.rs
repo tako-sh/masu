@@ -26,7 +26,7 @@ async fn state() -> io::Result<State> {
 async fn output(stream: &mut UnixStream, child: &mut Child) -> io::Result<()> {
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
-    let (mut out, mut err) = ([0; 16384], [0; 16384]);
+    let (mut out, mut err) = (vec![0; STREAM_CHUNK], vec![0; STREAM_CHUNK]);
     let (mut a, mut b) = (true, true);
     while a || b {
         tokio::select! {
@@ -108,8 +108,8 @@ async fn execute(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
     };
     let foreground = matches!(&cmd, Command::Run(args) if !args.detach)
         || matches!(&cmd, Command::Compose(args) if args.foreground());
-    let (mut stdout, out) = tokio::io::duplex(16384);
-    let (mut stderr, err) = tokio::io::duplex(16384);
+    let (mut stdout, out) = tokio::io::duplex(STREAM_CHUNK);
+    let (mut stderr, err) = tokio::io::duplex(STREAM_CHUNK);
     let (interrupt, stop) = tokio::sync::oneshot::channel();
     let mut interrupt = Some(interrupt);
     let command = crate::dispatch(cmd, out, err, async {
@@ -119,7 +119,7 @@ async fn execute(mut stream: UnixStream, cmd: Command) -> io::Result<()> {
     tokio::pin!(command);
     let mut response = None;
     let (mut a, mut b) = (true, true);
-    let (mut buf, mut errors) = ([0; 16384], [0; 16384]);
+    let (mut buf, mut errors) = (vec![0; STREAM_CHUNK], vec![0; STREAM_CHUNK]);
     let relay: io::Result<()> = async {
         while a || b || response.is_none() {
             tokio::select! {
@@ -250,7 +250,37 @@ async fn docker_socket() -> io::Result<UnixStream> {
     }
 }
 
+// AF_VSOCK socket option numbers from linux/vm_sockets.h. A 1 MiB buffer
+// ceiling matches the host-side port allocation and lets a bulk stream keep
+// more data in flight across the guest boundary.
+const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
+const SO_VM_SOCKETS_BUFFER_MAX_SIZE: libc::c_int = 2;
+const VSOCK_BUFFER: u64 = 1024 * 1024;
+
+fn tune_vsock(fd: std::os::fd::RawFd) {
+    let size = VSOCK_BUFFER;
+    let len = std::mem::size_of::<u64>() as libc::socklen_t;
+    // SAFETY: a valid descriptor owned by this process and a stack value.
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::AF_VSOCK,
+            SO_VM_SOCKETS_BUFFER_MAX_SIZE,
+            (&size as *const u64).cast(),
+            len,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::AF_VSOCK,
+            SO_VM_SOCKETS_BUFFER_SIZE,
+            (&size as *const u64).cast(),
+            len,
+        );
+    }
+}
+
 async fn handle(mut stream: UnixStream) -> io::Result<()> {
+    tune_vsock(stream.as_raw_fd());
     match timeout(Duration::from_secs(15), receive(&mut stream)).await?? {
         Request::Execute(command) => execute(stream, *command).await,
         Request::State => send(&mut stream, &state().await?).await,
@@ -266,7 +296,13 @@ async fn handle(mut stream: UnixStream) -> io::Result<()> {
             )
             .await?;
             let mut socket = adapter?;
-            tokio::io::copy_bidirectional(&mut stream, &mut socket).await?;
+            tokio::io::copy_bidirectional_with_sizes(
+                &mut stream,
+                &mut socket,
+                STREAM_CHUNK,
+                STREAM_CHUNK,
+            )
+            .await?;
             Ok(())
         }
         Request::Reclaim => {
@@ -274,11 +310,10 @@ async fn handle(mut stream: UnixStream) -> io::Result<()> {
             send(&mut stream, &result).await
         }
         Request::Forward(port) => {
-            let mut proxy = roka_oci::client::forward_port(port)
+            let accepted = stream.into_std()?;
+            roka_oci::client::forward_socket(port, accepted)
                 .await
-                .map_err(Error::other)?;
-            tokio::io::copy_bidirectional(&mut stream, &mut proxy).await?;
-            Ok(())
+                .map_err(Error::other)
         }
     }
 }
@@ -307,6 +342,7 @@ fn listener() -> io::Result<AsyncFd<OwnedFd>> {
         {
             return Err(Error::last_os_error());
         }
+        tune_vsock(3);
         Ok(AsyncFd::register(OwnedFd::from_raw_fd(3))?)
     }
 }

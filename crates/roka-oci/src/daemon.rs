@@ -614,7 +614,7 @@ impl Runtime {
             let (network, layer) = tokio::join!(
                 self.network.setup(&id, &network_spec),
                 tokio::task::spawn_blocking(move || {
-                    spec::prepare_root(&spec, &task_id, &path, &image)?;
+                    spec::prepare_root(&spec, &task_id, &path, &image, auto_remove)?;
                     Ok::<_, String>((spec, image))
                 })
             );
@@ -1127,9 +1127,65 @@ impl Runtime {
                 };
                 upstream.set_nodelay(true)?;
                 protocol::send(stream,&Reply::Ok(Value::Null)).await?;
-                tokio::io::copy_bidirectional(stream,&mut upstream).await?;
+                tokio::io::copy_bidirectional_with_sizes(
+                    stream,
+                    &mut upstream,
+                    256 * 1024,
+                    256 * 1024,
+                )
+                .await?;
                 Ok(())
             } => result
+        }
+    }
+
+    // The guest bridge accepted a vsock connection for a published port and
+    // handed the supervisor its descriptor. Relay directly between it and the
+    // container's TCP endpoint without an intermediate copy.
+    async fn forward_socket(self: &Arc<Self>, mut control: UnixStream) -> io::Result<()> {
+        use std::os::fd::{FromRawFd, IntoRawFd};
+        protocol::check_peer(&control)?;
+        let (port, descriptor) = protocol::receive_forward(&mut control).await?;
+        // SAFETY: the received descriptor is a unique stream socket here.
+        let raw = unsafe { std::os::unix::net::UnixStream::from_raw_fd(descriptor.into_raw_fd()) };
+        raw.set_nonblocking(true)?;
+        let mut vsock = UnixStream::from_std(raw)?;
+        let published = || {
+            let inventory = self.inventory.lock().unwrap();
+            let (id, target) = inventory.published.get(&port)?;
+            Some((inventory.tasks.get(id)?.clone(), *target))
+        };
+        let Some((item, target)) = published() else {
+            return Ok(());
+        };
+        let mut lifecycle = {
+            let _guard = item.control.lock().await;
+            if !item.task.inspect().running
+                || !published().is_some_and(|(current, _)| Arc::ptr_eq(&current, &item))
+            {
+                return Ok(());
+            }
+            item.lifecycle.subscribe()
+        };
+        tokio::select! {
+            biased;
+            _ = lifecycle.changed() => Ok(()),
+            result = async {
+                let Ok(Ok(mut upstream)) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::net::TcpStream::connect((item.ip, target)),
+                ).await else {
+                    return Ok(());
+                };
+                upstream.set_nodelay(true)?;
+                tokio::io::copy_bidirectional_with_sizes(
+                    &mut vsock,
+                    &mut upstream,
+                    256 * 1024,
+                    256 * 1024,
+                ).await?;
+                Ok(())
+            } => result,
         }
     }
 
@@ -1257,14 +1313,31 @@ pub async fn serve() -> Result<()> {
         fs::remove_file(&path).map_err(error)?;
     }
     let listener = UnixListener::bind(&path).map_err(error)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(error)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(error)?;
+    let forward_path = root.join("forward.sock");
+    if forward_path.exists() {
+        fs::remove_file(&forward_path).map_err(error)?;
+    }
+    let forwards = UnixListener::bind(&forward_path).map_err(error)?;
+    fs::set_permissions(&forward_path, fs::Permissions::from_mode(0o600)).map_err(error)?;
     crate::supervision::notify("READY=1").map_err(error)?;
     loop {
-        let (stream, _) = listener.accept().await.map_err(error)?;
-        let runtime = runtime.clone();
-        tokio::spawn(async move {
-            let _ = runtime.connection(stream).await;
-        });
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _) = accepted.map_err(error)?;
+                let runtime = runtime.clone();
+                tokio::spawn(async move {
+                    let _ = runtime.connection(stream).await;
+                });
+            }
+            accepted = forwards.accept() => {
+                let (stream, _) = accepted.map_err(error)?;
+                let runtime = runtime.clone();
+                tokio::spawn(async move {
+                    let _ = runtime.forward_socket(stream).await;
+                });
+            }
+        }
     }
 }
 

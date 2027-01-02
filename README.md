@@ -78,30 +78,33 @@ async fn main() -> roka_compose::Result<()> {
 
 ## Performance
 
-The charts show medians with Roka as the 1× baseline. Lower is better.
+Tables show medians. Lower is better.
 
 ### Linux
 
 Warm startup, `run --rm` and `exec` in milliseconds across 72 samples per engine on three GitHub-hosted Ubuntu VMs.
 
-<picture>
-  <source media="(max-width: 700px)" srcset="assets/benchmark-speed-mobile.svg">
-  <img src="assets/benchmark-speed.svg" alt="Warm startup, run --rm and exec latency for Roka, Podman and Docker" width="100%">
-</picture>
+| Measurement | Roka | Podman | Docker |
+| --- | ---: | ---: | ---: |
+| Startup (ms) | 6.3 | 88.3 | 143.6 |
+| `run --rm` (ms) | 11.5 | 119.2 | 239.3 |
+| `exec` (ms) | 4.2 | 109.1 | 46.4 |
 
 Build time in milliseconds. The first two builds copy and checksum a 4 MiB file. The third copies 8,192 small files and runs five filesystem steps with the build cache disabled.
 
-<picture>
-  <source media="(max-width: 700px)" srcset="assets/benchmark-build-mobile.svg">
-  <img src="assets/benchmark-build.svg" alt="The 8,192-file build took 852.9 ms with Roka, 3,807.9 ms with Podman and 3,666.1 ms with Docker." width="100%">
-</picture>
+| Measurement | Roka | Podman | Docker |
+| --- | ---: | ---: | ---: |
+| Cached build (ms) | 17.2 | 373.6 | 227.7 |
+| Uncached build (ms) | 78.7 | 734.9 | 688.0 |
+| 8,192-file build, uncached (ms) | 852.9 | 3,807.9 | 3,666.1 |
 
 Engine memory (PSS) in MiB with 1, 10 and 50 sleeping containers on three VMs per engine. These readings exclude application memory.
 
-<picture>
-  <source media="(max-width: 700px)" srcset="assets/benchmark-memory-mobile.svg">
-  <img src="assets/benchmark-memory.svg" alt="Engine memory with 1, 10 and 50 sleeping containers, excluding applications" width="100%">
-</picture>
+| Measurement | Roka | Podman | Docker |
+| --- | ---: | ---: | ---: |
+| Engine PSS, 1 container (MiB) | 8.4 | 17.4 | 145.6 |
+| Engine PSS, 10 containers (MiB) | 8.6 | 164.5 | 186.7 |
+| Engine PSS, 50 containers (MiB) | 9.2 | 815.7 | 341.8 |
 
 Roka and Podman ran rootless. Docker ran as root.
 
@@ -109,28 +112,42 @@ Roka and Podman ran rootless. Docker ran as root.
 
 ### macOS
 
-Roka, OrbStack and Docker Desktop ran on the same Apple M1 Pro. Each timing uses 20 samples with the VM running and the image already pulled. The Roka VM itself took a median of 2.51 s to start.
+Roka, OrbStack and Docker Desktop ran on the same Apple M1 Pro. Each timing uses 20 samples with the VM running and the image already pulled, except warm pull (5 samples), bulk stdout, storage, and container density (one warmup and three measured trials). The Roka VM itself took a median of 2.83 s to start.
 
-<picture>
-  <source media="(max-width: 700px)" srcset="assets/benchmark-macos-speed-mobile.svg">
-  <img src="assets/benchmark-macos-speed.svg" alt="Median time to first output was 7.8 ms for Roka, 97.4 ms for OrbStack and 84.3 ms for Docker Desktop." width="100%">
-</picture>
+| Measurement | Roka | OrbStack | Docker Desktop |
+| --- | ---: | ---: | ---: |
+| First output (ms) | 7.5 | 92.8 | 83.5 |
+| `run --rm` (ms) | 8.4 | 123.3 | 146.0 |
+| `exec` (ms) | 6.7 | 25.1 | 54.9 |
+| Four parallel runs (ms) | 13.6 | 231.1 | 286.5 |
+| Warm pull (ms) | 6.0 | 1,177.6 | 623.3 |
+| 200 MiB stdout (ms) | 815.8 | 2,436.6 | 1,419.2 |
+| Start 20 containers (ms) | 264.6 | 1,939.6 | 1,992.8 |
 
 Build time in milliseconds for a cached 4 MiB file, a cached directory of 4,096 files and a rebuild after editing one file. The edit changed the file’s contents and timestamp.
 
-<picture>
-  <source media="(max-width: 700px)" srcset="assets/benchmark-macos-build-mobile.svg">
-  <img src="assets/benchmark-macos-build.svg" alt="Rebuilding after one edit took 597.9 ms for Roka, 553.4 ms for OrbStack and 475.9 ms for Docker Desktop." width="100%">
-</picture>
+| Measurement | Roka | OrbStack | Docker Desktop |
+| --- | ---: | ---: | ---: |
+| Cached 4 MiB build (ms) | 11.9 | 190.7 | 139.0 |
+| Cached 4,096-file build (ms) | 253.9 | 252.2 | 209.5 |
+| One file edited out of 4,096 (ms) | 551.7 | 480.3 | 465.2 |
+
+Named-volume storage in milliseconds. Writes use `dd conv=fsync` and can be dominated by host storage writeback latency.
+
+| Measurement | Roka | OrbStack | Docker Desktop |
+| --- | ---: | ---: | ---: |
+| 512 MiB volume write (ms) | 5,316.3 | 408.8 | 937.0 |
+| 512 MiB volume read (ms) | 34.8 | 139.3 | 184.6 |
 
 Linux guest memory in MiB with 1, 10 and 50 sleeping containers. These readings include all guest activity. The VMs had different memory limits, and the test excludes macOS host memory.
 
-<picture>
-  <source media="(max-width: 700px)" srcset="assets/benchmark-macos-memory-mobile.svg">
-  <img src="assets/benchmark-macos-memory.svg" alt="With 50 containers, Roka reported 183.9 MiB, OrbStack 527.4 MiB and Docker Desktop 840.6 MiB of guest memory." width="100%">
-</picture>
+| Measurement | Roka | OrbStack | Docker Desktop |
+| --- | ---: | ---: | ---: |
+| Guest memory, 1 container (MiB) | 150.0 | 204.0 | 366.3 |
+| Guest memory, 10 containers (MiB) | 156.8 | 216.6 | 478.2 |
+| Guest memory, 50 containers (MiB) | 186.7 | 273.1 | 862.7 |
 
-[Methodology](benchmarks/README.md#m1-results) · [Run it yourself](benchmarks/README.md#measure-on-your-mac) · [Raw results at `0a63689`](benchmarks/results/macos-m1-0a63689.json)
+[Methodology](benchmarks/README.md#m1-results) · [Run it yourself](benchmarks/README.md#measure-on-your-mac) · [Raw results at `12ef945`](benchmarks/results/macos-m1-12ef945.json)
 
 ## License
 

@@ -418,7 +418,13 @@ pub(super) fn forward(routes: Vec<Route>) -> io::Result<JoinSet<()>> {
                             };
                             let _ = incoming.set_nodelay(true);
                             let _ = upstream.set_nodelay(true);
-                            let _ = tokio::io::copy_bidirectional(&mut incoming, &mut upstream).await;
+                            let _ = tokio::io::copy_bidirectional_with_sizes(
+                                &mut incoming,
+                                &mut upstream,
+                                256 * 1024,
+                                256 * 1024,
+                            )
+                            .await;
                         });
                     }
                 }

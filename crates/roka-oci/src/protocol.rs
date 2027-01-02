@@ -155,6 +155,58 @@ pub(crate) async fn receive<T: DeserializeOwned>(stream: &mut UnixStream) -> io:
     serde_json::from_slice(&bytes).map_err(|_| io::Error::other("Invalid runtime message"))
 }
 
+// Receive a port and a duplicated stream descriptor in one message. The
+// supervisor uses this for the guest bridge's direct published-port relay.
+#[cfg(target_os = "linux")]
+pub(crate) async fn receive_forward(
+    stream: &mut UnixStream,
+) -> io::Result<(u16, std::os::fd::OwnedFd)> {
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+    use std::os::fd::{AsFd, OwnedFd};
+    use tokio::io::Interest;
+    let mut header = [0u8; 2];
+    let mut read = 0;
+    let mut descriptor: Option<OwnedFd> = None;
+    while read < 2 || descriptor.is_none() {
+        stream.readable().await?;
+        let got = stream.try_io(Interest::READABLE, || {
+            let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = RecvAncillaryBuffer::new(&mut space);
+            let mut iov = [std::io::IoSliceMut::new(&mut header[read..])];
+            let count = recvmsg(
+                stream.as_fd(),
+                &mut iov,
+                &mut control,
+                RecvFlags::CMSG_CLOEXEC,
+            )?
+            .bytes;
+            for message in control.drain() {
+                if let RecvAncillaryMessage::ScmRights(mut fds) = message
+                    && descriptor.is_none()
+                {
+                    descriptor = fds.next();
+                }
+            }
+            Ok::<usize, io::Error>(count)
+        })?;
+        if got == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "missing forwarded stream",
+            ));
+        }
+        read += got;
+    }
+    let descriptor = descriptor.expect("received stream descriptor");
+    if !matches!(
+        rustix::net::sockopt::socket_type(&descriptor)?,
+        rustix::net::SocketType::STREAM
+    ) {
+        return Err(io::Error::other("forwarded descriptor is not a stream"));
+    }
+    Ok((u16::from_be_bytes(header), descriptor))
+}
+
 pub(crate) fn check_peer(stream: &UnixStream) -> io::Result<()> {
     // SO_PEERCRED is translated into the receiving user namespace.
     if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } {

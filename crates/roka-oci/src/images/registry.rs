@@ -1,12 +1,16 @@
 //! Resolve mutable names once, then copy an immutable manifest with skopeo.
 //! Never echo source URLs, credentials or registry responses into logs.
 use super::parse_id;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Read},
     path::Path,
     process::Stdio,
-    time::Duration,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 use tokio::{process::Command, time::timeout};
 
@@ -346,6 +350,337 @@ async fn abort_copy(unit: &mut SkopeoUnit, child: &mut tokio::process::Child) {
     }
 }
 
+// Split a canonical image name into the registry API authority, repository
+// and tag. Docker Hub's short form is normalized to its library namespace.
+fn split_manifest_reference(name: &str) -> Option<(String, String, String)> {
+    if name.contains("://") {
+        return None;
+    }
+    let (authority, rest) = match name.split_once('/') {
+        Some((first, rest))
+            if first == "localhost" || first.contains('.') || first.contains(':') =>
+        {
+            (Some(first), rest)
+        }
+        _ => (None, name),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let (repository, reference) = match rest.rsplit_once(':') {
+        Some((repo, tag)) if !repo.is_empty() && !tag.is_empty() && !tag.contains('/') => {
+            (repo, tag)
+        }
+        _ => (rest, "latest"),
+    };
+    let authority = authority.unwrap_or("docker.io");
+    let (api, repository) = match authority {
+        "docker.io" | "index.docker.io" | "registry-1.docker.io" => (
+            "registry-1.docker.io".to_owned(),
+            if repository.contains('/') {
+                repository.to_owned()
+            } else {
+                format!("library/{repository}")
+            },
+        ),
+        other => (other.to_owned(), repository.to_owned()),
+    };
+    Some((api, repository, reference.to_owned()))
+}
+
+// Local, IP-literal and explicit-port authorities can use custom TLS, host
+// mappings or plain HTTP; those stay on the skopeo path.
+fn http_eligible(api: &str) -> bool {
+    !(api.contains(':') || api == "localhost" || api.parse::<std::net::IpAddr>().is_ok())
+}
+
+fn bearer_params(header: &str) -> Option<Vec<(String, String)>> {
+    let (scheme, rest) = header.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let mut params = Vec::new();
+    for part in rest.split(',') {
+        let Some((key, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"').replace("\\\"", "\"");
+        params.push((key.trim().to_ascii_lowercase(), value));
+    }
+    Some(params)
+}
+
+fn param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+// Pick the platform manifest digest and media type from an image index.
+fn platform_digest(manifest: &Value, arch: &str) -> Option<(String, Option<String>)> {
+    let entries = manifest.get("manifests")?.as_array()?;
+    let entry = entries.iter().find(|entry| {
+        let Some(platform) = entry.get("platform") else {
+            return false;
+        };
+        if platform.get("os").and_then(Value::as_str) != Some("linux")
+            || platform.get("architecture").and_then(Value::as_str) != Some(arch)
+        {
+            return false;
+        }
+        match platform.get("variant").and_then(Value::as_str) {
+            None | Some("") => true,
+            Some("v8") => arch == "arm64",
+            Some(_) => false,
+        }
+    })?;
+    let digest = entry.get("digest").and_then(Value::as_str)?;
+    parse_id(digest).ok()?;
+    Some((
+        digest.to_owned(),
+        entry
+            .get("mediaType")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    ))
+}
+
+fn is_plain_manifest(media_type: Option<&str>) -> bool {
+    matches!(
+        media_type,
+        Some(
+            "application/vnd.oci.image.manifest.v1+json"
+                | "application/vnd.docker.distribution.manifest.v2+json"
+        )
+    )
+}
+
+fn http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(concat!("roka/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(60))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+struct TokenEntry {
+    header: String,
+    until: Instant,
+}
+
+fn token_cache() -> &'static Mutex<HashMap<String, TokenEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, TokenEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_token(key: &str) -> Option<String> {
+    let cache = token_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .get(key)
+        .filter(|entry| entry.until > Instant::now())
+        .map(|entry| entry.header.clone())
+}
+
+fn remember_token(key: &str, header: String, lifetime: Duration) {
+    let mut cache = token_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 64 {
+        let now = Instant::now();
+        cache.retain(|_, entry| entry.until > now);
+        while cache.len() >= 64 {
+            let Some(expired) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.until)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            cache.remove(&expired);
+        }
+    }
+    cache.insert(
+        key.to_owned(),
+        TokenEntry {
+            header,
+            until: Instant::now() + lifetime,
+        },
+    );
+}
+
+fn authorized_get(
+    client: &reqwest::Client,
+    url: &str,
+    accept: &str,
+    token: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let request = client.get(url).header(reqwest::header::ACCEPT, accept);
+    match token {
+        Some(header) => request.header(reqwest::header::AUTHORIZATION, header),
+        None => request,
+    }
+}
+
+// Resolve a public HTTPS registry's selected platform manifest digest in
+// process. Returns None when the environment or registry needs the skopeo
+// path; only a verified manifest digest is ever returned.
+async fn http_resolve(name: &str, arch: &str) -> Option<String> {
+    let (api, repo, reference) = split_manifest_reference(name)?;
+    if !http_eligible(&api) {
+        return None;
+    }
+    for var in [
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REGISTRY_AUTH_FILE",
+        "DOCKER_CONFIG",
+    ] {
+        if std::env::var_os(var).is_some() {
+            return None;
+        }
+    }
+    let client = http_client()?;
+    let accept = "application/vnd.oci.image.index.v1+json, \
+        application/vnd.docker.distribution.manifest.list.v2+json, \
+        application/vnd.oci.image.manifest.v1+json, \
+        application/vnd.docker.distribution.manifest.v2+json";
+    let base = format!("https://{api}/v2/{repo}/manifests/");
+    let url = format!("{base}{reference}");
+    let key = format!("{api}|{repo}");
+    let mut token = cached_token(&key);
+    let mut response = authorized_get(client, &url, accept, token.as_deref())
+        .send()
+        .await
+        .ok()?;
+    if response.status().as_u16() == 401 {
+        let challenge = response
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)?
+            .to_str()
+            .ok()?
+            .to_owned();
+        let params = bearer_params(&challenge)?;
+        let realm = param(&params, "realm")?;
+        let mut token_url = reqwest::Url::parse(realm).ok()?;
+        {
+            let mut query = token_url.query_pairs_mut();
+            if let Some(service) = param(&params, "service") {
+                query.append_pair("service", service);
+            }
+            let scope = param(&params, "scope")
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("repository:{repo}:pull"));
+            query.append_pair("scope", &scope);
+        }
+        let reply = client.get(token_url).send().await.ok()?;
+        if !reply.status().is_success() {
+            return None;
+        }
+        let body = reply.bytes().await.ok()?;
+        let json: Value = serde_json::from_slice(&body).ok()?;
+        let bearer = json
+            .get("token")
+            .or_else(|| json.get("access_token"))?
+            .as_str()?
+            .to_owned();
+        let header = format!("Bearer {bearer}");
+        let ttl = json
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .unwrap_or(60)
+            .clamp(30, 3600);
+        remember_token(
+            &key,
+            header.clone(),
+            Duration::from_secs(ttl.saturating_sub(15)),
+        );
+        response = authorized_get(client, &url, accept, Some(&header))
+            .send()
+            .await
+            .ok()?;
+        token = Some(header);
+    }
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut body = response.bytes().await.ok()?;
+    let mut digest = hex::encode(Sha256::digest(&body));
+    for _ in 0..4 {
+        let value: Value = serde_json::from_slice(&body).ok()?;
+        let Some((next, media_type)) = platform_digest(&value, arch) else {
+            // A single manifest has no platform list: its own bytes pin it.
+            return value
+                .get("manifests")
+                .is_none()
+                .then(|| format!("sha256:{digest}"));
+        };
+        if is_plain_manifest(media_type.as_deref()) {
+            // The index already names the immutable platform manifest.
+            return Some(next);
+        }
+        let response = authorized_get(client, &format!("{base}{next}"), accept, token.as_deref())
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let content = response.bytes().await.ok()?;
+        let actual = hex::encode(Sha256::digest(&content));
+        if actual != parse_id(&next).ok()? {
+            return None;
+        }
+        body = content;
+        digest = actual;
+    }
+    None
+}
+
+async fn skopeo_resolve(name: &str, arch: &str, stage: &Path) -> Result<String, String> {
+    wait_registry_host(name).await?;
+    let mut unit = SkopeoUnit::new();
+    let output = timeout(
+        Duration::from_secs(90),
+        skopeo(arch, stage, 90, &unit.name)
+            .args([
+                "inspect",
+                "--no-tags",
+                "--format",
+                "{{.Digest}}",
+                "--",
+                &format!("docker://{name}"),
+            ])
+            .output(),
+    )
+    .await;
+    match output {
+        Ok(Ok(output)) if output.status.success() => {
+            unit.disarm();
+            Ok(String::from_utf8(output.stdout)
+                .map_err(|_| "invalid registry response")?
+                .trim()
+                .to_owned())
+        }
+        Ok(Ok(_)) => {
+            unit.cleanup().await;
+            Err("could not resolve registry image digest".into())
+        }
+        Ok(Err(e)) => {
+            unit.cleanup().await;
+            Err(format!("could not start skopeo: {e}"))
+        }
+        Err(_) => {
+            unit.cleanup().await;
+            Err("registry lookup timed out".into())
+        }
+    }
+}
+
 pub(super) async fn resolve(
     source: &str,
     platform: Option<&str>,
@@ -358,41 +693,9 @@ pub(super) async fn resolve(
         Some(pin) => pin.to_owned(),
         None => {
             wait_registry_host(name).await?;
-            let mut unit = SkopeoUnit::new();
-            let output = timeout(
-                Duration::from_secs(90),
-                skopeo(arch, stage, 90, &unit.name)
-                    .args([
-                        "inspect",
-                        "--no-tags",
-                        "--format",
-                        "{{.Digest}}",
-                        "--",
-                        &format!("docker://{name}"),
-                    ])
-                    .output(),
-            )
-            .await;
-            match output {
-                Ok(Ok(output)) if output.status.success() => {
-                    unit.disarm();
-                    String::from_utf8(output.stdout)
-                        .map_err(|_| "invalid registry response")?
-                        .trim()
-                        .to_owned()
-                }
-                Ok(Ok(_)) => {
-                    unit.cleanup().await;
-                    return Err("could not resolve registry image digest".into());
-                }
-                Ok(Err(e)) => {
-                    unit.cleanup().await;
-                    return Err(format!("could not start skopeo: {e}"));
-                }
-                Err(_) => {
-                    unit.cleanup().await;
-                    return Err("registry lookup timed out".into());
-                }
+            match http_resolve(name, arch).await {
+                Some(pin) => pin,
+                None => skopeo_resolve(name, arch, stage).await?,
             }
         }
     };
@@ -703,6 +1006,108 @@ mod tests {
         ] {
             assert!(destination(invalid, &pin).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn manifest_reference_splits_registry_repository_and_tag() {
+        assert_eq!(
+            split_manifest_reference("docker.io/library/alpine:latest").unwrap(),
+            (
+                "registry-1.docker.io".to_owned(),
+                "library/alpine".to_owned(),
+                "latest".to_owned()
+            )
+        );
+        assert_eq!(
+            split_manifest_reference("alpine:latest").unwrap(),
+            (
+                "registry-1.docker.io".to_owned(),
+                "library/alpine".to_owned(),
+                "latest".to_owned()
+            )
+        );
+        assert_eq!(
+            split_manifest_reference("ghcr.io/org/app:v1").unwrap(),
+            ("ghcr.io".to_owned(), "org/app".to_owned(), "v1".to_owned())
+        );
+        assert_eq!(
+            split_manifest_reference("registry.example:5443/team/app").unwrap(),
+            (
+                "registry.example:5443".to_owned(),
+                "team/app".to_owned(),
+                "latest".to_owned()
+            )
+        );
+        assert!(split_manifest_reference("file:///etc").is_none());
+    }
+
+    #[test]
+    fn public_manifest_hosts_only_use_plain_https_defaults() {
+        assert!(http_eligible("registry-1.docker.io"));
+        assert!(http_eligible("ghcr.io"));
+        assert!(!http_eligible("localhost"));
+        assert!(!http_eligible("127.0.0.1"));
+        assert!(!http_eligible("registry.example:5443"));
+    }
+
+    #[test]
+    fn bearer_challenge_params_feed_the_token_request() {
+        let params = bearer_params(
+            r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/alpine:pull""#,
+        )
+        .unwrap();
+        assert_eq!(
+            param(&params, "realm"),
+            Some("https://auth.docker.io/token")
+        );
+        assert_eq!(param(&params, "service"), Some("registry.docker.io"));
+        assert_eq!(
+            param(&params, "scope"),
+            Some("repository:library/alpine:pull")
+        );
+        assert!(bearer_params("Basic realm=\"registry\"").is_none());
+    }
+
+    #[test]
+    fn platform_digest_picks_this_architecture_and_rejects_unknown() {
+        let arm = "b".repeat(64);
+        let x86 = "c".repeat(64);
+        let index = serde_json::json!({
+            "manifests": [
+                {"digest": format!("sha256:{x86}"), "platform": {"os": "linux", "architecture": "amd64"}},
+                {"digest": format!("sha256:{arm}"), "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}},
+                {"digest": format!("sha256:{}", "d".repeat(64)), "platform": {"os": "unknown", "architecture": "unknown"}}
+            ]
+        });
+        assert_eq!(
+            platform_digest(&index, "arm64"),
+            Some((format!("sha256:{arm}"), None))
+        );
+        assert_eq!(
+            platform_digest(&index, "amd64"),
+            Some((format!("sha256:{x86}"), None))
+        );
+        assert_eq!(platform_digest(&index, "riscv64"), None);
+        let armv7 = serde_json::json!({
+            "manifests": [
+                {"digest": format!("sha256:{x86}"), "platform": {"os": "linux", "architecture": "arm64", "variant": "v7"}}
+            ]
+        });
+        assert_eq!(platform_digest(&armv7, "arm64"), None);
+        assert_eq!(
+            platform_digest(&serde_json::json!({"config": {}}), "arm64"),
+            None
+        );
+        assert!(is_plain_manifest(Some(
+            "application/vnd.oci.image.manifest.v1+json"
+        )));
+        assert!(is_plain_manifest(Some(
+            "application/vnd.docker.distribution.manifest.v2+json"
+        )));
+        assert!(!is_plain_manifest(Some(
+            "application/vnd.oci.image.index.v1+json"
+        )));
+        assert!(!is_plain_manifest(None));
     }
 
     #[test]

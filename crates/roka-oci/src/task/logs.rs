@@ -6,6 +6,7 @@ use rustix::fs::{CWD, Mode, mkfifoat};
 use std::{
     fs::{self, File},
     io::{Error, ErrorKind, Read, Result},
+    os::fd::AsRawFd,
     os::unix::fs::{
         DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, lchown,
     },
@@ -59,6 +60,12 @@ fn pipe(bundle: &Path, name: &str, reader: bool) -> Result<File> {
         || meta.uid() != rustix::process::geteuid().as_raw()
     {
         return Err(Error::other("Unsafe task output pipe"));
+    }
+    if reader {
+        // A larger pipe lets one drain step carry a whole burst from a
+        // writing container instead of a page-sized chunk at a time.
+        // Failure only leaves the default capacity in place.
+        let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20) };
     }
     Ok(file)
 }
@@ -122,13 +129,35 @@ impl Output {
     }
 }
 
-// A short-lived task often writes one line. Grow on sustained output and
-// release the buffer as soon as the pipe goes idle.
-fn chunk(mut reader: &File, bytes: &mut Vec<u8>) -> Result<usize> {
-    if bytes.is_empty() {
-        bytes.resize(4096, 0);
+// A short-lived task often writes one line, while a bulk writer produces
+// many small pipe reads. Keep one large buffer and gather what is available
+// before updating the ring; a small partial read pauses briefly so bursts
+// become single updates. Bytes already appended are still delivered first.
+const OUTPUT_CHUNK: usize = 512 * 1024;
+const OUTPUT_START: usize = 16 * 1024;
+const COALESCE_CHUNK: usize = 128 * 1024;
+const COALESCE_PAUSE: Duration = Duration::from_micros(500);
+
+fn fill_available(reader: &File, buffer: &mut Vec<u8>, filled: &mut usize) -> Result<()> {
+    if buffer.is_empty() {
+        buffer.resize(OUTPUT_START, 0);
     }
-    reader.read(bytes)
+    let mut reader = reader;
+    loop {
+        while *filled < buffer.len() {
+            match reader.read(&mut buffer[*filled..]) {
+                Ok(0) => return Err(Error::from(ErrorKind::WouldBlock)),
+                Ok(n) => *filled += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if buffer.len() >= OUTPUT_CHUNK {
+            return Ok(());
+        }
+        let next = (buffer.len() * 2).min(OUTPUT_CHUNK);
+        buffer.resize(next, 0);
+    }
 }
 
 async fn drain(
@@ -139,48 +168,106 @@ async fn drain(
     let mut flush: Option<Flush> = None;
     let mut failed = false;
     let mut buffer = Vec::new();
+    let mut filled = 0usize;
     loop {
+        let mut empty = false;
+        let mut closing = false;
         let result = if flush.is_some() {
-            chunk(reader.get_ref(), &mut buffer)
+            fill_available(reader.get_ref(), &mut buffer, &mut filled)
         } else {
             tokio::select! {
                 biased;
-                request=requests.recv()=>{
-                    let Some(request)=request else{return Ok(())};
-                    flush=Some(request);
-                    continue
+                request = requests.recv() => {
+                    match request {
+                        Some(request) => {
+                            flush = Some(request);
+                            continue;
+                        }
+                        None => {
+                            if filled == 0 {
+                                return Ok(());
+                            }
+                            closing = true;
+                            fill_available(reader.get_ref(), &mut buffer, &mut filled)
+                        }
+                    }
                 }
-                ready=reader.readable()=>{
-                    match ready?.try_io(|fd|chunk(fd.get_ref(), &mut buffer)){
-                        Ok(result)=>result,
-                        Err(_)=>{buffer=Vec::new();continue}
+                ready = reader.readable() => {
+                    match ready?.try_io(|fd| fill_available(fd.get_ref(), &mut buffer, &mut filled)) {
+                        Ok(result) => result,
+                        Err(_) => Err(Error::from(ErrorKind::WouldBlock)),
                     }
                 }
             }
         };
-        let count = match result {
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+        match result {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => empty = true,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+        if filled == 0 {
+            if empty {
                 buffer = Vec::new();
+            }
+            if empty && flush.is_some() {
                 if let Some(complete) = flush.take() {
                     let _ = complete.send(());
                 }
-                continue;
+            } else if closing {
+                return Ok(());
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            other => other?,
-        };
+            continue;
+        }
+        if empty && flush.is_none() && !closing && filled < COALESCE_CHUNK {
+            // While a burst is arriving, keep reading instead of sleeping in
+            // the reactor after every small pipe write. Yield between tries so
+            // other tasks still run; an idle writer ends the loop quickly.
+            let deadline = tokio::time::Instant::now() + COALESCE_PAUSE;
+            loop {
+                match requests.try_recv() {
+                    Ok(request) => {
+                        flush = Some(request);
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        closing = true;
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                }
+                match fill_available(reader.get_ref(), &mut buffer, &mut filled) {
+                    Ok(()) => {
+                        empty = false;
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+                if filled >= COALESCE_CHUNK {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        // Move the buffer through the blocking write and back to reuse it
+        // without a second per-stream allocation.
+        let data = std::mem::replace(&mut buffer, Vec::new());
         let sink = file.clone();
+        let count = filled;
         // Continue draining a full disk to keep the application responsive.
         // Rate-limit diagnostics until the next successful write.
-        let (bytes, written) = tokio::task::spawn_blocking(move || {
-            let written = logs::append(&sink, &buffer[..count]);
-            (buffer, written)
+        let (returned, written) = tokio::task::spawn_blocking(move || {
+            let written = logs::append(&sink, &data[..count]);
+            (data, written)
         })
         .await?;
-        buffer = bytes;
-        if count == buffer.len() && count < 64 * 1024 {
-            buffer.resize(count * 2, 0);
-        }
+        buffer = returned;
+        filled = 0;
         match written {
             Ok(()) => failed = false,
             Err(e) if !failed => {
@@ -189,9 +276,19 @@ async fn drain(
             }
             Err(_) => (),
         }
+        if empty && flush.is_some() {
+            if let Some(complete) = flush.take() {
+                let _ = complete.send(());
+            }
+        }
+        if empty {
+            buffer = Vec::new();
+        }
+        if closing {
+            return Ok(());
+        }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,6 @@
 """Measure the Apple Silicon bundle from the host. Run in the unpacked bundle."""
 import argparse
+import http.client
 import io
 import json
 import os
@@ -20,6 +21,17 @@ from select import select
 from statistics import median
 from time import perf_counter_ns, sleep
 
+STDOUT_MIB = 200
+VOLUME_MIB = 512
+DENSITY = 20
+IO_RUNS = 3
+PULL_RUNS = 5
+NETWORK_SECONDS = 5
+NETWORK_RUNS = 3
+HTTP_REQUESTS = 200
+IPERF_IMAGE = "networkstatic/iperf3"
+HTTP_IMAGE = "nginx:alpine"
+
 
 def summary(values):
     return {
@@ -27,6 +39,79 @@ def summary(values):
         "p95": sorted(values)[ceil(.95 * len(values)) - 1],
         "samples": values,
     }
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def stream_run(command, env, expected, timeout=180):
+    """Measure a command that must emit exactly expected bytes."""
+    start = perf_counter_ns()
+    result = subprocess.run(command, env=env, check=False, capture_output=True, timeout=timeout)
+    elapsed = perf_counter_ns() - start
+    if result.returncode or len(result.stdout) != expected:
+        raise ValueError(f"Unexpected stream result: exit {result.returncode}, {len(result.stdout)} of {expected} bytes")
+    return elapsed
+
+
+def dd_bytes(output):
+    match = re.search(rb"(\d+) bytes", output)
+    return int(match.group(1)) if match else None
+
+
+def iperf_gbps(output):
+    data = json.loads(output)
+    value = data["end"]["sum_received"]["bits_per_second"] / 1e9
+    if not value > 0:
+        raise ValueError(f"Invalid iperf rate: {value}")
+    return value
+
+
+def wait_tcp(port, timeout=15):
+    deadline = perf_counter_ns() + timeout * 1_000_000_000
+    while True:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                return
+        except OSError:
+            if perf_counter_ns() >= deadline:
+                raise TimeoutError(f"TCP port {port} did not open")
+            sleep(0.05)
+
+
+def wait_http(port, timeout=15):
+    deadline = perf_counter_ns() + timeout * 1_000_000_000
+    while True:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+        try:
+            connection.request("GET", "/")
+            response = connection.getresponse()
+            response.read()
+            if response.status == 200:
+                return
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            connection.close()
+        if perf_counter_ns() >= deadline:
+            raise TimeoutError(f"HTTP port {port} did not become ready")
+        sleep(0.05)
+
+
+def http_requests(port, count):
+    for _ in range(count):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            connection.request("GET", "/")
+            response = connection.getresponse()
+            response.read()
+            if response.status != 200:
+                raise RuntimeError(f"HTTP {response.status}")
+        finally:
+            connection.close()
 
 
 def measure_copy_tree(project, run, rounds=20, preserve_time=True, marker=None):
@@ -227,8 +312,8 @@ def comparison(roka, peers):
 
     def shared(section, key=None):
         rows = {}
-        for name in roka[section]:
-            if not all(name in data[section] for data in peers.values()):
+        for name in roka.get(section, {}):
+            if not all(name in data.get(section, {}) for data in peers.values()):
                 continue
             stats = {engine: data[section][name] for engine, data in engines.items()}
             if key:
@@ -237,8 +322,11 @@ def comparison(roka, peers):
                           for stat in ("median", "p95")}
         return rows
 
-    return {"timing_ms": shared("timing_ms"),
-            "container_visible_used_mib": shared("memory_mib", "visible_used")}
+    result = {"timing_ms": shared("timing_ms"),
+              "container_visible_used_mib": shared("memory_mib", "visible_used")}
+    if "network" in roka:
+        result["network"] = shared("network")
+    return result
 
 
 def measure(home, suite, *, image="alpine:3.22", comparison_id=None, peer=None):
@@ -275,21 +363,25 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, peer=None):
     (project / "Dockerfile").write_text('FROM scratch\nCOPY data /data\n')
     (project / "data").write_bytes(bytes(range(256)) * 16384)
     build = ("build", str(project), "-t", "copy-bench")
-    timings = suite != "memory"
+    timings = suite in ("all", "timing")
+    memories = suite in ("all", "memory")
+    network_suite = suite == "network"
     ram = {}
-    if not peer:
-        baseline = processes()
-        run("machine", "start", metric="first_boot")
-    progress("Pulling Alpine")
-    run("pull", image)
-    if timings:
+    net = {}
+    if not network_suite:
         if not peer:
-            for _ in range(3):
-                run("machine", "stop")
-                baseline = processes()
-                run("machine", "start", metric="boot")
-        run(*build)
-    run(*probe, expected=b"ready")
+            baseline = processes()
+            run("machine", "start", metric="first_boot" if timings else None)
+        progress("Pulling Alpine")
+        run("pull", image)
+        if timings:
+            if not peer:
+                for _ in range(3):
+                    run("machine", "stop")
+                    baseline = processes()
+                    run("machine", "start", metric="boot")
+            run(*build)
+        run(*probe, expected=b"ready")
 
     def sample(phase, count):
         progress(f"Sampling memory with {count} containers" if phase.isdigit()
@@ -310,7 +402,7 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, peer=None):
         run("stop", "-t", "1", name)
         run("rm", name)
 
-    if suite != "timing":
+    if memories:
         running = []
         try:
             if not peer:
@@ -367,6 +459,62 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, peer=None):
                     run(*build, metric="cached_copy_4mib")
         finally:
             remove(idle)
+        progress("Measuring warm pull latency")
+        for _ in range(PULL_RUNS):
+            run("pull", image, metric="pull_warm")
+        progress(f"Measuring bulk stdout ({STDOUT_MIB} MiB)")
+        stream_size = STDOUT_MIB * 1024 * 1024
+        stream = (*launch, "--rm", image, "head", "-c", str(stream_size), "/dev/zero")
+        for trial in range(-1, IO_RUNS):
+            elapsed = stream_run([*command, *stream], env, stream_size)
+            if trial >= 0:
+                samples.setdefault(f"stdout_{STDOUT_MIB}mib", []).append(elapsed / 1e6)
+        progress(f"Measuring volume write and read ({VOLUME_MIB} MiB)")
+        volume = f"roka-bench-{uuid.uuid4().hex}"
+        volume_size = VOLUME_MIB * 1024 * 1024
+        write_key = f"volume_write_{VOLUME_MIB}mib"
+        read_key = f"volume_read_{VOLUME_MIB}mib"
+
+        def dd(args, expected):
+            result = subprocess.run([*command, *args], env=env, check=False, capture_output=True, timeout=180)
+            if result.returncode or dd_bytes(result.stderr + result.stdout) != expected:
+                raise ValueError(f"Unexpected dd result {result.returncode}: {result.stderr[:200]!r}")
+
+        try:
+            for trial in range(-1, IO_RUNS):
+                start = perf_counter_ns()
+                dd((*launch, "--rm", "-v", f"{volume}:/d", image, "dd", "if=/dev/zero",
+                    "of=/d/f", "bs=1M", f"count={VOLUME_MIB}", "conv=fsync"), volume_size)
+                elapsed = perf_counter_ns() - start
+                if trial >= 0:
+                    samples.setdefault(write_key, []).append(elapsed / 1e6)
+            for trial in range(-1, IO_RUNS):
+                start = perf_counter_ns()
+                dd((*launch, "--rm", "-v", f"{volume}:/d", image, "dd", "if=/d/f",
+                    "of=/dev/null", "bs=1M"), volume_size)
+                elapsed = perf_counter_ns() - start
+                if trial >= 0:
+                    samples.setdefault(read_key, []).append(elapsed / 1e6)
+        finally:
+            try:
+                run("volume", "rm", volume)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        progress(f"Measuring density with {DENSITY} containers")
+        for trial in range(-1, IO_RUNS):
+            names = [f"{prefix}density-{i}" for i in range(DENSITY)]
+            started = []
+            try:
+                start = perf_counter_ns()
+                for name in names:
+                    run(*launch, "-d", "--name", name, image, "sleep", "3600")
+                    started.append(name)
+                elapsed = perf_counter_ns() - start
+            finally:
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    list(pool.map(remove, started))
+            if trial >= 0:
+                samples.setdefault(f"density_{DENSITY}", []).append(elapsed / 1e6)
         progress("Testing cached and edited builds with 4,096 files")
         try:
             measure_copy_tree(home / "tree", run, marker=comparison_id)
@@ -380,8 +528,49 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, peer=None):
         if comparison_id:
             progress("Repeating the tree test with updated timestamps")
             measure_copy_tree(home / "fresh", run, preserve_time=False, marker=comparison_id)
+    if network_suite:
+        progress("Pulling network benchmark images")
+        run("pull", IPERF_IMAGE)
+        run("pull", HTTP_IMAGE)
+        progress("Measuring iperf3 and HTTP connection throughput")
+        port = free_port()
+        mapping = f"{port}:5201" if not peer else f"127.0.0.1:{port}:5201"
+        server = f"{prefix}iperf"
+        run(*launch, "-d", "--name", server, "-p", mapping, IPERF_IMAGE, "-s")
+        try:
+            wait_tcp(port)
+            for name, parallel in (("iperf_single_gbps", 1), ("iperf_parallel_gbps", 4)):
+                for trial in range(-1, NETWORK_RUNS):
+                    args = ["iperf3", "-c", "127.0.0.1", "-p", str(port),
+                            "-t", str(NETWORK_SECONDS), "-J"]
+                    if parallel > 1:
+                        args += ["-P", str(parallel)]
+                    result = subprocess.run(args, check=False, capture_output=True, timeout=NETWORK_SECONDS + 30)
+                    if result.returncode:
+                        raise RuntimeError(f"iperf3 failed: {result.stderr.decode('utf-8', 'replace')[:300]}")
+                    value = iperf_gbps(result.stdout)
+                    if trial >= 0:
+                        net.setdefault(name, []).append(value)
+        finally:
+            remove(server)
+        port = free_port()
+        mapping = f"{port}:80" if not peer else f"127.0.0.1:{port}:80"
+        server = f"{prefix}http"
+        run(*launch, "-d", "--name", server, "-p", mapping, HTTP_IMAGE)
+        try:
+            wait_http(port)
+            for trial in range(-1, NETWORK_RUNS):
+                start = perf_counter_ns()
+                http_requests(port, HTTP_REQUESTS)
+                elapsed = (perf_counter_ns() - start) / 1e9
+                if trial >= 0:
+                    net.setdefault("http_connections_s", []).append(HTTP_REQUESTS / elapsed)
+        finally:
+            remove(server)
     result = {"timing_ms": {k: summary(v) for k, v in samples.items()} if timings else {},
               "memory_mib": ram}
+    if network_suite:
+        result["network"] = {k: summary(v) for k, v in net.items()}
     if errors:
         result["validation_errors"] = errors
     return result
@@ -389,12 +578,14 @@ def measure(home, suite, *, image="alpine:3.22", comparison_id=None, peer=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--suite", choices=["all", "timing", "memory"], default="all")
+    parser.add_argument("--suite", choices=["all", "timing", "memory", "network"], default="all")
     parser.add_argument("--compare", choices=["orbstack", "docker", "all"],
                         help="also measure OrbStack, Docker Desktop or both local engines")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         sys.exit("Requires an Apple Silicon Mac")
+    if args.suite == "network" and not shutil.which("iperf3"):
+        sys.exit("The network suite requires iperf3 on PATH")
     if not subprocess.check_output(["./roka-vm", "--check"]).strip().endswith(b"true"):
         sys.exit("Hardware virtualization unavailable")
     keys = ("orbstack", "docker") if args.compare == "all" else ([args.compare] if args.compare else [])
